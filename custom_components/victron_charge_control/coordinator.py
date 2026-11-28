@@ -153,6 +153,8 @@ from .forecast import SolcastForecastCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
+SOC_SETTINGS = ("min_soc", "target_soc", "max_soc")
+
 type _TariffSaveRequest = tuple[Mapping[str, Any], dict[str, list[str]] | None]
 
 
@@ -316,8 +318,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self.min_soc: float = DEFAULT_MIN_SOC
         self.max_soc: float = DEFAULT_MAX_SOC
         self.target_soc: float = 50.0
+        self.confirmed_soc_settings: set[str] = set()
         self._target_soc_mode = False
-        self._restore_target_soc_mode: bool | None = None
         self.soc_hysteresis: float = DEFAULT_SOC_HYSTERESIS
         self._charge_blocked_by_soc: bool = False
         # Conservative startup: release each discharge latch only once
@@ -557,6 +559,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 raise ServiceValidationError("Configure a whole-site Grid Power sensor first")
             if not self.valid_target_soc():
                 raise ServiceValidationError("Target SOC must be between Min SOC and Max SOC")
+            # A fresh enable accepts the three displayed settings, including defaults.
+            self.confirmed_soc_settings.update(SOC_SETTINGS)
         self._set_target_soc_mode(enabled)
 
     def _set_target_soc_mode(self, enabled: bool) -> None:
@@ -566,18 +570,29 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._clear_solar_history()
             self._clear_grid_consumer_offset()
 
-    def restore_target_soc_mode(self, enabled: bool) -> None:
-        """Restore after all three SOC numbers, even if the meter has disappeared."""
-        if self._control_ready:
-            self._set_target_soc_mode(enabled)
-        else:
-            self._restore_target_soc_mode = enabled
+    def restore_target_soc_mode(self, enabled: bool, saved_settings: Any = None) -> None:
+        """Restore the owner's intent before control starts, regardless of platform order."""
+        if enabled and isinstance(saved_settings, Mapping):
+            # Use the switch's last settings when a number was disabled or failed to restore.
+            for key in SOC_SETTINGS:
+                value = saved_settings.get(key)
+                if (
+                    key not in self.confirmed_soc_settings
+                    and type(value) in (int, float) and 0 <= value <= 100
+                ):
+                    setattr(self, key, value)
+                    self.confirmed_soc_settings.add(key)
+        self._set_target_soc_mode(enabled)
+
+    @property
+    def _reserve_ready(self) -> bool:
+        return "target_soc" in self.confirmed_soc_settings and self.valid_target_soc()
 
     @property
     def target_soc_status(self) -> str:
         if not self.target_soc_mode:
             return "disabled"
-        if not self.valid_target_soc():
+        if not self._reserve_ready:
             return "invalid_bounds"
         return self._live_power(self.grid_power_entity)[0]
 
@@ -2015,7 +2030,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     @property
     def _decision_mode(self) -> str:
         """Stop active decisions during repair or startup grace, retaining the owner's mode."""
-        if self.target_soc_mode and (not self.valid_target_soc() or self._get_battery_soc() is None):
+        if self.target_soc_mode and (not self._reserve_ready or self._get_battery_soc() is None):
             return MODE_OFF
         return self.control_mode
 
@@ -2816,8 +2831,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
         # All controls and history entities have restored before the first device write.
         self._control_ready = True
-        if self._restore_target_soc_mode is not None:
-            self.restore_target_soc_mode(self._restore_target_soc_mode)
         if replan:
             await self.async_refresh()
         else:

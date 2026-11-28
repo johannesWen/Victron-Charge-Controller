@@ -150,6 +150,9 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
             return {
                 "source_entity": self.coordinator.grid_power_entity,
                 "status": self.coordinator.target_soc_status,
+                "soc_settings": {
+                    key: getattr(self.coordinator, key) for key in self.coordinator.confirmed_soc_settings
+                } if self.is_on else None,
             }
         if self.entity_description.key == "battery_power_control_enabled":
             return {
@@ -199,7 +202,10 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
         last_state = await self.async_get_last_state()
         if last_state is not None and last_state.state in ("on", "off"):
             if self.entity_description.key == "target_soc_mode":
-                self.coordinator.restore_target_soc_mode(last_state.state == "on")
+                self.coordinator.restore_target_soc_mode(
+                    last_state.state == "on", last_state.attributes.get("soc_settings")
+                )
+                await self.coordinator.async_request_refresh()
                 return
             setattr(
                 self.coordinator,
