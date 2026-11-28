@@ -371,7 +371,7 @@ Grid Consumer can request grid import during PV Charge or Idle.
 ### Target SOC Mode
 
 Select a whole-site Grid Power sensor in the integration configuration, set Target SOC strictly between Min SOC and Max SOC, and turn on Target SOC Mode. The mode defaults off.
-Use separate sensors for Grid Power and solar surplus. The reserve relies on both sensors reporting current values with the configured units and sign convention.
+If you use PV Charge, select a separate solar surplus sensor. The controller relies on current readings with the documented units and sign convention.
 
 With Min SOC at 20%, Target SOC at 40%, and Max SOC at 90%, the controller stops requesting scheduled or forced battery discharge at 40%. A higher SOC alone does not trigger discharge. Scheduled Charge and PV Charge can still charge past 40% up to Max SOC.
 
