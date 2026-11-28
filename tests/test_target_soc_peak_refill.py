@@ -66,6 +66,20 @@ async def site_load(control, seconds, demand, *, unit="W"):
     await meter(control, 0, demand + ram(control), unit=unit)
 
 
+def ess_flow(control, demand, *, charge_limit=5000, discharge_limit=5000):
+    """Model an absolute grid command, limited by the inverter's battery power."""
+    battery = max(-discharge_limit, min(charge_limit, ram(control) - demand))
+    return demand + battery, battery
+
+
+async def report_ess(control, seconds, demand, *, unit="W"):
+    await control.clock.advance(seconds)
+    grid, battery = ess_flow(control, demand)
+    control.report(battery, source=BATTERY, notify=False)
+    await meter(control, 0, grid, unit=unit)
+    return grid, battery
+
+
 def switch_for(control, key):
     switch = VictronCCSwitch(control.coord, control.entry, next(desc for desc in SWITCHES if desc.key == key))
     switch.async_write_ha_state = MagicMock()
@@ -109,23 +123,51 @@ async def test_peak_import_limit_defaults_to_disabled(target_control):
     assert control.switch.extra_state_attributes["peak_allowance_w"] is None
 
 
+@pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
 @pytest.mark.parametrize("unit", ["W", "kW"])
 async def test_fresh_quarter_shaves_immediately_and_sustains_assistance(target_control, unit):
     control = target_control
     control.report(6 if unit == "kW" else 6000, unit)
+    control.report(0, source=BATTERY, notify=False)
     await start(control)
-    assert control.coord.battery_power_entity is None
-    assert_command(control, -2000, ACTION_DISCHARGE, "peak_discharge")
-    assert writes(control.coord)[-1] == -2000
+    assert ess_flow(control, 6000) == (4000, -2000)
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+    assert writes(control.coord)[-1] == 4000
     assert_allowance(control, 4000)
     assert_status(control, "ready")
 
     # The meter sees the household's 6 kW demand after the battery response.
     # A later identical report refreshes only last_reported, with no state-change event.
     for elapsed in (5, 11, 37, 63):
-        await site_load(control, elapsed, 6000, unit=unit)
-        assert_command(control, -2000, ACTION_DISCHARGE, "peak_discharge", tolerance=60)
+        grid, battery = await report_ess(control, elapsed, 6000, unit=unit)
+        assert (grid, battery) == pytest.approx((4000, -2000), abs=60)
+        assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge", tolerance=60)
     assert not writes(control.coord, PERMANENT)
+
+
+@pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
+async def test_fresh_equal_grid_report_can_reveal_a_changed_load(target_control):
+    control = target_control
+    await control.clock.advance(180)
+    control.report(6000)
+    control.report(0, source=BATTERY, notify=False)
+    await start(control)
+    assert ess_flow(control, 6000) == (4000, -2000)
+    assert await report_ess(control, 6, 6000) == (4000, -2000)
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+
+    first_report = control.states[GRID].last_reported
+    await control.clock.advance(6)
+    await settle(control)
+    assert control.states[GRID].last_reported == first_report
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+
+    # Grid stays at 4 kW as load rises, so only battery power reveals the change.
+    assert await report_ess(control, 0, 7500) == (4000, -3500)
+    assert control.states[GRID].last_reported > first_report
+    assert ess_flow(control, 7500) == (4500, -3000)
+    await settle(control)
+    assert_command(control, 4500, ACTION_DISCHARGE, "peak_discharge")
 
 
 @pytest.mark.parametrize(
@@ -133,24 +175,28 @@ async def test_fresh_quarter_shaves_immediately_and_sustains_assistance(target_c
     [(2000, 10_000, 8000), (-2000, 14_000, 12_000)],
     ids=["quiet-import", "export-earns-no-credit"],
 )
-@pytest.mark.parametrize("target_control", [{"soc": 32}], indirect=True)
+@pytest.mark.parametrize("target_control", [{**BATTERY_CONFIG, "soc": 32}], indirect=True)
 async def test_quiet_minutes_leave_only_unused_import_budget(target_control, early_watts, late_watts, allowance):
     control = target_control
+    control.coord.max_grid_setpoint = 15000
     control.report(early_watts)
     await start(control)
     for elapsed in QUIET_INTERVALS:
         await meter(control, elapsed, early_watts, notify=False)
-        assert_command(control, 0, ACTION_IDLE)
+        assert control.switch.extra_state_attributes["reserve_intervention"] == "none"
 
+    control.report(0, source=BATTERY, notify=False)
     await meter(control, 0, late_watts)
     assert_allowance(control, allowance)
-    assert_command(control, -2000, ACTION_DISCHARGE, "peak_discharge")
+    assert ess_flow(control, late_watts) == (allowance, -2000)
+    assert_command(control, allowance, ACTION_DISCHARGE, "peak_discharge")
     for elapsed in (5, 45, 100, 110):
-        await site_load(control, elapsed, late_watts)
+        await report_ess(control, elapsed, late_watts)
     # The previous quarter's remaining allowance must not carry across :15.
-    await site_load(control, 40, late_watts)
+    await report_ess(control, 40, late_watts)
     assert_allowance(control, 4000)
-    assert_command(control, -3000, ACTION_DISCHARGE, "peak_discharge")
+    assert ess_flow(control, late_watts) == (late_watts - 3000, -3000)
+    assert_command(control, late_watts - 3000, ACTION_DISCHARGE, "peak_discharge")
 
 
 async def test_peak_command_respects_the_configured_grid_setpoint_floor(target_control):
@@ -427,11 +473,13 @@ async def test_refill_continues_on_grid_loss_but_stops_on_solar_loss(target_cont
     control.report(4500, source=SOLAR)
     await start(control)
     assert_command(control, -1500, ACTION_PV_CHARGE, "solar_refill")
+    assert ess_flow(control, -4500) == (-1500, 3000)
     await control.clock.advance(7)
     control.report(None, source=GRID)
     await settle(control)
     assert_status(control, "missing")
     assert_command(control, -1500, ACTION_PV_CHARGE, "solar_refill")
+    assert ess_flow(control, -4500) == (-1500, 3000)
 
     for unusable in (None, 0, -400, 2000):
         await control.clock.advance(7)
@@ -439,6 +487,7 @@ async def test_refill_continues_on_grid_loss_but_stops_on_solar_loss(target_cont
         await settle(control)
         if unusable == 2000:
             assert_command(control, 0, ACTION_PV_CHARGE, "solar_refill")
+            assert ess_flow(control, -2000) == (0, 2000)
         else:
             assert_command(control, 0, ACTION_IDLE, "none")
     await control.clock.advance(130)
