@@ -84,6 +84,14 @@ NUMBERS: tuple[VictronCCNumberDescription, ...] = (
         default_value=DEFAULT_MAX_SOC,
     ),
     VictronCCNumberDescription(
+        key="target_soc",
+        translation_key="target_soc",
+        icon="mdi:battery-lock",
+        native_unit_of_measurement=PERCENTAGE,
+        coordinator_attr="target_soc",
+        default_value=50,
+    ),
+    VictronCCNumberDescription(
         key="soc_hysteresis",
         translation_key="soc_hysteresis",
         icon="mdi:battery-sync",
@@ -304,11 +312,20 @@ class VictronCCNumber(CoordinatorEntity[VictronChargeControlCoordinator], Number
     def native_value(self) -> float:
         return getattr(self.coordinator, self.entity_description.coordinator_attr)
 
+    def _allows_value(self, value: float) -> bool:
+        attr = self.entity_description.coordinator_attr
+        return (
+            not self.coordinator.target_soc_mode or attr not in ("min_soc", "target_soc", "max_soc")
+            or self.coordinator.valid_target_soc(**{attr: value})
+        )
+
     async def async_set_native_value(self, value: float) -> None:
         """Update the coordinator attribute and trigger refresh."""
         if not math.isfinite(value):
             raise ServiceValidationError("Value must be finite")
         attr = self.entity_description.coordinator_attr
+        if not self._allows_value(value):
+            raise ServiceValidationError("Target SOC must be between Min SOC and Max SOC")
         if attr in ("cheapest_hours", "expensive_hours") and not valid_duration(value):
             raise ServiceValidationError("Duration must be finite, between 0 and 12 hours, in 0.25-hour increments")
         setattr(self.coordinator, attr, value)
@@ -332,7 +349,7 @@ class VictronCCNumber(CoordinatorEntity[VictronChargeControlCoordinator], Number
         if last_state is not None and last_state.state not in ("unavailable", "unknown"):
             try:
                 value = float(last_state.state)
-                if not math.isfinite(value):
+                if not math.isfinite(value) or not self._allows_value(value):
                     return
                 attr = self.entity_description.coordinator_attr
                 if attr in ("cheapest_hours", "expensive_hours") and not valid_duration(value):

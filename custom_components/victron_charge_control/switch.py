@@ -83,6 +83,13 @@ SWITCHES: tuple[VictronCCSwitchDescription, ...] = (
         coordinator_attr="relative_auto_mode",
         default_value=False,
     ),
+    VictronCCSwitchDescription(
+        key="target_soc_mode",
+        translation_key="target_soc_mode",
+        icon="mdi:battery-lock",
+        coordinator_attr="target_soc_mode",
+        default_value=False,
+    ),
 )
 
 
@@ -126,6 +133,8 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
 
     @property
     def available(self) -> bool:
+        if self.entity_description.key == "target_soc_mode":
+            return self.coordinator.grid_power_entity is not None or self.is_on
         if self.entity_description.key == "battery_power_control_enabled":
             return self.coordinator.battery_power_entity is not None or self.is_on
         if self.entity_description.key == "disable_discharge":
@@ -137,6 +146,11 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
+        if self.entity_description.key == "target_soc_mode":
+            return {
+                "source_entity": self.coordinator.grid_power_entity,
+                "status": self.coordinator.target_soc_status,
+            }
         if self.entity_description.key == "battery_power_control_enabled":
             return {
                 "source_entity": self.coordinator.battery_power_entity,
@@ -184,6 +198,9 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
         await super().async_added_to_hass()
         last_state = await self.async_get_last_state()
         if last_state is not None and last_state.state in ("on", "off"):
+            if self.entity_description.key == "target_soc_mode":
+                self.coordinator.restore_target_soc_mode(last_state.state == "on")
+                return
             setattr(
                 self.coordinator,
                 self.entity_description.coordinator_attr,
