@@ -960,7 +960,12 @@ async def test_newer_battery_discharge_at_min_overrides_older_solar_surplus(targ
     [{"soc": 20, "entities": {**BATTERY_CONFIG["entities"], CONF_SOLAR_SURPLUS_ENTITY: SOLAR}}],
     indirect=True,
 )
-async def test_battery_discharge_with_lagging_grid_withdraws_refill_at_min(target_control):
+@pytest.mark.parametrize(
+    ("source", "watts", "remaining_surplus"),
+    [(BATTERY, -1500, 0), (SOLAR, 0, 0), (SOLAR, 500, 500), (SOLAR, "unavailable", 0)],
+    ids=["battery-first", "solar-at-zero", "solar-below-charge-limit", "solar-unavailable"],
+)
+async def test_early_meter_update_cannot_export_battery_at_min(target_control, source, watts, remaining_surplus):
     control = target_control
     control.coord.charge_power = 1000
     control.report(2500, source=SOLAR, notify=False)
@@ -972,10 +977,14 @@ async def test_battery_discharge_with_lagging_grid_withdraws_refill_at_min(targe
     assert ess_flow(control, -2500) == (-1500, 1000)
 
     await control.clock.advance(3)
-    control.report(-1500, source=BATTERY)
+    control.coord.hass.services.async_call.reset_mock()
+    control.report(watts, source=source)
     await settle(control)
-    assert_command(control, 0, ACTION_IDLE, "none")
-    assert ess_flow(control, 0) == (0, 0)
+    assert all(value >= 0 for value in writes(control.coord))
+    assert_command(control, 0)
+    assert ess_flow(control, -remaining_surplus) == (0, remaining_surplus)
+    if not remaining_surplus:
+        assert_command(control, 0, ACTION_IDLE, "none")
 
     await control.clock.advance(7)
     control.report(2500, source=SOLAR, notify=False)
