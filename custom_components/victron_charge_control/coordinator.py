@@ -995,7 +995,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         grid_power_entity = data.get(CONF_GRID_POWER_ENTITY) or None
         grid_power_changed = grid_power_entity != self.grid_power_entity
         consumption_entity = data.get(CONF_GRID_CONSUMPTION_ENTITY) or None
-        meter_changed = grid_power_changed or consumption_entity != self._grid_consumption_entity
+        meter_changed = grid_power_changed or (
+            grid_power_entity is not None and consumption_entity != self._grid_consumption_entity
+        )
         self.grid_power_entity = grid_power_entity
         self._grid_consumption_entity = consumption_entity
         if meter_changed:
