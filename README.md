@@ -560,6 +560,7 @@ A manual change for one date lasts until the next recalculation applies the fixe
 ## Cost And Energy Tracking
 
 For cost tracking, select energy sensors that report total grid import and export.
+Replacing either meter starts a new baseline for that direction. Accumulated cost, revenue and energy totals carry forward.
 History uses the same import and export tariffs as battery control. A tariff change applies from the next meter reading. Earlier History totals retain the rate used when recorded. During a price outage, the energy meters continue tracking kWh, and History can still value each direction that has a constant tariff.
 
 History tracks cost and revenue separately.
