@@ -371,10 +371,13 @@ Grid Consumer can request grid import during PV Charge or Idle.
 ### Target SOC Mode
 
 Select a whole-site Grid Power sensor in the integration configuration, set Target SOC strictly between Min SOC and Max SOC, and turn on Target SOC Mode. The mode defaults off.
+Use separate sensors for Grid Power and solar surplus. The reserve relies on both sensors reporting current values with the configured units and sign convention.
 
 With Min SOC at 20%, Target SOC at 40%, and Max SOC at 90%, the controller stops requesting scheduled or forced battery discharge at 40%. A higher SOC alone does not trigger discharge. Scheduled Charge and PV Charge can still charge past 40% up to Max SOC.
 
 If the Grid Power reading is missing, invalid, or more than 120 seconds old, the switch reports the reason and the controller pauses grid charging. The reserve stays protected. PV Charge can continue when its solar source supplies a valid reading. A fresh valid grid reading permits grid charging to resume under the existing schedule and controls. Turning the mode off restores the ordinary Min/Max SOC rules.
+
+If a restart restores inconsistent SOC limits, the switch stays on and reports the problem. Correct the limits or turn the mode off to resume active control. Controller Off and watchdog stops use the configured Idle Setpoint. Victron's own load management can still move the battery SOC.
 
 ## Disable Discharge
 

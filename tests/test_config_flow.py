@@ -460,6 +460,18 @@ class TestConfigFlow:
                 CONF_GRID_POWER_ENTITY: "grid_power_required"
             }
 
+    async def test_grid_import_cannot_be_selected_as_solar_surplus(self, flow):
+        flow.hass.states.get.return_value = MockState(
+            "2000", {"device_class": "power", "unit_of_measurement": "W"}
+        )
+        await flow.async_step_user({
+            **MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: "sensor.site_grid",
+            CONF_SOLAR_SURPLUS_ENTITY: "sensor.site_grid",
+        })
+        assert flow.async_show_form.call_args.kwargs["errors"] == {
+            CONF_GRID_POWER_ENTITY: "distinct_grid_and_solar_power"
+        }
+
 
 class TestOptionsFlow:
     """Tests for the options flow."""

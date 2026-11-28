@@ -190,6 +190,10 @@ def _validate_entities(hass: Any, user_input: dict[str, Any]) -> dict[str, str]:
         ):
             errors[key] = error
 
+    grid_power = user_input.get(CONF_GRID_POWER_ENTITY)
+    if grid_power and grid_power == user_input.get(CONF_SOLAR_SURPLUS_ENTITY):
+        errors[CONF_GRID_POWER_ENTITY] = "distinct_grid_and_solar_power"
+
     discharge_entity = user_input.get(CONF_MAX_DISCHARGE_POWER_ENTITY)
     if discharge_entity:
         if not isinstance(discharge_entity, str) or not discharge_entity.startswith("number."):
