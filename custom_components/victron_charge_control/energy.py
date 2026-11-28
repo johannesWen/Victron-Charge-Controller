@@ -12,39 +12,47 @@ from datetime import datetime
 from math import isfinite
 from typing import Any
 
-from .epex import get_entity_float
 
 def read_meter_delta(
     hass: Any,
     entity_id: str | None,
     last_kwh: float | None,
-) -> tuple[float | None, float | None, float | None]:
-    """Compute a positive meter delta and the new baseline.
+    *,
+    last_unit: str | None = None,
+) -> tuple[float | None, float | None, str | None]:
+    """Return the updated kWh baseline, positive kWh delta and source unit.
 
-    Returns ``(new_last_kwh, delta_kwh, _unused)`` where ``new_last_kwh``
-    is the updated baseline (only set when the meter is configured AND
-    produced a usable reading), and ``delta_kwh`` is the positive kWh
-    difference since ``last_kwh``, or ``None`` when no delta is
-    available. A missing or invalid baseline, a meter reset, or an
-    overflow re-baselines without contributing a delta.
+    Unitless legacy meters are treated as kWh. An untagged saved baseline
+    may be raw Wh, so establish a fresh baseline for an explicit Wh meter.
     """
-    if entity_id is None:
+    state = hass.states.get(entity_id) if entity_id else None
+    if state is None:
         return None, None, None
-
-    current_kwh = get_entity_float(hass, entity_id)
-    if current_kwh is None or not isfinite(current_kwh):
+    unit = state.attributes.get("unit_of_measurement")
+    if unit is None:
+        unit = "kWh"
+    if unit not in ("kWh", "Wh"):
         return None, None, None
+    try:
+        current_kwh = float(state.state)
+    except (ValueError, TypeError, OverflowError):
+        return None, None, None
+    if not isfinite(current_kwh):
+        return None, None, None
+    if unit == "Wh":
+        current_kwh /= 1000
 
-    if last_kwh is None or not isfinite(last_kwh):
-        return current_kwh, None, None
+    previous_unit = "kWh" if last_unit is None else last_unit
+    if last_kwh is None or not isfinite(last_kwh) or unit != previous_unit:
+        return current_kwh, None, unit
 
     delta_kwh = current_kwh - last_kwh
     if delta_kwh < 0 or not isfinite(delta_kwh):
-        return current_kwh, None, None
+        return current_kwh, None, unit
     if delta_kwh == 0:
         return None, None, None
 
-    return current_kwh, delta_kwh, None
+    return current_kwh, delta_kwh, unit
 
 
 def accumulate_cost_tracking(

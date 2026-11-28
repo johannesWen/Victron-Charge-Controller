@@ -238,6 +238,7 @@ class GridEnergyCostSensor(VictronCCBaseRestoreSensor):
             total = self._as_float(last_sensor_data.native_value)
 
         last_state = await self.async_get_last_state()
+        attributes = last_state.attributes if last_state is not None else {}
         last_grid_consumption_kwh = None
         last_grid_feed_in_kwh = None
         last_cost_update = None
@@ -245,13 +246,13 @@ class GridEnergyCostSensor(VictronCCBaseRestoreSensor):
             if total is None:
                 total = self._as_float(last_state.state)
             last_grid_consumption_kwh = self._as_float(
-                last_state.attributes.get("last_grid_consumption_kwh")
+                attributes.get("last_grid_consumption_kwh")
             )
             last_grid_feed_in_kwh = self._as_float(
-                last_state.attributes.get("last_grid_feed_in_kwh")
+                attributes.get("last_grid_feed_in_kwh")
             )
             last_cost_update = self._as_datetime(
-                last_state.attributes.get("last_cost_update")
+                attributes.get("last_cost_update")
             )
 
         self.coordinator.restore_cost_state(
@@ -260,6 +261,8 @@ class GridEnergyCostSensor(VictronCCBaseRestoreSensor):
             last_cost_update,
             last_grid_consumption_kwh,
             last_grid_feed_in_kwh,
+            import_unit=attributes.get("last_grid_consumption_unit"),
+            export_unit=attributes.get("last_grid_feed_in_unit"),
         )
 
     def _build_attributes(self) -> dict[str, object]:
@@ -269,6 +272,8 @@ class GridEnergyCostSensor(VictronCCBaseRestoreSensor):
             "source_entities": self._source_entities,
             "last_grid_consumption_kwh": self.coordinator.last_grid_consumption_kwh,
             "last_grid_feed_in_kwh": self.coordinator.last_grid_feed_in_kwh,
+            "last_grid_consumption_unit": self.coordinator.last_grid_consumption_unit,
+            "last_grid_feed_in_unit": self.coordinator.last_grid_feed_in_unit,
             "last_cost_update": (
                 last_cost_update.isoformat() if last_cost_update else None
             ),
@@ -350,6 +355,7 @@ class GridEnergySensor(VictronCCBaseRestoreSensor):
             total = self._as_float(last_sensor_data.native_value)
 
         last_state = await self.async_get_last_state()
+        attributes = last_state.attributes if last_state is not None else {}
         last_grid_consumption_kwh = None
         last_grid_feed_in_kwh = None
         last_energy_update = None
@@ -357,13 +363,13 @@ class GridEnergySensor(VictronCCBaseRestoreSensor):
             if total is None:
                 total = self._as_float(last_state.state)
             last_grid_consumption_kwh = self._as_float(
-                last_state.attributes.get("last_grid_consumption_kwh")
+                attributes.get("last_grid_consumption_kwh")
             )
             last_grid_feed_in_kwh = self._as_float(
-                last_state.attributes.get("last_grid_feed_in_kwh")
+                attributes.get("last_grid_feed_in_kwh")
             )
             last_energy_update = self._as_datetime(
-                last_state.attributes.get("last_energy_update")
+                attributes.get("last_energy_update")
             )
 
         self.coordinator.restore_energy_state(
@@ -372,6 +378,8 @@ class GridEnergySensor(VictronCCBaseRestoreSensor):
             last_energy_update,
             last_grid_consumption_kwh,
             last_grid_feed_in_kwh,
+            import_unit=attributes.get("last_grid_consumption_unit"),
+            export_unit=attributes.get("last_grid_feed_in_unit"),
         )
 
     def _build_attributes(self) -> dict[str, object]:
@@ -381,6 +389,8 @@ class GridEnergySensor(VictronCCBaseRestoreSensor):
             "source_entities": self._source_entities,
             "last_grid_consumption_kwh": self.coordinator.last_grid_consumption_kwh,
             "last_grid_feed_in_kwh": self.coordinator.last_grid_feed_in_kwh,
+            "last_grid_consumption_unit": self.coordinator.last_grid_consumption_unit,
+            "last_grid_feed_in_unit": self.coordinator.last_grid_feed_in_unit,
             "last_energy_update": (
                 last_energy_update.isoformat() if last_energy_update else None
             ),
