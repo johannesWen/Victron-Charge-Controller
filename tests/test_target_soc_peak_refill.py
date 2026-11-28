@@ -799,6 +799,26 @@ async def test_ordinary_idle_resumes_at_target_with_paired_surplus(target_contro
     assert_command(control, 0, ACTION_IDLE, "none")
 
 
+@pytest.mark.parametrize(
+    "target_control",
+    [{"soc": 90, "entities": {**BATTERY_CONFIG["entities"], CONF_SOLAR_SURPLUS_ENTITY: SOLAR}}],
+    indirect=True,
+)
+async def test_idle_at_target_preserves_latched_max_soc_charge_protection(target_control):
+    control = target_control
+    control.report(4500, source=SOLAR, notify=False)
+    control.report(-4500)
+    control.report(0, source=BATTERY, notify=False)
+    await start(control)
+    await control.numbers["target_soc"].async_set_native_value(89)
+    control.report(89, source=SOC, notify=False)
+    await sample_pair(control, 7, -4500, 0)
+
+    assert_command(control, -4500)
+    assert ess_flow(control, -4500) == (-4500, 0)
+    assert control.switch.extra_state_attributes["reserve_intervention"] != "solar_refill"
+
+
 @pytest.mark.parametrize("target_control", [SOLAR_CONFIG], indirect=True)
 async def test_refill_reports_when_setpoint_bounds_cannot_limit_charge_power(target_control):
     control = target_control
