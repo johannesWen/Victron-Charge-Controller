@@ -14,7 +14,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, MODE_AUTO
+from .const import CONF_PAIR_WINDOW_SECONDS, DOMAIN, MODE_AUTO
 from .coordinator import VictronChargeControlCoordinator
 
 
@@ -150,6 +150,7 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
             data = self.coordinator.data
             return {
                 "source_entity": self.coordinator.grid_power_entity,
+                CONF_PAIR_WINDOW_SECONDS: self.coordinator.pair_window_seconds,
                 "status": self.coordinator.target_soc_status,
                 "reserve_intervention": data.reserve_intervention if data else "none",
                 "peak_allowance_w": data.peak_allowance_w if data else None,

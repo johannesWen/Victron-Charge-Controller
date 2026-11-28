@@ -49,6 +49,7 @@ from .const import (
     CONF_GRID_SETPOINT_ENTITY,
     CONF_MAX_GRID_FEED_IN_ENTITY,
     CONF_MAX_DISCHARGE_POWER_ENTITY,
+    CONF_PAIR_WINDOW_SECONDS,
     CONF_SAFETY_STARTUP_GRACE_SECONDS,
     CONF_SOLAR_SURPLUS_ENTITY,
     DEFAULT_ACTION_CONFIRM_SECONDS,
@@ -66,6 +67,7 @@ from .const import (
     DEFAULT_MAX_SOC,
     DEFAULT_MIN_GRID_SETPOINT,
     DEFAULT_MIN_SOC,
+    DEFAULT_PAIR_WINDOW_SECONDS,
     DEFAULT_PV_CHARGE_SHARE,
     DEFAULT_REDUCED_GRID_FEED_IN,
     DEFAULT_REPLAN_HOURS,
@@ -156,7 +158,6 @@ _LOGGER = logging.getLogger(__name__)
 
 SOC_SETTINGS = ("min_soc", "target_soc", "max_soc")
 METER_MAX_AGE = timedelta(seconds=120)
-MAX_PAIR_SKEW = timedelta(seconds=1)
 PAIR_HOLD = timedelta(seconds=2 * RAM_REFRESH_SECONDS)
 
 type _TariffSaveRequest = tuple[Mapping[str, Any], dict[str, list[str]] | None]
@@ -296,6 +297,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             entry.data.get(CONF_GRID_CONSUMER_ENTITY) or None
         )
         self.grid_power_entity: str | None = entry.data.get(CONF_GRID_POWER_ENTITY) or None
+        self.pair_window_seconds = (
+            5 if entry.options.get(CONF_PAIR_WINDOW_SECONDS) == 5 else DEFAULT_PAIR_WINDOW_SECONDS
+        )
         self._peak_budget = PeakBudget(max_sample_age=METER_MAX_AGE)
         self._peak_reports: dict[str, tuple[datetime | None, float | None, Any]] = {}
         self._pair_times: tuple[datetime, datetime] | None = None
@@ -2400,7 +2404,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._ramp_grid is not None
             or self._ram_changed_at is not None and min(times) <= self._ram_changed_at < max(times)
         )
-        if not fresh_pair or skew > MAX_PAIR_SKEW or unresolved:
+        if not fresh_pair or skew.total_seconds() > self.pair_window_seconds or unresolved:
             if self._pair_demand is None or not self._pair_times:
                 return "unpaired_reports", None
             if self._pair_demand < 0:

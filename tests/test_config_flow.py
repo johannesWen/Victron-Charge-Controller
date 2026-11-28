@@ -9,6 +9,7 @@ import pytest
 from homeassistant import loader
 from homeassistant.config_entries import ConfigEntries, ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import InvalidData
 from homeassistant.helpers import frame
 
 from custom_components import victron_charge_control as integration
@@ -33,6 +34,7 @@ from custom_components.victron_charge_control.const import (
     CONF_IDLE_SETPOINT_LIMIT,
     CONF_IMPORT_PRICE_FORMULA,
     CONF_MAX_GRID_FEED_IN_ENTITY,
+    CONF_PAIR_WINDOW_SECONDS,
     CONF_POWER_LIMIT,
     CONF_REPLAN_TARIFFS,
     CONF_SAFETY_STARTUP_GRACE_SECONDS,
@@ -43,6 +45,8 @@ from custom_components.victron_charge_control.const import (
     DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
     DOMAIN,
 )
+from custom_components.victron_charge_control.coordinator import VictronChargeControlCoordinator
+from custom_components.victron_charge_control.switch import SWITCHES, VictronCCSwitch
 
 from .conftest import (
     MOCK_CONFIG_DATA,
@@ -130,6 +134,7 @@ async def test_ram_recovery_reloads_once_after_saving(flow_hass, mock_store, rou
         if scenario == "loaded":
             submitted.update({CONF_POWER_LIMIT: 1200, CONF_IDLE_SETPOINT_LIMIT: 0})
         saved_options |= {
+            CONF_PAIR_WINDOW_SECONDS: 1,
             CONF_POWER_LIMIT: submitted.get(CONF_POWER_LIMIT, saved_options.get(CONF_POWER_LIMIT, DEFAULT_POWER_LIMIT)),
             CONF_IDLE_SETPOINT_LIMIT: submitted.get(CONF_IDLE_SETPOINT_LIMIT, saved_options.get(CONF_IDLE_SETPOINT_LIMIT, DEFAULT_IDLE_SETPOINT_LIMIT)),
             CONF_USE_SOLCAST_FORECAST: True,
@@ -172,6 +177,48 @@ async def test_ram_recovery_reloads_once_after_saving(flow_hass, mock_store, rou
     assert observed == [(expected_data, saved_options)]
     assert mock_store._data == {"charge_hours": [{"date": "2026-10-30", "hour": 12}]}
     assert not mock_store.save_calls
+
+
+async def test_pair_window_options_reload_and_reversal(flow_hass):
+    hass, coordinator = flow_hass
+    coordinator.side_effect = VictronChargeControlCoordinator
+    entry = ConfigEntry(
+        domain=DOMAIN, title="Victron Charge Control", data=MOCK_CONFIG_DATA, options={},
+        version=1, minor_version=2, source="user", unique_id=DOMAIN,
+        discovery_keys=MappingProxyType({}), subentries_data=None,
+    )
+    description = next(desc for desc in SWITCHES if desc.key == "target_soc_mode")
+
+    def switch_window():
+        switch = VictronCCSwitch(hass.data[DOMAIN][entry.entry_id], entry, description)
+        return switch.extra_state_attributes[CONF_PAIR_WINDOW_SECONDS]
+
+    with (
+        patch.object(VictronChargeControlCoordinator, "async_setup", new_callable=AsyncMock),
+        patch.object(VictronChargeControlCoordinator, "async_shutdown", new_callable=AsyncMock),
+    ):
+        await hass.config_entries.async_add(entry)
+        assert switch_window() == 1
+        for current, selected in ((1, 5), (5, 1)):
+            manager = hass.config_entries.options
+            form = await manager.async_init(entry.entry_id)
+            assert form["data_schema"].schema[CONF_PAIR_WINDOW_SECONDS].config["options"] == ["1", "5"]
+            assert form["data_schema"](MOCK_CONFIG_DATA)[CONF_PAIR_WINDOW_SECONDS] == str(current)
+            with pytest.raises(InvalidData):
+                await manager.async_configure(
+                    form["flow_id"], {**MOCK_CONFIG_DATA, CONF_PAIR_WINDOW_SECONDS: "6"},
+                )
+            result = await manager.async_configure(
+                form["flow_id"], {**MOCK_CONFIG_DATA, CONF_PAIR_WINDOW_SECONDS: str(selected)},
+            )
+            assert result["type"] == "create_entry"
+            await hass.async_block_till_done()
+            assert entry.state is ConfigEntryState.LOADED
+            assert entry.options[CONF_PAIR_WINDOW_SECONDS] == selected
+            assert entry.data == MOCK_CONFIG_DATA
+            effective = switch_window()
+            assert type(effective) is int
+            assert effective == selected
 
 
 @pytest.mark.parametrize("key", [CONF_POWER_LIMIT, CONF_IDLE_SETPOINT_LIMIT])
@@ -601,6 +648,7 @@ class TestOptionsFlow:
         assert options_flow.async_create_entry.call_args.kwargs["data"] == {
             CONF_POWER_LIMIT: DEFAULT_POWER_LIMIT,
             CONF_IDLE_SETPOINT_LIMIT: DEFAULT_IDLE_SETPOINT_LIMIT,
+            CONF_PAIR_WINDOW_SECONDS: 1,
             CONF_SAFETY_STARTUP_GRACE_SECONDS: 45,
             CONF_USE_SOLCAST_FORECAST: True,
         }
@@ -637,6 +685,7 @@ class TestOptionsFlow:
         assert options_flow.async_create_entry.call_args.kwargs["data"] == {
             CONF_POWER_LIMIT: DEFAULT_POWER_LIMIT,
             CONF_IDLE_SETPOINT_LIMIT: DEFAULT_IDLE_SETPOINT_LIMIT,
+            CONF_PAIR_WINDOW_SECONDS: 1,
             CONF_SAFETY_STARTUP_GRACE_SECONDS: 45,
             CONF_USE_SOLCAST_FORECAST: enabled,
             "unrelated_option": "preserved",

@@ -31,11 +31,13 @@ from .const import (
     CONF_IDLE_SETPOINT_LIMIT,
     CONF_MAX_GRID_FEED_IN_ENTITY,
     CONF_MAX_DISCHARGE_POWER_ENTITY,
+    CONF_PAIR_WINDOW_SECONDS,
     CONF_POWER_LIMIT,
     CONF_SAFETY_STARTUP_GRACE_SECONDS,
     CONF_SOLAR_SURPLUS_ENTITY,
     CONF_USE_SOLCAST_FORECAST,
     DEFAULT_IDLE_SETPOINT_LIMIT,
+    DEFAULT_PAIR_WINDOW_SECONDS,
     DEFAULT_POWER_LIMIT,
     DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
     DOMAIN,
@@ -315,6 +317,8 @@ class VictronChargeControlOptionsFlow(_TariffForm, OptionsFlow):
         """Manage the options — same entity selectors, pre-filled with current values."""
         errors = _validate_entities(self.hass, user_input) if user_input is not None else {}
         tariffs = self._merge_tariffs(self._config_entry, user_input, errors)
+        current_options = {**self._config_entry.options, **(user_input or {})}
+        pair_window = current_options.get(CONF_PAIR_WINDOW_SECONDS, DEFAULT_PAIR_WINDOW_SECONDS)
 
         if user_input is not None:
             limits = {}
@@ -343,7 +347,7 @@ class VictronChargeControlOptionsFlow(_TariffForm, OptionsFlow):
                     for key, value in user_input.items()
                     if key not in (
                         CONF_SAFETY_STARTUP_GRACE_SECONDS, CONF_USE_SOLCAST_FORECAST,
-                        CONF_POWER_LIMIT, CONF_IDLE_SETPOINT_LIMIT,
+                        CONF_POWER_LIMIT, CONF_IDLE_SETPOINT_LIMIT, CONF_PAIR_WINDOW_SECONDS,
                     )
                 }
                 # Cleared optional selectors are omitted from the submitted form.
@@ -355,6 +359,7 @@ class VictronChargeControlOptionsFlow(_TariffForm, OptionsFlow):
                 options = {
                     **self._config_entry.options,
                     **limits,
+                    CONF_PAIR_WINDOW_SECONDS: int(pair_window),
                     CONF_USE_SOLCAST_FORECAST: user_input.get(
                         CONF_USE_SOLCAST_FORECAST,
                         self._config_entry.options.get(CONF_USE_SOLCAST_FORECAST, True),
@@ -382,7 +387,6 @@ class VictronChargeControlOptionsFlow(_TariffForm, OptionsFlow):
 
         # Pre-fill with current values
         current = user_input if user_input is not None else self._config_entry.data
-        current_options = {**self._config_entry.options, **(user_input or {})}
         schema = vol.Schema(
             {
                 vol.Required(
@@ -439,6 +443,11 @@ class VictronChargeControlOptionsFlow(_TariffForm, OptionsFlow):
                     description={"suggested_value": current.get(CONF_BATTERY_POWER_ENTITY)},
                 ): selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="sensor", device_class="power"),
+                ),
+                vol.Optional(
+                    CONF_PAIR_WINDOW_SECONDS, default=str(pair_window),
+                ): selector.SelectSelector(
+                    selector.SelectSelectorConfig(options=["1", "5"]),
                 ),
                 vol.Optional(
                     CONF_GRID_CONSUMER_ENTITY,
