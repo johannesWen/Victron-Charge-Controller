@@ -69,16 +69,15 @@ async def apply_setpoint(
     action: str | None,
     last_applied_setpoint: float | None,
     setpoint_deadband: float,
-    enforce_export_limit: bool = False,
+    safe_range: tuple[float, float] = (-math.inf, math.inf),
     force: bool = False,
     allow_unknown: bool = False,
     on_log: Any = None,
 ) -> bool:
     """Write the target setpoint to the grid setpoint entity.
 
-    Returns True only after a successful service call. With
-    ``enforce_export_limit``, reducing an excessive export
-    request bypasses the deadband so SOC protection reaches the device.
+    Returns True only after a successful service call. Bypass the deadband if
+    either the last command or device readback is outside the safe range.
     """
     state = hass.states.get(entity_id)
     if state is None or state.state == "unavailable" or (
@@ -98,14 +97,9 @@ async def apply_setpoint(
     if (
         not force
         and action != ACTION_IDLE
-        and not (
-            enforce_export_limit
-            and (
-                current < target_setpoint
-                or (last_applied_setpoint is not None and last_applied_setpoint < target_setpoint)
-            )
-        )
         and last_applied_setpoint is not None
+        and safe_range[0] <= last_applied_setpoint <= safe_range[1]
+        and safe_range[0] <= current <= safe_range[1]
         and abs(target_setpoint - current) <= setpoint_deadband
     ):
         return False

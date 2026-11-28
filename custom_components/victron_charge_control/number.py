@@ -316,6 +316,7 @@ class VictronCCNumber(CoordinatorEntity[VictronChargeControlCoordinator], Number
         attr = self.entity_description.coordinator_attr
         return (
             not self.coordinator.target_soc_mode or attr not in ("min_soc", "target_soc", "max_soc")
+            or not self.coordinator.valid_target_soc()
             or self.coordinator.valid_target_soc(**{attr: value})
         )
 
