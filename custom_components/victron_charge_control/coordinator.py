@@ -196,7 +196,7 @@ class ChargeControlData:
     """Snapshot of all computed state, exposed to sensor entities."""
 
     desired_action: str = ACTION_IDLE
-    target_setpoint: float = 0.0
+    target_setpoint: float | None = 0.0
     setpoint_calculation: dict[str, float] | None = None
     charge_hours: list[dict[str, Any]] = field(default_factory=list)
     discharge_hours: list[dict[str, Any]] = field(default_factory=list)
@@ -294,7 +294,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         )
         self.grid_power_entity: str | None = entry.data.get(CONF_GRID_POWER_ENTITY) or None
         self._peak_budget = PeakBudget(max_sample_age=METER_MAX_AGE)
-        self._peak_reports: dict[str, tuple[datetime | None, float | None]] = {}
+        self._peak_reports: dict[str, tuple[datetime | None, float | None, Any]] = {}
         self._peak_feedback: MeterFeedback | None = None
         self._peak_battery_feedback: MeterFeedback | None = None
         self._peak_settled_after: datetime | None = None
@@ -303,6 +303,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._peak_min_soc_blocked = True
         self._reserve_intervention = "none"
         self._applied_intervention = "none"
+        self._applied_action = ACTION_IDLE
         self._peak_allowance: float | None = None
         self._grid_power_unsub: Any = None
         self._grid_consumer_enabled = False
@@ -657,6 +658,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         ):
             if not entity:
                 continue
+            cumulative = units[0] == "Wh"
+            if cumulative and entity == self.grid_power_entity:
+                continue
             if event is not None and event.data["entity_id"] == entity:
                 state = event.data["new_state"]
             else:
@@ -665,9 +669,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             value = None
             if isinstance(stamp, datetime) and stamp.tzinfo and stamp <= now:
                 unit = state.attributes.get("unit_of_measurement")
-                cumulative = units[0] == "Wh"
-                if cumulative and entity == self.grid_power_entity:
-                    continue
                 valid_meter = not cumulative or (
                     state.attributes.get("device_class") in (None, "energy")
                     and state.attributes.get("state_class") in (None, "total", "total_increasing")
@@ -681,13 +682,19 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                         pass
             else:
                 stamp = None
-            sample = (stamp, value)
+            reset = state.attributes.get("last_reset") if cumulative and state else None
+            sample = (stamp, value, reset)
             if entity not in self._peak_reports and value is None:
                 continue  # There is no prior reading to invalidate.
-            if self._peak_reports.get(entity) != sample:
+            previous = self._peak_reports.get(entity)
+            if previous and previous[0] and stamp and stamp < previous[0]:
+                continue
+            if previous != sample:
                 self._peak_reports[entity] = sample
-                reports.append((stamp or now, observe, value))
-        for stamp, observe, value in sorted(reports, key=lambda report: report[0]):
+                reports.append((stamp or now, observe, value, previous is not None and reset != previous[2]))
+        for stamp, observe, value, baseline_changed in sorted(reports, key=lambda report: report[0]):
+            if baseline_changed:
+                self._peak_budget.reset_import_anchor()
             observe(dt_util.as_local(stamp), value)
 
     @property
@@ -999,10 +1006,15 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             grid_power_entity is not None and consumption_entity != self._grid_consumption_entity
         )
         self.grid_power_entity = grid_power_entity
-        self._grid_consumption_entity = consumption_entity
-        if meter_changed:
+        if grid_power_changed:
             self._peak_budget = PeakBudget(max_sample_age=METER_MAX_AGE)
             self._peak_reports.clear()
+        elif meter_changed:
+            self._peak_budget.reset_import_anchor()
+            if self._grid_consumption_entity and self._grid_consumption_entity != grid_power_entity:
+                self._peak_reports.pop(self._grid_consumption_entity, None)
+        self._grid_consumption_entity = consumption_entity
+        if meter_changed:
             self._listen_grid_power()
         battery_entity = data.get(CONF_BATTERY_POWER_ENTITY) or None
         battery_changed = (
@@ -1021,6 +1033,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._peak_settled_after = None
             if self._ac_grid_setpoint_entity != data[CONF_AC_GRID_SETPOINT_ENTITY]:
                 self._last_applied_setpoint = None
+                self._applied_intervention = "none"
+                self._applied_action = ACTION_IDLE
         self._battery_soc_entity = data[CONF_BATTERY_SOC_ENTITY]
         self._grid_setpoint_entity = data[CONF_GRID_SETPOINT_ENTITY]
         self._ac_grid_setpoint_entity = data[CONF_AC_GRID_SETPOINT_ENTITY]
@@ -2378,6 +2392,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             if battery_entity != self._ac_grid_setpoint_entity:
                 return False
             self._applied_intervention = intervention
+            self._applied_action = action or ACTION_IDLE
             if self.grid_power_entity and target_setpoint != previous:
                 self._peak_settled_after = dt_util.utcnow() + timedelta(seconds=RAM_REFRESH_SECONDS)
             if battery_generation == self._battery_generation and battery_entity == self._ac_grid_setpoint_entity:
@@ -2748,7 +2763,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     async def _async_reconcile_setpoint(
         self,
-    ) -> tuple[float | None, bool, str, float, dict[str, float]] | None:
+    ) -> tuple[float | None, bool, str, float | None, dict[str, float]] | None:
         """Correct a changed decision before yielding to ancillary services."""
         for _ in range(2):
             await self._step_safety()
@@ -2764,7 +2779,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 calculation=calculation
             )
             inputs = self._setpoint_inputs()
-            await self._step_apply_setpoint(action, setpoint)
+            action, setpoint = await self._step_apply_setpoint(action, setpoint, calculation)
             if self._shutdown_requested:
                 return None
             if inputs == self._setpoint_inputs():
@@ -2882,21 +2897,27 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                     self._battery_feedback_status = "inactive"
         return current_price_ct, is_reduced, action, setpoint
 
-    async def _step_apply_setpoint(self, action: str, setpoint: float) -> None:
+    async def _step_apply_setpoint(
+        self, action: str, setpoint: float, calculation: dict[str, float] | None = None,
+    ) -> tuple[str, float | None]:
         """Maintain the permanent idle fallback and refresh active RAM control."""
         before = self._setpoint_inputs()
         fallback_ready = await self._ensure_idle_fallback()
         if self._shutdown_requested:
-            return
+            return action, setpoint
         # The fallback await can invalidate the safety or consumer decision.
         if before != self._setpoint_inputs():
             await self._step_safety()
-            _, _, action, setpoint = self._step_decide()
+            _, _, action, setpoint = self._step_decide(calculation=calculation)
+        reserve_write = self._reserve_intervention != "none" or self._applied_intervention != "none"
+        desired = (action, setpoint)
         minimum, maximum = self._target_soc_limits(ACTION_IDLE)
         if self.control_mode == MODE_OFF or self._get_battery_soc() is None or not fallback_ready:
             self._reserve_intervention = "none"
             action = ACTION_IDLE
             setpoint = max(minimum, min(self.idle_setpoint, maximum))
+            if reserve_write and calculation is not None:
+                calculation.clear()
         # A failed or unconfirmed flash write may still fall back to unsafe power.
         protect_fallback = (
             (not fallback_ready or self._permanent_waiting_readback)
@@ -2911,13 +2932,14 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._reset_battery_feedback()
             self._battery_action = context
             self._battery_feedback_status = "waiting"
+        written = False
         if active:
             self._idle_correction_pending = True
             due = self._ram_refresh_due or self._last_ram_write is None or (
                 self.hass.loop.time() - self._last_ram_write >= RAM_REFRESH_SECONDS
             )
             # Idle with a consumer/limit adjustment is still active control.
-            await self._apply_setpoint(setpoint, action=None if action == ACTION_IDLE else action, force=due)
+            written = await self._apply_setpoint(setpoint, action=None if action == ACTION_IDLE else action, force=due)
         else:
             state = self.hass.states.get(self._ac_grid_setpoint_entity)
             try:
@@ -2930,13 +2952,29 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 or (current is not None and current != self.idle_setpoint)
                 or self._grid_consumer_clear_pending
                 or self._battery_clear_pending
+                or self._reserve_intervention != self._applied_intervention
             )
             if needs_idle:
                 self._idle_correction_pending = True
-                if await self._apply_setpoint(self.idle_setpoint, action=ACTION_IDLE, force=True):
+                written = await self._apply_setpoint(self.idle_setpoint, action=ACTION_IDLE, force=True)
+                if written:
                     self._idle_correction_pending = False
             self._ram_refresh_due = False
         self._schedule_ram_refresh(active or self._idle_correction_pending or not fallback_ready)
+        if not reserve_write:
+            return desired
+        if written:
+            return self._applied_action, self._last_applied_setpoint
+        # A rejected write or a skipped keepalive can confirm only what RAM reads back.
+        current = self._get_entity_float(self.ac_grid_setpoint_entity)
+        if current is None or not math.isfinite(current):
+            current = None
+        confirmed = current is not None and current == self._last_applied_setpoint
+        self._reserve_intervention = self._applied_intervention if confirmed else "none"
+        action = self._applied_action if confirmed else ACTION_IDLE
+        if calculation is not None and (action, current) != desired:
+            calculation.clear()
+        return action, current
 
     def _step_load_epex_view(self) -> EpexPriceView:
         """Read the EPEX state and assemble the today/tomorrow price lists."""
@@ -2977,7 +3015,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self,
         *,
         action: str,
-        setpoint: float,
+        setpoint: float | None,
         price_view: EpexPriceView,
         feed_in_active: bool,
         applied_feed_in: float | None,
@@ -3003,7 +3041,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             reserve_intervention=self._reserve_intervention,
             peak_allowance_w=self._peak_allowance,
             setpoint_calculation=(
-                calculation if calculation is not None
+                calculation if calculation
                 and all(math.isfinite(value) for value in calculation.values())
                 else None
             ),

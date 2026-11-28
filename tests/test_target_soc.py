@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.core import Event, State
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
@@ -270,6 +270,53 @@ async def test_unscheduled_soc_above_target_stays_idle(target_control):
     await settle(control)
     assert_status(control, "ready")
     assert_control(control, ACTION_IDLE, 0)
+
+
+@pytest.mark.parametrize("target_control", [{"soc": 32, "entities": {CONF_SOLAR_SURPLUS_ENTITY: SOLAR}}], indirect=True)
+async def test_idle_refill_on_an_absolute_grid_setpoint(target_control):
+    control = target_control
+    await control.numbers["target_soc"].async_set_native_value(40)
+    await control.switch.async_turn_on()
+    await control.mode.async_select_option(MODE_MANUAL)
+
+    for surplus_w in (4500, 1000, 0):
+        control.report(surplus_w, source=SOLAR)
+        await settle(control)
+        # With net site load of -surplus, battery charge = metered grid + surplus.
+        settled_grid_w = float(control.states[RAM].state)
+        assert settled_grid_w <= 0
+        assert settled_grid_w + surplus_w == min(control.coord.charge_power, surplus_w)
+        assert control.coord.data.reserve_intervention == ("solar_refill" if surplus_w else "none")
+
+
+@pytest.mark.parametrize("target_control", [{"soc": 32, "entities": {CONF_SOLAR_SURPLUS_ENTITY: SOLAR}}], indirect=True)
+async def test_failed_refill_release_tracks_the_remaining_ram_command(target_control):
+    control = target_control
+    control.report(4500, source=SOLAR)
+    await control.switch.async_turn_on()
+    await control.mode.async_select_option(MODE_MANUAL)
+    await settle(control)
+    assert_control(control, ACTION_PV_CHARGE, -1500)
+
+    service = control.coord.hass.services.async_call
+    good_write = service.side_effect
+
+    async def reject_ram(domain, name, data, **kwargs):
+        if data.get("entity_id") == RAM:
+            raise HomeAssistantError("RAM unavailable for writes")
+        await good_write(domain, name, data, **kwargs)
+
+    service.side_effect = reject_ram
+    control.report(50, source=SOC)
+    await settle(control)
+    assert_control(control, ACTION_PV_CHARGE, -1500)
+    assert control.coord.data.reserve_intervention == "solar_refill"
+
+    control.states[RAM] = MockState("unknown")
+    await settle(control)
+    assert control.coord.data.target_setpoint is None
+    assert control.coord.data.reserve_intervention == "none"
+    assert control.coord.data.setpoint_calculation is None
 
 
 @pytest.mark.parametrize("action", [ACTION_CHARGE, ACTION_PV_CHARGE])

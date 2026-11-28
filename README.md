@@ -445,8 +445,8 @@ Existing settings and schedules remain saved.
 | Export price formula (Sell Price) | Text | Tariff for selling electricity in ct/kWh, such as `8` or `price - 2`. |
 | Active Fixed Plan | Select | Active plan number, or `off`. |
 | Recalculate Schedule | Button | Rebuilds the schedule from current price data. |
-| Desired Action | Sensor | Current computed action: charge, pv_charge, discharge, or idle. |
-| Target Setpoint | Sensor | Current computed grid setpoint in watts. |
+| Desired Action | Sensor | Computed action for ordinary control. A reserve intervention shows the action associated with the confirmed RAM command. |
+| Target Setpoint | Sensor | Computed grid target in watts for ordinary control. When applying or clearing a reserve intervention, shows the successful command or the RAM readback after a failed write. Unavailable readback gives an unknown target. |
 | Current Price | Sensor | Primary EPEX sensor reading with effective `import_price_eur_per_kwh` and `export_price_eur_per_kwh` attributes. |
 | Charge Hours | Sensor | Scheduled charging slots, with dates. |
 | Discharge Hours | Sensor | Scheduled discharging slots, with dates. |
