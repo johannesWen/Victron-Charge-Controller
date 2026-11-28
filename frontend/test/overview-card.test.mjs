@@ -48,6 +48,62 @@ function binding(node, name) {
 const modes = templates => templates.filter(node => node.strings.join('').includes('class="mode-btn '));
 const switches = templates => templates.filter(node => node.strings.join('').includes('class="toggle-pair-item"'));
 
+for (const [state, status, source, disabled, message] of [
+  ['off', 'disabled', undefined, true, 'Select a whole-site Grid Power sensor'],
+  ['off', 'disabled', 'sensor.meter', false, ''],
+  ['on', 'ready', 'sensor.meter', false, 'Grid power readings are available'],
+  ['on', 'missing', undefined, false, 'Select a whole-site Grid Power sensor'],
+  ['on', 'missing', 'sensor.meter', false, 'Check that sensor.meter exists'],
+  ['on', 'invalid', 'sensor.meter', false, 'reports a numeric power reading in W or kW'],
+  ['on', 'stale', 'sensor.meter', false, 'sending fresh readings'],
+  ['unavailable', 'stale', 'sensor.meter', true, 'Target SOC Mode switch is unavailable'],
+]) test(`Target SOC Mode handles ${state}/${status} with ${source ?? 'no meter'}`, () => {
+  const { card, templates, calls, states, prefix } = setup();
+  const entityId = `switch.new_${prefix}_target_soc_mode_2`;
+  card.hass = { ...card.hass, states: { ...states, [entityId]: {
+    state, attributes: { source_entity: source, status },
+  } } };
+  const rendered = card.render();
+  const toggle = templates.find(node => node.strings.join('').includes('class="control-row toggle-row"')
+    && node.values.includes('Target SOC Mode'));
+  assert.equal(binding(toggle, '.checked'), state === 'on');
+  assert.equal(binding(toggle, '.disabled'), disabled);
+  if (message) assert.ok(rendered.includes(message), message);
+  assert.equal(rendered.includes('Grid charging is paused.'), state === 'on' && status !== 'ready');
+  assert.equal(calls.length, 0);
+  binding(toggle, '@change')();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), disabled ? [] : [[
+    'switch', state === 'on' ? 'turn_off' : 'turn_on', { entity_id: entityId },
+  ]]);
+});
+
+test('Settings Target SOC uses live number limits and commits through the shared slider handler', () => {
+  const { card, templates, calls, states, prefix } = setup();
+  const entityId = `number.${prefix}_target_soc_2`;
+  states[`switch.${prefix}_target_soc_mode`] = { state: 'on', attributes: {
+    source_entity: 'sensor.meter', status: 'stale',
+  } };
+  states[entityId] = { state: '50', attributes: { min: 21, max: 89, step: 1 } };
+  assert.doesNotMatch(card.render(), /aria-label=Target SOC min=/);
+  card.setConfig({ ...card.config, view: 'settings' });
+  const rendered = card.render();
+  assert.match(rendered, /Battery Limits[\s\S]*Help for Target SOC Mode[\s\S]*sending fresh readings[\s\S]*50%/);
+  const slider = templates.find(node => node.strings.join('').includes('class="control-row slider-row"')
+    && binding(node, 'aria-label') === 'Target SOC');
+  assert.deepEqual(['min', 'max', 'step', '.value', '.disabled'].map(name => binding(slider, name)),
+    [21, 89, 1, '50', false]);
+  const input = {
+    value: '55',
+    parentElement: { querySelector: () => ({ style: {} }) },
+    classList: { remove() {} },
+  };
+  card._sliderUnlocked.add(input);
+  binding(slider, '@change')({ target: input });
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['number', 'set_value', { entity_id: entityId, value: 55 }]]);
+  states[entityId].state = 'unavailable';
+  assert.doesNotMatch(card.render(), /aria-label=Target SOC min=/);
+});
+
 test('directional price labels show signed ct/kWh and unavailable rates', () => {
   const { card, states, prefix } = setup();
   const sensor = states[`sensor.${prefix}_current_price`];
