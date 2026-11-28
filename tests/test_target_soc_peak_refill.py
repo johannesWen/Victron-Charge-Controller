@@ -324,6 +324,45 @@ async def test_exhausted_budget_aims_for_zero_import_until_rollover(target_contr
     assert ess_flow(control, 2500) == (2500, 0)
 
 
+@pytest.mark.parametrize(
+    "target_control",
+    [{"entities": {**BATTERY_CONFIG["entities"], CONF_GRID_CONSUMPTION_ENTITY: IMPORT}}],
+    indirect=True,
+)
+async def test_verified_budget_exhaustion_survives_live_meter_outage_until_rollover(target_control):
+    control = target_control
+    control.coord.max_grid_setpoint = 10000
+    allowed = switch_for(control, "discharge_allowed")
+    await allowed.async_turn_off()
+    control.report(6000)
+    control.report(0, source=BATTERY, notify=False)
+    report_import(control, 100)
+    await start(control)
+    for minute in range(1, 11):
+        await control.clock.advance(60)
+        report_import(control, 100 + minute / 10)
+        await sample_pair(control, 0, 6000, 0)
+    assert_allowance(control, 0)
+
+    await control.clock.advance(10)
+    control.report(None, notify=False)
+    control.states[IMPORT] = None
+    await settle(control)
+    assert_peak_status(control, "monitoring_only", "grid_missing")
+    await allowed.async_turn_on()
+    await sample_pair(control, 30, 3000, 0)
+    assert_peak_status(control, "available")
+    assert_allowance(control, 0)
+    assert_command(control, 0, ACTION_DISCHARGE, "peak_discharge")
+    assert ess_flow(control, 3000) == (0, -3000)
+
+    for elapsed in (5, 55, 100, 99):
+        await report_ess(control, elapsed, 3000)
+        assert_allowance(control, 0)
+    await report_ess(control, 1, 3000)
+    assert_allowance(control, 4000)
+
+
 @pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
 async def test_charge_is_trimmed_then_reversed_under_heavier_load(target_control):
     control = target_control
@@ -749,7 +788,9 @@ async def test_battery_discharge_with_lagging_grid_withdraws_refill_at_min(targe
 async def test_ordinary_idle_resumes_at_target_with_paired_surplus(target_control):
     control = target_control
     control.report(4500, source=SOLAR, notify=False)
-    await start_midquarter(control, demand=-4500)
+    control.report(-4500)
+    control.report(0, source=BATTERY, notify=False)
+    await start(control)
     assert_command(control, -1500, ACTION_PV_CHARGE, "solar_refill")
     assert await report_ess(control, 7, -4500) == (-1500, 3000)
 
