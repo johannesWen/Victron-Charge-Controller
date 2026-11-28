@@ -375,6 +375,14 @@ If you use PV Charge, select a separate solar surplus sensor. The controller rel
 
 With Min SOC at 20%, Target SOC at 40%, and Max SOC at 90%, the controller stops requesting scheduled or forced battery discharge at 40%. A higher SOC alone does not trigger discharge. Scheduled Charge and PV Charge can still charge past 40% up to Max SOC.
 
+During Idle, the controller can use fresh, independently measured surplus solar to refill the reserve. Refill ends at Target SOC. Without usable surplus the battery can stay below Target until a later solar opportunity or a scheduled charge.
+
+Set **Peak Import Limit** in watts to use the reserve for peak shaving during Idle and scheduled Charge. The default of `0 W` leaves peak shaving off. This setting applies to average whole-site import over fixed clock quarters starting at :00, :15, :30 and :45. Max Grid Setpoint still bounds the command sent to Victron. Export earns no import credit.
+
+A `4,000 W` limit gives each quarter a budget of 1 kWh. A 6 kW load at the start of the quarter calls for 2 kW of battery assistance. If the first ten minutes averaged 2 kW of import, the last five can average 8 kW. A 10 kW load then calls for 2 kW of assistance. The controller reduces scheduled grid charging first and can then discharge down to Min SOC if permitted. Unused budget alone never starts a grid charge.
+
+After a mid-quarter startup or meter outage, the controller uses the watt limit directly until it has verified usage for the quarter. At budget exhaustion it aims for zero further import. Peak shaving is best effort. Meter reporting delays, Min SOC, discharge permissions and equipment power limits can leave part of a peak on the grid.
+
 If the Grid Power reading is missing, invalid, or more than 120 seconds old, the switch reports the reason and the controller pauses grid charging. The reserve stays protected. PV Charge can continue when its solar source supplies a valid reading. A fresh valid grid reading permits grid charging to resume under the existing schedule and controls. Turning the mode off restores the ordinary Min/Max SOC rules.
 
 If the previous Target SOC cannot be recovered after a restart, or if the restored SOC limits are inconsistent, the switch stays on and pauses active control. Set Target SOC again between Min SOC and Max SOC, correct the limits, or turn the mode off. Controller Off and watchdog stops use the configured Idle Setpoint. Victron's own load management can still move the battery SOC.
@@ -411,6 +419,7 @@ Existing settings and schedules remain saved.
 | Grid Feed-in Control Enabled | Switch | Enables price-based grid feed-in limiting. |
 | Min SOC | Number | Minimum battery charge level. |
 | Target SOC | Number | Reserve level for ordinary discharge while Target SOC Mode is on. |
+| Peak Import Limit | Number | Fixed quarter-hour average import limit in watts for Target SOC Mode. Set to zero to turn peak shaving off. |
 | Target SOC Mode | Switch | Enable the reserve and require fresh whole-site grid power for grid charging. |
 | Max SOC | Number | Maximum battery charge level. |
 | SOC Hysteresis | Number | Buffer before charging or discharging resumes at a battery limit. |
@@ -501,6 +510,7 @@ Change these values through the dashboard or Home Assistant entities.
 | --- | --- |
 | Min SOC | 10% |
 | Target SOC | 50% |
+| Peak Import Limit | 0 W |
 | Target SOC Mode | Off |
 | Max SOC | 95% |
 | SOC Hysteresis | 2% |
