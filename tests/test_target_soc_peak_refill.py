@@ -929,6 +929,36 @@ async def test_buffered_solar_report_from_before_outage_cannot_restore_refill(ta
     assert_command(control, -1500, ACTION_PV_CHARGE, "solar_refill")
 
 
+@pytest.mark.parametrize("target_control", [SOLAR_CONFIG], indirect=True)
+async def test_equal_time_standalone_solar_increase_cannot_authorize_export(target_control):
+    control = target_control
+    control.coord.charge_power = 1000
+    await control.clock.advance(7)
+    control.report(20, source=SOC, notify=False)
+    control.report(None, source=GRID, notify=False)
+    control.report(500, source=SOLAR, notify=False)
+    await start(control)
+    assert_command(control, 0, ACTION_PV_CHARGE, "solar_refill")
+    assert ess_flow(control, -500) == (0, 500)
+
+    accepted = control.states[SOLAR].last_reported
+    control.coord.hass.services.async_call.reset_mock()
+    control.report(2500, source=SOLAR)
+    assert control.states[SOLAR].last_reported == accepted
+    await settle(control)
+    commands = writes(control.coord)
+    assert all(value >= 0 for value in commands), commands
+    assert_command(control, 0)
+    assert ess_flow(control, -500) == (0, 500)
+
+    await control.clock.advance(7)
+    control.report(2500, source=SOLAR)
+    await settle(control)
+    assert_status(control, "missing")
+    assert_command(control, -1500, ACTION_PV_CHARGE, "solar_refill")
+    assert ess_flow(control, -2500) == (-1500, 1000)
+
+
 @pytest.mark.parametrize(
     "target_control",
     [{"soc": 32, "entities": {**BATTERY_CONFIG["entities"], CONF_SOLAR_SURPLUS_ENTITY: SOLAR}}],
@@ -1099,6 +1129,7 @@ async def test_off_while_refill_write_is_pending_clears_ram_before_refresh_retur
     control.coord.charge_power = 1000
     control.report(0, source=SOLAR)
     await start(control)
+    await control.clock.advance(1)
     calls = control.coord.hass.services.async_call
     write = calls.side_effect
     issued, released = asyncio.Event(), asyncio.Event()
