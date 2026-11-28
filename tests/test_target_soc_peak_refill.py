@@ -265,6 +265,24 @@ async def test_grid_without_independent_battery_only_monitors_allowance(target_c
 
 
 @pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
+@pytest.mark.parametrize("skew_ms", [1000, 1001], ids=["one-second", "over-one-second"])
+async def test_peak_pair_requires_acquisitions_within_one_second(target_control, skew_ms):
+    control = target_control
+    await control.clock.advance(180)
+    control.report(6000)
+    control.report(0, source=BATTERY, notify=False)
+    control.states[BATTERY].last_reported -= timedelta(milliseconds=skew_ms)
+    await start(control)
+    assert_allowance(control, 4000)
+    if skew_ms == 1000:
+        assert_peak_status(control, "available")
+        assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+    else:
+        assert_peak_status(control, "monitoring_only", "unpaired_reports")
+        assert_command(control, 0, ACTION_IDLE, "none")
+
+
+@pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
 @pytest.mark.parametrize("problem", ["missing", "invalid", "stale", "unpaired", "out-of-order"])
 async def test_bad_battery_telemetry_suspends_peak_control_until_fresh_pair(target_control, problem):
     control = target_control
