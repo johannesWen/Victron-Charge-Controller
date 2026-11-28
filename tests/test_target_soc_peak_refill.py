@@ -127,6 +127,14 @@ def report_import(control, kwh, *, source=IMPORT, last_reset=None):
     )
 
 
+def report_wrong_grid_class(control, watts):
+    now = dt_util.utcnow()
+    control.states[GRID] = State(
+        GRID, str(watts), {"unit_of_measurement": "W", "device_class": "energy"},
+        last_reported=now, last_updated=now, last_changed=now,
+    )
+
+
 async def test_peak_import_limit_defaults_to_disabled(target_control):
     control = target_control
     assert control.coord.peak_import_limit == 0
@@ -576,12 +584,8 @@ async def test_rejected_grid_report_does_not_restart_uncapped_charge(target_cont
 
     await control.clock.advance(7)
     control.report(0, source=BATTERY, notify=False)
-    stamp = dt_util.utcnow()
     if bad_report == "invalid_class":
-        control.states[GRID] = State(
-            GRID, "4000", {"unit_of_measurement": "W", "device_class": "energy"},
-            last_reported=stamp, last_updated=stamp, last_changed=stamp,
-        )
+        report_wrong_grid_class(control, 4000)
     else:
         control.report(200, notify=False)
         control.states[GRID].last_reported = accepted - timedelta(seconds=1)
@@ -590,6 +594,27 @@ async def test_rejected_grid_report_does_not_restart_uncapped_charge(target_cont
         assert_status(control, "invalid")
         assert_peak_status(control, "monitoring_only", "grid_invalid")
     assert_command(control, 0, ACTION_IDLE, "none")
+
+
+@pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
+async def test_invalid_zero_reports_pause_charge_without_earning_headroom(target_control):
+    control = target_control
+    control.report(6000)
+    control.report(0, source=BATTERY, notify=False)
+    await start(control, action=ACTION_CHARGE)
+    for _ in range(9):
+        await control.clock.advance(60)
+        report_wrong_grid_class(control, 0)
+        await settle(control)
+        assert_status(control, "invalid")
+        assert_peak_status(control, "monitoring_only", "grid_invalid")
+        assert control.coord.data.peak_allowance_w is None
+        assert_command(control, 0, ACTION_IDLE, "none")
+
+    await sample_pair(control, 60, 6000, 0)
+    assert_status(control, "ready")
+    assert_peak_status(control, "available")
+    assert_allowance(control, 4000)
 
 
 @pytest.mark.parametrize("target_control", [{"entities": {CONF_GRID_CONSUMPTION_ENTITY: IMPORT}}], indirect=True)
