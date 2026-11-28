@@ -272,6 +272,10 @@ const SETTINGS_HELP = {
     'Example: Charge Power requests 5000 W, but Max Grid Setpoint is 3000 W. The grid target is limited to 3000 W, even if Grid Consumer asks for more.',
     'The controller keeps active targets between Min and Max Grid Setpoint. Off uses Idle Setpoint directly. Actual grid power also depends on the Victron system, solar power and household loads.',
   ],
+  peak_import_limit: [
+    'Sets the best-effort average grid import limit for each fixed 15-minute interval in Target SOC Mode. Set 0 W to disable peak shaving.',
+    'Example: 4000 W allows 1 kWh of grid import per quarter hour. If a peak would exceed that budget, the controller can reduce grid charging or use the battery reserve within its operating limits.',
+  ],
   cheapest_hours_auto_charge: [
     'In Absolute mode, sets the total time Auto may choose for grid charging. It chooses the cheapest available periods at or below Charge Price Threshold, from now onward. Those periods can be on different days.',
     'Example: 1 h can select four 15-minute periods. A setting of 0.25 h means 15 minutes. If your price feed has only whole-hour periods, 0.25 h cannot select any of them. The controller never splits a price period to fit.',
@@ -1210,7 +1214,7 @@ class VictronChargeControllerCard extends LitElement {
   _renderTargetSocMode() {
     const state = this._state('switch', 'target_soc_mode');
     if (!state) return nothing;
-    const { source_entity: source, status } = state.attributes ?? {};
+    const { source_entity: source, status, reserve_intervention: intervention } = state.attributes ?? {};
     const on = state.state === 'on';
     const available = on || state.state === 'off';
     const disabled = !available || (!on && !source);
@@ -1221,12 +1225,17 @@ class VictronChargeControllerCard extends LitElement {
       invalid: `Check that ${source} is available and reports a numeric power reading in W or kW.`,
       stale: `Check that ${source} is connected and sending fresh readings.`,
     })[status];
+    const active = on ? ({
+      solar_refill: 'Refilling the battery reserve with surplus solar.',
+      peak_trim: 'Reducing grid charging to shave an import peak.',
+      peak_discharge: 'Using the battery reserve to shave an import peak.',
+    })[intervention] : '';
     const message = !available
       ? `Target SOC Mode switch is unavailable.${source ? '' : ` If setup is incomplete, select ${meterSelection}.`}`
       : on && status === 'invalid_bounds'
         ? 'Active control is paused. In Settings → Battery Limits, set Target SOC again to a value above Min SOC and below Max SOC, even if the displayed target already looks valid. Adjust Min SOC or Max SOC if needed, or turn off Target SOC Mode.'
-      : on && meterIssue ? `Grid charging is paused. ${meterIssue}`
-      : on && status === 'ready' ? 'Grid power readings are available.'
+      : on && meterIssue ? `Grid charging is paused. ${meterIssue}${active ? ` ${active}` : ''}`
+      : on && status === 'ready' ? active || 'Grid power readings are available.'
       : !on && !source ? configure : '';
     return html`
       ${this._renderToggle('Target SOC Mode', 'target_soc_mode', disabled, disabled ? message : '')}
@@ -1309,6 +1318,28 @@ class VictronChargeControllerCard extends LitElement {
         </div>
       </div>
     `;
+  }
+
+  _renderPeakImportLimit() {
+    const key = 'peak_import_limit';
+    const value = this._val('number', key);
+    if (!Number.isFinite(parseFloat(value))) return nothing;
+    const { min, max, step } = this._sliderLimits(key);
+    return html`
+      <div class="control-row peak-import-limit-field">
+        ${this._renderHelpLabel('Peak Import Limit', key, 'control-label', ' W')}
+        <input type="number" aria-label="Peak Import Limit (W)" required
+          min=${min} max=${max} step=${step} .value=${value}
+          @change=${({ target }) => {
+            if (!target.reportValidity()) return;
+            const submitted = target.value;
+            this._setNumber(key, submitted, () => {
+              if (target.value === submitted) target.value = this._val('number', key);
+            });
+          }}
+          @keydown=${e => { if (e.key === 'Enter' && !e.isComposing) e.target.blur(); }}>
+        <span aria-hidden="true">W</span>
+      </div>`;
   }
 
   _renderSlider(label, numberKey, unit = '', disabled = false) {
@@ -1801,6 +1832,7 @@ class VictronChargeControllerCard extends LitElement {
         ${this._renderSlider('Idle Setpoint', 'idle_setpoint', ' W')}
         ${this._renderSlider('Min Grid Setpoint', 'min_grid_setpoint', ' W')}
         ${this._renderSlider('Max Grid Setpoint', 'max_grid_setpoint', ' W')}
+        ${this._renderPeakImportLimit()}
       `)}
 
       <!-- Keep automatic scheduling settings available in every control mode. -->
@@ -3852,12 +3884,14 @@ class VictronChargeControllerCard extends LitElement {
         display: flex; align-items: center; justify-content: space-between;
         gap: 8px; margin: 6px 0;
       }
-      .price-formula-field input {
+      .control-row.peak-import-limit-field > .control-label { width: auto; }
+      .peak-import-limit-field input { flex: 1; }
+      :is(.price-formula-field, .peak-import-limit-field) input {
         box-sizing: border-box; min-width: 0; width: 50%; min-height: 36px;
         padding: 4px 8px; font: inherit; color: var(--vcc-text);
         background: var(--vcc-bg); border: 1px solid var(--vcc-border); border-radius: 6px;
       }
-      .price-formula-field input:focus-visible { outline: 2px solid var(--vcc-accent); }
+      :is(.price-formula-field, .peak-import-limit-field) input:focus-visible { outline: 2px solid var(--vcc-accent); }
 
       /* ── Slider ────────────────────────────────── */
       .slider-wrap {

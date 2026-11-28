@@ -158,6 +158,48 @@ test('Settings Target SOC uses live number limits and commits through the shared
   assert.doesNotMatch(card.render(), /aria-label=Target SOC min=/);
 });
 
+test('Settings shows and saves the Peak Import Limit independently of Max Grid Setpoint', async () => {
+  const { card, templates, calls, states, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  const entityId = `number.new_${prefix}_peak_import_limit_2`;
+  const maxGrid = `number.${prefix}_max_grid_setpoint`;
+  states[maxGrid] = { state: '5000', attributes: { min: 0, max: 6000, step: 100 } };
+  assert.doesNotMatch(card.render(), /aria-label="Peak Import Limit \(W\)"/);
+
+  const peak = { state: '0', attributes: { min: 0, max: 100000, step: 100 } };
+  card.hass = { ...card.hass, states: { ...states, [entityId]: peak } };
+  card.render();
+  const field = templates.find(node => node.strings.join('').includes('aria-label="Peak Import Limit (W)"'));
+  assert.deepEqual(['min', 'max', 'step', '.value'].map(name => binding(field, name)),
+    [0, 100000, 100, '0']);
+
+  const input = { value: '', reportValidity: () => false };
+  binding(field, '@change')({ target: input });
+  assert.equal(calls.length, 0);
+  input.value = '20000';
+  input.reportValidity = () => true;
+  input.blur = () => binding(field, '@change')({ target: input });
+  binding(field, '@keydown')({ key: 'Enter', target: input });
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['number', 'set_value', { entity_id: entityId, value: 20000 }]]);
+  assert.equal(states[maxGrid].state, '5000');
+  peak.state = 'unavailable';
+  assert.doesNotMatch(card.render(), /aria-label="Peak Import Limit \(W\)"/);
+});
+
+for (const [status, intervention, message] of [
+  ['ready', 'peak_trim', 'Reducing grid charging to shave an import peak.'],
+  ['ready', 'peak_discharge', 'Using the battery reserve to shave an import peak.'],
+  ['stale', 'solar_refill', 'Grid charging is paused. Check that sensor.meter is connected and sending fresh readings. Refilling the battery reserve with surplus solar.'],
+]) test(`Target SOC Mode reports ${intervention} in Settings`, () => {
+  const { card, templates, states, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  states[`switch.${prefix}_target_soc_mode`] = { state: 'on', attributes: {
+    source_entity: 'sensor.meter', status, reserve_intervention: intervention,
+  } };
+  card.render();
+  assert.ok(templates.some(node => node.strings.join('').includes('role="status"') && node.values.includes(message)));
+});
+
 test('directional price labels show signed ct/kWh and unavailable rates', () => {
   const { card, states, prefix } = setup();
   const sensor = states[`sensor.${prefix}_current_price`];
@@ -607,7 +649,7 @@ for (const relative of ['off', 'on']) test(`every Settings help dialog has an ex
   const { card, templates, calls, states, prefix } = relativeSetup(relative);
   states[`switch.${prefix}_grid_feed_in_control`] = { state: 'on', attributes: {} };
   for (const key of ['charge_power', 'discharge_power', 'pv_charging_battery_share',
-    'min_soc', 'max_soc', 'soc_hysteresis', 'idle_setpoint', 'min_grid_setpoint', 'max_grid_setpoint',
+    'min_soc', 'max_soc', 'soc_hysteresis', 'idle_setpoint', 'min_grid_setpoint', 'max_grid_setpoint', 'peak_import_limit',
     'grid_feed_in_price_threshold', 'default_max_grid_feed_in', 'reduced_max_grid_feed_in']) {
     states[`number.${prefix}_${key}`] = { state: '1', attributes: { min: 0, max: 100, step: 1 } };
   }
@@ -630,7 +672,7 @@ for (const relative of ['off', 'on']) test(`every Settings help dialog has an ex
     }
   }
   assert.ok(topics.has('price_formulas'));
-  assert.equal(topics.size, 31, 'all Settings help topics are reachable');
+  assert.equal(topics.size, 32, 'all Settings help topics are reachable');
   card._helpTopic = null;
   assert.match(card._renderHelpDialog('settings', 'Settings'), /SOC means battery level/);
   assert.equal(calls.length, 0);
