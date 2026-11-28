@@ -1,5 +1,7 @@
 """Peak shaving and solar reserve refill through simulated HA device I/O."""
 
+import asyncio
+from datetime import timedelta
 from unittest.mock import MagicMock
 
 import pytest
@@ -60,10 +62,10 @@ async def meter(control, seconds, watts, *, unit="W", notify=True):
     await settle(control)
 
 
-async def site_load(control, seconds, demand, *, unit="W"):
+async def sample_pair(control, seconds, grid, battery, *, unit="W"):
     await control.clock.advance(seconds)
-    # Report the site's actual flow after the last RAM command took effect.
-    await meter(control, 0, demand + ram(control), unit=unit)
+    control.report(battery, source=BATTERY, notify=False)
+    await meter(control, 0, grid, unit=unit)
 
 
 def ess_flow(control, demand, *, charge_limit=5000, discharge_limit=5000):
@@ -72,11 +74,10 @@ def ess_flow(control, demand, *, charge_limit=5000, discharge_limit=5000):
     return demand + battery, battery
 
 
-async def report_ess(control, seconds, demand, *, unit="W"):
+async def report_ess(control, seconds, demand, *, unit="W", discharge_limit=5000):
     await control.clock.advance(seconds)
-    grid, battery = ess_flow(control, demand)
-    control.report(battery, source=BATTERY, notify=False)
-    await meter(control, 0, grid, unit=unit)
+    grid, battery = ess_flow(control, demand, discharge_limit=discharge_limit)
+    await sample_pair(control, 0, grid, battery, unit=unit)
     return grid, battery
 
 
@@ -103,6 +104,11 @@ def assert_allowance(control, watts):
     assert control.switch.extra_state_attributes["peak_allowance_w"] == pytest.approx(watts, abs=0.001)
 
 
+def assert_peak_status(control, status, reason=None):
+    assert control.coord.data.peak_control_status == status
+    assert control.coord.data.peak_control_reason == reason
+
+
 def report_import(control, kwh, *, source=IMPORT, last_reset=None):
     now = dt_util.utcnow()
     attributes = {"unit_of_measurement": "kWh", "device_class": "energy", "state_class": "total_increasing"}
@@ -121,6 +127,7 @@ async def test_peak_import_limit_defaults_to_disabled(target_control):
     await start(control, limit=0)
     assert_command(control, 0, ACTION_IDLE, "none")
     assert control.switch.extra_state_attributes["peak_allowance_w"] is None
+    assert_peak_status(control, "disabled")
 
 
 @pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
@@ -130,11 +137,13 @@ async def test_fresh_quarter_shaves_immediately_and_sustains_assistance(target_c
     control.report(6 if unit == "kW" else 6000, unit)
     control.report(0, source=BATTERY, notify=False)
     await start(control)
+    assert not switch_for(control, "battery_power_control_enabled").is_on
     assert ess_flow(control, 6000) == (4000, -2000)
     assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
     assert writes(control.coord)[-1] == 4000
     assert_allowance(control, 4000)
     assert_status(control, "ready")
+    assert_peak_status(control, "available")
 
     # The meter sees the household's 6 kW demand after the battery response.
     # A later identical report refreshes only last_reported, with no state-change event.
@@ -171,6 +180,61 @@ async def test_fresh_equal_grid_report_can_reveal_a_changed_load(target_control)
 
 
 @pytest.mark.parametrize(
+    ("target_control", "reason"),
+    [({}, "battery_missing"), ({"entities": {CONF_BATTERY_POWER_ENTITY: GRID}}, "shared_source")],
+    indirect=["target_control"], ids=["grid-only", "aliased-battery"],
+)
+async def test_grid_without_independent_battery_only_monitors_allowance(target_control, reason):
+    control = target_control
+    control.report(6000)
+    await start(control)
+    assert_allowance(control, 4000)
+    assert_peak_status(control, "monitoring_only", reason)
+    assert_command(control, 0, ACTION_IDLE, "none")
+
+
+@pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
+@pytest.mark.parametrize("problem", ["missing", "invalid", "stale", "unpaired"])
+async def test_bad_battery_telemetry_suspends_peak_control_until_fresh_pair(target_control, problem):
+    control = target_control
+    await control.clock.advance(180)
+    control.report(6000)
+    control.report(0, source=BATTERY, notify=False)
+    await start(control)
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+    assert await report_ess(control, 7, 6000) == (4000, -2000)
+
+    if problem in ("missing", "invalid"):
+        await control.clock.advance(7)
+        control.report(None if problem == "missing" else "nan", source=BATTERY, notify=False)
+        await meter(control, 0, 6000)
+    else:
+        await meter(control, 125 if problem == "stale" else 30, 6000)
+    reason = "unpaired_reports" if problem == "unpaired" else f"battery_{problem}"
+    assert_peak_status(control, "monitoring_only", reason)
+    assert_command(control, 0, ACTION_IDLE, "none")
+
+    await sample_pair(control, 7, 6000, 0)
+    assert_peak_status(control, "available")
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+
+
+@pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
+async def test_idle_load_drop_returns_to_battery_neutral_without_grid_refill(target_control):
+    control = target_control
+    await control.clock.advance(180)
+    control.report(6000)
+    control.report(0, source=BATTERY, notify=False)
+    await start(control)
+    assert await report_ess(control, 7, 6000) == (4000, -2000)
+
+    # The old command initially draws grid power into the battery as demand drops.
+    assert await report_ess(control, 7, 300) == (4000, 3700)
+    assert_command(control, 300, ACTION_IDLE, "none")
+    assert ess_flow(control, 300) == (300, 0)
+
+
+@pytest.mark.parametrize(
     ("early_watts", "late_watts", "allowance"),
     [(2000, 10_000, 8000), (-2000, 14_000, 12_000)],
     ids=["quiet-import", "export-earns-no-credit"],
@@ -199,115 +263,139 @@ async def test_quiet_minutes_leave_only_unused_import_budget(target_control, ear
     assert_command(control, late_watts - 3000, ACTION_DISCHARGE, "peak_discharge")
 
 
-async def test_peak_command_respects_the_configured_grid_setpoint_floor(target_control):
+@pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
+async def test_peak_command_respects_the_configured_grid_bound(target_control):
     control = target_control
-    control.coord.min_grid_setpoint = -1250
+    control.coord.max_grid_setpoint = 3500
     control.report(6000)
+    control.report(0, source=BATTERY, notify=False)
     await start(control)
-    assert_command(control, -1250, ACTION_DISCHARGE, "peak_discharge")
-    assert min(writes(control.coord)) == -1250
-
-
-async def test_exhausted_budget_aims_for_zero_import_until_rollover(target_control):
-    control = target_control
-    allowed = switch_for(control, "discharge_allowed")
-    await allowed.async_turn_off()
-    control.report(6000)
-    await start(control)
-    for elapsed in QUIET_INTERVALS:
-        await meter(control, elapsed, 6000, notify=False)
-    assert_allowance(control, 0)
-    assert_command(control, 0, ACTION_IDLE)
-
-    control.report(2500, notify=False)
-    await allowed.async_turn_on()
-    await settle(control)
-    assert_command(control, -2500, ACTION_DISCHARGE, "peak_discharge")
-    for elapsed in (5, 97, 111, 87):
-        await site_load(control, elapsed, 2500)
-    assert_allowance(control, 4000)
-    assert_command(control, 0, ACTION_IDLE, "none")
-
-
-async def test_charge_is_trimmed_then_reversed_under_heavier_load(target_control):
-    control = target_control
-    await control.clock.advance(180)
-    control.report(500)
-    await start(control, action=ACTION_CHARGE)
-    assert_command(control, 3000, ACTION_CHARGE)
-
-    await site_load(control, 7, 2500)
-    assert_allowance(control, 4000)
-    assert_command(control, 1500, ACTION_CHARGE, "peak_trim")
-    await site_load(control, 7, 2500)
-    assert_command(control, 1500, ACTION_CHARGE, "peak_trim")
-
-    await site_load(control, 7, 6000)
-    assert_command(control, -2000, ACTION_DISCHARGE, "peak_discharge")
-    await site_load(control, 7, 6000)
-    assert_command(control, -2000, ACTION_DISCHARGE, "peak_discharge")
-
-    await site_load(control, 7, 500)
-    assert_command(control, 3000, ACTION_CHARGE, "none")
-
-
-@pytest.mark.parametrize("target_control", [{"soc": 32}], indirect=True)
-async def test_peak_spends_reserve_down_to_min_and_respects_hysteresis(target_control):
-    control = target_control
-    await control.clock.advance(180)
-    control.report(6000)
-    await start(control)
-    assert_command(control, -2000, ACTION_DISCHARGE, "peak_discharge")
-
-    await control.clock.advance(7)
-    control.report(4000, notify=False)
-    control.report(20, source=SOC, notify=False)
-    await control.coord.async_refresh()
-    assert_command(control, 0, ACTION_IDLE, "none")
-    assert writes(control.coord)[-1] == 0
-
-    control.report(21, source=SOC, notify=False)
-    await meter(control, 7, 6000)
-    assert_command(control, 0, ACTION_IDLE, "none")
-    control.report(23, source=SOC, notify=False)
-    await meter(control, 7, 6000, notify=False)
-    assert_command(control, -2000, ACTION_DISCHARGE, "peak_discharge")
+    assert_command(control, 3500, ACTION_DISCHARGE, "peak_discharge")
+    assert ess_flow(control, 6000) == (3500, -2500)
 
 
 @pytest.mark.parametrize(
     "target_control",
-    [{"entities": {CONF_MAX_DISCHARGE_POWER_ENTITY: DISCHARGE_LIMIT}}],
+    [{"entities": {**BATTERY_CONFIG["entities"], CONF_GRID_CONSUMPTION_ENTITY: IMPORT}}],
+    indirect=True,
+)
+@pytest.mark.parametrize("flat_counter", [False, True], ids=["live-only", "flat-counter"])
+async def test_exhausted_budget_aims_for_zero_import_until_rollover(target_control, flat_counter):
+    control = target_control
+    allowed = switch_for(control, "discharge_allowed")
+    await allowed.async_turn_off()
+    control.report(6000)
+    if flat_counter:
+        report_import(control, 100)
+    await start(control)
+    for elapsed in QUIET_INTERVALS:
+        await control.clock.advance(elapsed)
+        if flat_counter:
+            report_import(control, 100)
+        await meter(control, 0, 6000, notify=False)
+    assert_allowance(control, 0)
+    assert_peak_status(control, "monitoring_only", "battery_missing")
+
+    await allowed.async_turn_on()
+    await sample_pair(control, 0, 2500, 0)
+    assert_command(control, 0, ACTION_DISCHARGE, "peak_discharge")
+    assert ess_flow(control, 2500) == (0, -2500)
+    for elapsed in (5, 97, 111, 87):
+        await report_ess(control, elapsed, 2500)
+    assert_allowance(control, 4000)
+    assert ess_flow(control, 2500) == (2500, 0)
+
+
+@pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
+async def test_charge_is_trimmed_then_reversed_under_heavier_load(target_control):
+    control = target_control
+    await control.clock.advance(180)
+    control.report(0)
+    control.report(0, source=BATTERY, notify=False)
+    await start(control, action=ACTION_CHARGE)
+    assert_command(control, 3000, ACTION_CHARGE)
+    assert ess_flow(control, 0) == (3000, 3000)
+
+    await report_ess(control, 7, 2500)
+    assert_allowance(control, 4000)
+    assert_command(control, 4000, ACTION_CHARGE, "peak_trim")
+    assert await report_ess(control, 7, 2500) == (4000, 1500)
+    assert_command(control, 4000, ACTION_CHARGE, "peak_trim")
+
+    await report_ess(control, 7, 6000)
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+    assert await report_ess(control, 7, 6000) == (4000, -2000)
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+
+    await report_ess(control, 7, 500)
+    assert ess_flow(control, 500) == (3500, 3000)
+    assert_command(control, 3500, ACTION_CHARGE, "none")
+
+
+@pytest.mark.parametrize("target_control", [{**BATTERY_CONFIG, "soc": 32}], indirect=True)
+async def test_peak_spends_reserve_down_to_min_and_respects_hysteresis(target_control):
+    control = target_control
+    control.coord.max_grid_setpoint = 10000
+    await control.clock.advance(180)
+    control.report(6000)
+    control.report(0, source=BATTERY, notify=False)
+    await start(control)
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+
+    await control.clock.advance(7)
+    control.report(4000, notify=False)
+    control.report(-2000, source=BATTERY, notify=False)
+    control.report(20, source=SOC, notify=False)
+    await control.coord.async_refresh()
+    assert ess_flow(control, 6000) == (6000, 0)
+    assert writes(control.coord)[-1] == 6000
+
+    control.report(21, source=SOC, notify=False)
+    assert await report_ess(control, 7, 6000) == (6000, 0)
+    control.report(23, source=SOC, notify=False)
+    await report_ess(control, 7, 6000)
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+
+
+@pytest.mark.parametrize(
+    "target_control",
+    [{"entities": {**BATTERY_CONFIG["entities"], CONF_MAX_DISCHARGE_POWER_ENTITY: DISCHARGE_LIMIT}}],
     indirect=True,
 )
 async def test_active_disable_discharge_hold_blocks_charge_reversal(target_control):
     control = target_control
+    control.coord.max_grid_setpoint = 10000
     control.report(-1, source=DISCHARGE_LIMIT, notify=False)
     hold = switch_for(control, "disable_discharge")
     await hold.async_turn_on()
     await control.clock.advance(180)
-    control.report(500)
+    control.report(0)
+    control.report(0, source=BATTERY, notify=False)
     await start(control, action=ACTION_CHARGE)
     assert writes(control.coord, DISCHARGE_LIMIT)[-1] == 0
     assert_command(control, 3000, ACTION_CHARGE)
 
-    await site_load(control, 7, 6000)
-    assert_command(control, 0)
-    assert min(writes(control.coord)) == 0
+    assert await report_ess(control, 7, 6000, discharge_limit=0) == (6000, 0)
+    assert ess_flow(control, 6000) == (6000, 0)
     await hold.async_turn_off()
-    await site_load(control, 7, 6000)
+    await report_ess(control, 7, 6000)
     assert writes(control.coord, DISCHARGE_LIMIT)[-1] == -1
-    assert_command(control, -2000, ACTION_DISCHARGE, "peak_discharge")
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+    assert ess_flow(control, 6000) == (4000, -2000)
 
 
 @pytest.mark.parametrize("action", [ACTION_IDLE, ACTION_CHARGE], ids=["discharge", "charge"])
 @pytest.mark.parametrize("problem", ["stale", "missing", "invalid"])
+@pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
 async def test_meter_loss_stops_active_control_and_recovery_uses_watt_limit(target_control, action, problem):
     control = target_control
-    control.report(6000 if action == ACTION_IDLE else 500)
+    demand = 6000 if action == ACTION_IDLE else 500
+    control.report(demand)
+    control.report(0, source=BATTERY, notify=False)
     await start(control, action=action)
-    initial = -2000 if action == ACTION_IDLE else 3000
+    initial = 4000 if action == ACTION_IDLE else 3500
     assert_command(control, initial)
-    await site_load(control, 7, 6000 if action == ACTION_IDLE else 500)
+    await report_ess(control, 7, demand)
     if problem == "stale":
         await control.clock.advance(130)
     else:
@@ -316,10 +404,11 @@ async def test_meter_loss_stops_active_control_and_recovery_uses_watt_limit(targ
         await settle(control)
     assert_status(control, problem)
     assert_command(control, 0, ACTION_IDLE, "none")
+    assert_peak_status(control, "monitoring_only", f"grid_{problem}")
     assert writes(control.coord)[-1] == 0
     assert control.mode.current_option == MODE_MANUAL
 
-    await meter(control, 7, 6000 if action == ACTION_IDLE else 500)
+    await sample_pair(control, 7, demand, 0)
     assert_status(control, "ready")
     assert_allowance(control, 4000)
     assert_command(control, initial)
@@ -327,11 +416,11 @@ async def test_meter_loss_stops_active_control_and_recovery_uses_watt_limit(targ
 
 @pytest.mark.parametrize("target_control", [{"entities": {CONF_GRID_CONSUMPTION_ENTITY: IMPORT}}], indirect=True)
 @pytest.mark.parametrize(
-    ("early_watts", "later_kwh", "allowance", "late_watts", "command"),
-    [(None, 100.5, 6000, 8000, -2000), (None, 1, 4000, 8000, -3000), (2000, 100 + 1 / 3, 8000, 10000, -2000)],
+    ("early_watts", "later_kwh", "allowance", "late_watts"),
+    [(None, 100.5, 6000, 8000), (None, 1, 4000, 8000), (2000, 100 + 1 / 3, 8000, 10000)],
     ids=["verified-delta", "meter-reset", "live-and-cumulative-counted-once"],
 )
-async def test_midquarter_uses_only_verified_import(target_control, early_watts, later_kwh, allowance, late_watts, command):
+async def test_midquarter_uses_only_verified_import(target_control, early_watts, later_kwh, allowance, late_watts):
     control = target_control
     control.report(early_watts)
     report_import(control, 100)
@@ -345,7 +434,7 @@ async def test_midquarter_uses_only_verified_import(target_control, early_watts,
     await meter(control, 0, late_watts)
     assert_status(control, "ready")
     assert_allowance(control, allowance)
-    assert_command(control, command, ACTION_DISCHARGE, "peak_discharge")
+    assert_peak_status(control, "monitoring_only", "battery_missing")
 
 
 @pytest.mark.parametrize("target_control", [{"entities": {CONF_GRID_CONSUMPTION_ENTITY: IMPORT}}], indirect=True)
@@ -377,6 +466,26 @@ async def test_replacing_the_cumulative_meter_preserves_live_quarter_history(tar
     await meter(control, 0, 10000)
     assert_status(control, "ready")
     assert_allowance(control, 8000)
+
+
+@pytest.mark.parametrize("target_control", [{"entities": {CONF_GRID_CONSUMPTION_ENTITY: IMPORT}}], indirect=True)
+async def test_delayed_grid_sample_after_counter_does_not_resume_unbounded_charge(target_control):
+    control = target_control
+    control.report(None)
+    report_import(control, 100)
+    await start(control, action=ACTION_CHARGE)
+    await control.clock.advance(180)
+    report_import(control, 100.5)
+    await settle(control)
+    control.coord.hass.services.async_call.reset_mock()
+
+    await control.clock.advance(1)
+    control.report(7000, notify=False)
+    control.states[GRID].last_reported = dt_util.utcnow() - timedelta(seconds=2)
+    await settle(control)
+    assert_status(control, "ready")
+    assert_command(control, 0, ACTION_IDLE, "none")
+    assert not any(value > 0 for value in writes(control.coord))
 
 
 @pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
@@ -495,6 +604,91 @@ async def test_refill_continues_on_grid_loss_but_stops_on_solar_loss(target_cont
     assert max(writes(control.coord)) == 0
 
 
+@pytest.mark.parametrize(
+    "target_control",
+    [{"soc": 32, "entities": {**BATTERY_CONFIG["entities"], CONF_SOLAR_SURPLUS_ENTITY: SOLAR}}],
+    indirect=True,
+)
+@pytest.mark.parametrize("grid_ready", [True, False], ids=["grid-ready", "grid-missing"])
+async def test_newer_battery_discharge_at_min_overrides_older_solar_surplus(target_control, grid_ready):
+    control = target_control
+    control.coord.charge_power = 1000
+    control.report(2500, source=SOLAR)
+    control.report(-2500)
+    control.report(0, source=BATTERY, notify=False)
+    await start(control)
+    assert_command(control, -1500, ACTION_PV_CHARGE, "solar_refill")
+    assert ess_flow(control, -2500) == (-1500, 1000)
+
+    # The sun goes behind a cloud before the independent solar meter reports it.
+    await control.clock.advance(7)
+    control.report(20, source=SOC, notify=False)
+    control.report(-1500, source=BATTERY, notify=False)
+    control.report(-1500 if grid_ready else None, notify=False)
+    await control.coord.async_refresh()
+    assert_command(control, 0, ACTION_IDLE, "none")
+    assert ess_flow(control, 0) == (0, 0)
+
+
+@pytest.mark.parametrize("target_control", [SOLAR_CONFIG], indirect=True)
+async def test_refill_reports_when_setpoint_bounds_cannot_limit_charge_power(target_control):
+    control = target_control
+    control.coord.charge_power = 1000
+    control.coord.min_grid_setpoint = -500
+    control.report(4500, source=SOLAR)
+    control.report(-4500)
+    await start(control)
+    assert_command(control, -500)
+    assert ess_flow(control, -4500) == (-500, 4000)
+    assert_peak_status(control, "limited", "setpoint_bounds")
+
+
+@pytest.mark.parametrize("target_control", [SOLAR_CONFIG], indirect=True)
+async def test_off_while_refill_write_is_pending_clears_ram_before_refresh_returns(target_control):
+    control = target_control
+    control.coord.charge_power = 1000
+    control.report(0, source=SOLAR)
+    await start(control)
+    calls = control.coord.hass.services.async_call
+    write = calls.side_effect
+    issued, released = asyncio.Event(), asyncio.Event()
+
+    async def delay_refill(domain, service, data, **kwargs):
+        if data.get("entity_id") == RAM and data["value"] < 0 and not issued.is_set():
+            issued.set()
+            await released.wait()
+        await write(domain, service, data, **kwargs)
+
+    calls.side_effect = delay_refill
+    control.report(2500, source=SOLAR, notify=False)
+    task = asyncio.create_task(control.coord.async_refresh())
+    try:
+        await asyncio.wait_for(issued.wait(), timeout=2)
+        control.coord.control_mode = MODE_OFF
+    finally:
+        released.set()
+        await task
+    assert writes(control.coord)[-2:] == [-1500, 0]
+    assert_command(control, 0, ACTION_IDLE, "none")
+
+
+@pytest.mark.parametrize("target_control", [{**BATTERY_CONFIG, "soc": 32}], indirect=True)
+async def test_infeasible_min_soc_target_uses_most_protective_grid_bound(target_control):
+    control = target_control
+    control.coord.max_grid_setpoint = 4500
+    await control.clock.advance(180)
+    control.report(6000)
+    control.report(0, source=BATTERY, notify=False)
+    await start(control)
+    assert await report_ess(control, 7, 6000) == (4000, -2000)
+
+    control.report(20, source=SOC, notify=False)
+    await control.coord.async_refresh()
+    assert_command(control, 4500)
+    assert ess_flow(control, 6000) == (4500, -1500)
+    assert_peak_status(control, "limited", "setpoint_bounds")
+
+
 @pytest.mark.parametrize("target_control", [SOLAR_CONFIG], indirect=True)
 @pytest.mark.parametrize(
     ("mode", "action"),
@@ -562,17 +756,24 @@ async def test_explicit_charge_can_pass_target_and_stops_at_max(target_control, 
     assert_command(control, 0, ACTION_IDLE, "none")
 
 
-@pytest.mark.parametrize("target_control", [SOLAR_CONFIG], indirect=True)
+@pytest.mark.parametrize(
+    "target_control",
+    [{"soc": 32, "entities": {**BATTERY_CONFIG["entities"], CONF_SOLAR_SURPLUS_ENTITY: SOLAR}}],
+    indirect=True,
+)
 @pytest.mark.parametrize("stop", ["off", "watchdog", "target-toggle"])
 async def test_peak_has_priority_over_refill_and_each_stop_clears_active_ram(target_control, stop):
     control = target_control
     control.report(4500, source=SOLAR)
     control.report(6000)
+    control.report(0, source=BATTERY, notify=False)
     await start(control)
-    assert_command(control, -2000, ACTION_DISCHARGE, "peak_discharge")
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+    assert ess_flow(control, 6000) == (4000, -2000)
 
-    await site_load(control, 7, 0)
+    await report_ess(control, 7, -4500)
     assert_command(control, -1500, ACTION_PV_CHARGE, "solar_refill")
+    assert ess_flow(control, -4500) == (-1500, 3000)
     if stop == "off":
         await control.mode.async_select_option(MODE_OFF)
     elif stop == "watchdog":
