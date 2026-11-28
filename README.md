@@ -381,7 +381,7 @@ Set **Peak Import Limit** in watts to use the reserve for peak shaving during Id
 
 A `4,000 W` limit gives each quarter a budget of 1 kWh. A 6 kW load at the start of the quarter calls for 2 kW of battery assistance. If the first ten minutes averaged 2 kW of import, the last five can average 8 kW. A 10 kW load then calls for 2 kW of assistance. The controller reduces scheduled grid charging first and can then discharge down to Min SOC if permitted. Unused budget alone never starts a grid charge.
 
-After a mid-quarter startup or meter outage, the controller uses the watt limit directly until it has verified usage for the quarter. At budget exhaustion it aims for zero further import. Peak shaving is best effort. Meter reporting delays, Min SOC, discharge permissions and equipment power limits can leave part of a peak on the grid.
+After a mid-quarter startup or meter outage, the controller uses the watt limit directly until it has verified usage for the quarter. At budget exhaustion it aims for zero further import. Peak shaving is best effort. Meter reporting delays, Min SOC, discharge permissions and equipment power limits can leave part of a peak on the grid. The grid meter measures import at the connection. Use battery power telemetry to see how much assistance the battery actually delivered.
 
 If the Grid Power reading is missing, invalid, or more than 120 seconds old, the switch reports the reason and the controller pauses grid charging. The reserve stays protected. PV Charge can continue when its solar source supplies a valid reading. A fresh valid grid reading permits grid charging to resume under the existing schedule and controls. Turning the mode off restores the ordinary Min/Max SOC rules.
 
