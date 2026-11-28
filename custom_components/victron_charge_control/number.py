@@ -169,6 +169,16 @@ NUMBERS: tuple[VictronCCNumberDescription, ...] = (
         default_value=DEFAULT_MAX_GRID_SETPOINT,
     ),
     VictronCCNumberDescription(
+        key="peak_import_limit",
+        translation_key="peak_import_limit",
+        icon="mdi:transmission-tower-import",
+        native_unit_of_measurement=UnitOfPower.WATT,
+        native_max_value=100000,
+        native_step=100,
+        coordinator_attr="peak_import_limit",
+        default_value=0,
+    ),
+    VictronCCNumberDescription(
         key="cheapest_hours",
         translation_key="cheapest_hours",
         icon="mdi:clock-fast",
@@ -304,8 +314,7 @@ class VictronCCNumber(CoordinatorEntity[VictronChargeControlCoordinator], Number
             manufacturer="Victron Energy",
             entry_type=DeviceEntryType.SERVICE,
         )
-        # Use box mode for thresholds
-        if "threshold" in description.key:
+        if "threshold" in description.key or description.key == "peak_import_limit":
             self._attr_mode = NumberMode.BOX
 
     @property
@@ -375,6 +384,8 @@ class VictronCCNumber(CoordinatorEntity[VictronChargeControlCoordinator], Number
                     return
                 if attr in (*POWER_LIMIT_KEYS, "idle_setpoint"):
                     value = min(self.native_max_value, max(self.native_min_value, value))
+                if attr == "peak_import_limit" and not self.native_min_value <= value <= self.native_max_value:
+                    return
                 self._apply_value(attr, value)
             except (ValueError, TypeError):
                 return

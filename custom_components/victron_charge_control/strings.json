@@ -270,6 +270,9 @@
       "max_grid_setpoint": {
         "name": "Max Grid Setpoint"
       },
+      "peak_import_limit": {
+        "name": "Peak Import Limit"
+      },
       "cheapest_hours": {
         "name": "Cheapest Hours (Auto Charge)"
       },

@@ -104,6 +104,65 @@ async def settled(feedback, value="2000", unit="W"):
     return coord.data.target_setpoint
 
 
+async def test_peak_respects_measured_battery_limit_at_positive_grid_setpoint(feedback):
+    coord, switch, clock, report, states, _ = feedback
+    await clock.advance(180)
+    grid = "sensor.whole_site_power"
+    report("7000", source=grid, notify=False)
+    report("1000", notify=False)
+    assert float(states[RAM].state) == 3000
+    coord.update_entity_references({**coord.config_entry.data, "grid_power_entity": grid})
+    coord.peak_import_limit = 4000
+    coord.discharge_power = 500
+    coord.target_soc_mode = True
+    await switch.async_turn_on()
+    await clock.drain()
+
+    # 7000 W grid import with 1000 W charging makes net site demand 6000 W.
+    assert coord.data.reserve_intervention == "peak_discharge"
+    assert coord.data.desired_action == ACTION_DISCHARGE
+    assert float(states[RAM].state) == 5500
+    coord.discharge_allowed = False
+    await coord.async_request_refresh()
+    # The ordinary 3000 W grid target buys no charge at 6000 W household load.
+    assert coord.data.reserve_intervention == "none"
+    assert coord.data.desired_action == ACTION_IDLE
+    assert float(states[RAM].state) == 6000
+
+
+async def test_peak_caps_authorized_feedback_and_resumes_from_confirmed_ram(feedback):
+    coord, switch, clock, report, states, _ = feedback
+    grid = "sensor.whole_site_power"
+    await clock.advance(180)
+    report("3000", source=grid, notify=False)
+    report("1000", notify=False)
+    coord.update_entity_references({**coord.config_entry.data, "grid_power_entity": grid})
+    coord.peak_import_limit = 10000
+    coord.target_soc_mode = True
+    await switch.async_turn_on()
+    await clock.drain()
+    assert float(states[RAM].state) == 3000
+
+    await clock.advance(7)
+    report("3000", source=grid, notify=False)
+    report("1000", notify=False)
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == 5000  # 2000 W household + 3000 W authorized charge
+    assert coord.data.setpoint_calculation["battery_feedback_w"] == 2000
+    coord.peak_import_limit = 2800
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == 2800
+    assert coord.data.reserve_intervention == "peak_trim"
+
+    await clock.advance(7)
+    report("2800", source=grid, notify=False)
+    report("800", notify=False)
+    coord.peak_import_limit = 10000
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == 5000
+    assert coord.data.reserve_intervention == "none"
+
+
 @pytest.mark.parametrize("measured,unit,target", [("2000", "W", 4000), ("2", "kW", 4000), ("-2000", "W", 8000)])
 async def test_charge_arithmetic_and_signed_units(feedback, measured, unit, target):
     coord, switch, _, _, _, _ = feedback

@@ -91,11 +91,11 @@ Select these entities during setup. Leave optional fields empty if you do not us
 | Import and export price formulas | No | Adjust each direction's sensor price in ct/kWh. See [EPEX price formulas](#epex-price-formulas). |
 | Max grid feed-in entity | Yes | Writable export limit in watts. Example: GX Device - ESS max feed-in power. |
 | Maximum discharge power entity | No | Writable number in W that accepts `0` to prevent battery discharge and `−1` for unlimited discharge. Required for [Disable Discharge](#disable-discharge). |
-| Grid consumption energy sensor | No | Total grid import in kWh, for cost tracking. |
+| Grid consumption energy sensor | No | Cumulative grid import in Wh or kWh, for cost tracking and optional quarter-hour energy accounting. |
 | Grid Power sensor | No | Live whole-site power measured at the grid connection in W or kW. Positive means import and negative means export. Required for [Target SOC Mode](#target-soc-mode). |
-| Grid feed-in energy sensor | No | Total grid export in kWh, for revenue tracking. |
+| Grid feed-in energy sensor | No | Cumulative grid export in Wh or kWh, for revenue tracking. |
 | Grid consumer power sensor | No | Load in W or kW, such as an electric vehicle charger. See [Grid Consumer](#grid-consumer). |
-| Battery power sensor | No | Battery power in W or kW: positive charging, negative discharging. See [Battery Power Control](#battery-power-control). |
+| Battery power sensor | No | Signed battery power in W or kW. Positive means charging and negative means discharging. Required for active peak shaving. Also used by [Battery Power Control](#battery-power-control). |
 | Solar surplus sensor | No | Spare solar power in watts, for solar charging and export. |
 | DC coupled PV feed in switch | No | Controls DC solar export in reduced feed-in mode. Example: GX Device - DC-coupled PV - feed in excess. |
 
@@ -375,7 +375,17 @@ If you use PV Charge, select a separate solar surplus sensor. The controller rel
 
 With Min SOC at 20%, Target SOC at 40%, and Max SOC at 90%, the controller stops requesting scheduled or forced battery discharge at 40%. A higher SOC alone does not trigger discharge. Scheduled Charge and PV Charge can still charge past 40% up to Max SOC.
 
-If the Grid Power reading is missing, invalid, or more than 120 seconds old, the switch reports the reason and the controller pauses grid charging. The reserve stays protected. PV Charge can continue when its solar source supplies a valid reading. A fresh valid grid reading permits grid charging to resume under the existing schedule and controls. Turning the mode off restores the ordinary Min/Max SOC rules.
+During Idle, the controller can use fresh, independently measured surplus solar to refill the reserve. Refill ends at Target SOC. Without usable surplus the battery can stay below Target until a later solar opportunity or a scheduled charge. Export limits can leave more solar on site than the requested battery Charge Power. For example, with 4.5 kW of surplus and only 0.5 kW of permitted export, up to 4 kW can still reach the battery unless the equipment curtails PV. Settings shows when the grid setpoint bounds limit control.
+
+Set **Peak Import Limit** in watts to use the reserve for peak shaving during Idle and scheduled Charge. The default of `0 W` leaves peak shaving off. This setting applies to average whole-site import over fixed clock quarters starting at :00, :15, :30 and :45. Max Grid Setpoint still bounds the command sent to Victron. Export earns no import credit.
+
+Grid Power alone lets you monitor the quarter and see the remaining import allowance in watts. For active peak shaving, select a separate **Battery Power** sensor. New grid and battery readings must be within one second of each other. While the inverter is responding to a command, the controller can hold the previous protective target briefly until it has a coherent pair. The **Battery Power Control** switch can stay off. If the battery reading is unavailable, the card shows monitoring only and the reason.
+
+A `4,000 W` limit gives each quarter a budget of 1 kWh. A 6 kW load at the start of the quarter calls for 2 kW of battery assistance. If the first ten minutes averaged 2 kW of import, the last five can average 8 kW. A 10 kW load then calls for 2 kW of assistance. The controller reduces scheduled grid charging first and can then discharge down to Min SOC if permitted. Unused budget alone never starts a grid charge.
+
+After a mid-quarter startup with unknown history, the controller uses the watt limit directly. If a meter outage interrupts the quarter, energy already verified still counts. A quarter known to be exhausted stays at zero allowance until rollover. Peak shaving is best effort. Meter reporting delays, Min SOC, discharge permissions and equipment power limits can leave part of a peak on the grid. The grid meter measures import at the connection. Use battery power telemetry to see how much assistance the battery actually delivered.
+
+If the Grid Power reading is missing, invalid, or more than 120 seconds old, the switch reports the reason and the controller pauses grid charging. The reserve stays protected. PV Charge can continue when its solar source supplies a valid reading. If newer grid and battery readings contradicted an earlier surplus estimate, Idle refill waits for fresh evidence before using that solar source again. A fresh valid grid reading permits grid charging to resume under the existing schedule and controls. Turning the mode off restores the ordinary Min/Max SOC rules.
 
 If the previous Target SOC cannot be recovered after a restart, or if the restored SOC limits are inconsistent, the switch stays on and pauses active control. Set Target SOC again between Min SOC and Max SOC, correct the limits, or turn the mode off. Controller Off and watchdog stops use the configured Idle Setpoint. Victron's own load management can still move the battery SOC.
 
@@ -411,6 +421,7 @@ Existing settings and schedules remain saved.
 | Grid Feed-in Control Enabled | Switch | Enables price-based grid feed-in limiting. |
 | Min SOC | Number | Minimum battery charge level. |
 | Target SOC | Number | Reserve level for ordinary discharge while Target SOC Mode is on. |
+| Peak Import Limit | Number | Fixed quarter-hour average import limit for Target SOC Mode, adjustable from 0 to 100,000 W in 100 W steps. Zero turns peak shaving off. |
 | Target SOC Mode | Switch | Enable the reserve and require fresh whole-site grid power for grid charging. |
 | Max SOC | Number | Maximum battery charge level. |
 | SOC Hysteresis | Number | Buffer before charging or discharging resumes at a battery limit. |
@@ -434,8 +445,8 @@ Existing settings and schedules remain saved.
 | Export price formula (Sell Price) | Text | Tariff for selling electricity in ct/kWh, such as `8` or `price - 2`. |
 | Active Fixed Plan | Select | Active plan number, or `off`. |
 | Recalculate Schedule | Button | Rebuilds the schedule from current price data. |
-| Desired Action | Sensor | Current computed action: charge, pv_charge, discharge, or idle. |
-| Target Setpoint | Sensor | Current computed grid setpoint in watts. |
+| Desired Action | Sensor | Computed action for ordinary control. A reserve intervention shows the action associated with the confirmed RAM command. |
+| Target Setpoint | Sensor | Computed grid target in watts for ordinary control. When applying or clearing a reserve intervention, shows the successful command or the RAM readback after a failed write. Unavailable readback gives an unknown target. |
 | Current Price | Sensor | Primary EPEX sensor reading with effective `import_price_eur_per_kwh` and `export_price_eur_per_kwh` attributes. |
 | Charge Hours | Sensor | Scheduled charging slots, with dates. |
 | Discharge Hours | Sensor | Scheduled discharging slots, with dates. |
@@ -501,6 +512,7 @@ Change these values through the dashboard or Home Assistant entities.
 | --- | --- |
 | Min SOC | 10% |
 | Target SOC | 50% |
+| Peak Import Limit | 0 W |
 | Target SOC Mode | Off |
 | Max SOC | 95% |
 | SOC Hysteresis | 2% |
@@ -529,6 +541,8 @@ Change these values through the dashboard or Home Assistant entities.
 | Negative, for example `-3000 W` | Request power export to the grid. |
 | `0 W` | Request zero net grid power. The battery can still supply local loads. |
 
+For example, with 6 kW of household demand and no solar, a `+4,000 W` grid target asks the grid to supply 4 kW. The battery supplies the remaining 2 kW if it can. With the same demand, a `−2,000 W` target requests 2 kW of export on top of supplying the house. [Victron ESS Mode 2, grid power setpoint](https://www.victronenergy.com/live/ess:ess_mode_2_and_3)
+
 ## Fixed Plans
 
 Fixed plans repeat the same charge, discharge, and PV-charge hours every day.
@@ -546,6 +560,7 @@ A manual change for one date lasts until the next recalculation applies the fixe
 ## Cost And Energy Tracking
 
 For cost tracking, select energy sensors that report total grid import and export.
+Replacing either meter starts a new baseline for that direction. Accumulated cost, revenue and energy totals carry forward.
 History uses the same import and export tariffs as battery control. A tariff change applies from the next meter reading. Earlier History totals retain the rate used when recorded. During a price outage, the energy meters continue tracking kWh, and History can still value each direction that has a constant tariff.
 
 History tracks cost and revenue separately.

@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.core import Event, State
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
@@ -66,8 +66,8 @@ async def target_control(mock_hass, request, monkeypatch):
         listeners[callback] = (entities,) if isinstance(entities, str) else tuple(entities)
         return lambda: listeners.pop(callback, None)
 
-    def report(value, unit="W", *, source=GRID, notify=True):
-        stamp = now()
+    def report(value, unit="W", *, source=GRID, notify=True, stamp=None):
+        stamp = stamp or now()
         attributes = {"unit_of_measurement": unit, "device_class": "power"}
         if source == SOC:
             attributes = {"unit_of_measurement": "%", "device_class": "battery"}
@@ -99,7 +99,8 @@ async def target_control(mock_hass, request, monkeypatch):
         return create_task(result) if asyncio.iscoroutine(result) else result
 
     report(500, notify=False)
-    report(2000, source=SOLAR, notify=False)
+    # Fixture seed predates the first acquisition issued by the test.
+    report(2000, source=SOLAR, notify=False, stamp=BASE - timedelta(seconds=1))
     mock_hass.services.async_call.side_effect = write
     mock_hass.async_create_task.side_effect = create_task
     mock_hass.async_run_hass_job.side_effect = run_job
@@ -270,6 +271,53 @@ async def test_unscheduled_soc_above_target_stays_idle(target_control):
     await settle(control)
     assert_status(control, "ready")
     assert_control(control, ACTION_IDLE, 0)
+
+
+@pytest.mark.parametrize("target_control", [{"soc": 32, "entities": {CONF_SOLAR_SURPLUS_ENTITY: SOLAR}}], indirect=True)
+async def test_idle_refill_on_an_absolute_grid_setpoint(target_control):
+    control = target_control
+    await control.numbers["target_soc"].async_set_native_value(40)
+    await control.switch.async_turn_on()
+    await control.mode.async_select_option(MODE_MANUAL)
+
+    for surplus_w in (4500, 1000, 0):
+        control.report(surplus_w, source=SOLAR)
+        await settle(control)
+        # With net site load of -surplus, battery charge = metered grid + surplus.
+        settled_grid_w = float(control.states[RAM].state)
+        assert settled_grid_w <= 0
+        assert settled_grid_w + surplus_w == min(control.coord.charge_power, surplus_w)
+        assert control.coord.data.reserve_intervention == ("solar_refill" if surplus_w else "none")
+
+
+@pytest.mark.parametrize("target_control", [{"soc": 32, "entities": {CONF_SOLAR_SURPLUS_ENTITY: SOLAR}}], indirect=True)
+async def test_failed_refill_release_tracks_the_remaining_ram_command(target_control):
+    control = target_control
+    control.report(4500, source=SOLAR)
+    await control.switch.async_turn_on()
+    await control.mode.async_select_option(MODE_MANUAL)
+    await settle(control)
+    assert_control(control, ACTION_PV_CHARGE, -1500)
+
+    service = control.coord.hass.services.async_call
+    good_write = service.side_effect
+
+    async def reject_ram(domain, name, data, **kwargs):
+        if data.get("entity_id") == RAM:
+            raise HomeAssistantError("RAM unavailable for writes")
+        await good_write(domain, name, data, **kwargs)
+
+    service.side_effect = reject_ram
+    control.report(50, source=SOC)
+    await settle(control)
+    assert_control(control, ACTION_PV_CHARGE, -1500)
+    assert control.coord.data.reserve_intervention == "solar_refill"
+
+    control.states[RAM] = MockState("unknown")
+    await settle(control)
+    assert control.coord.data.target_setpoint is None
+    assert control.coord.data.reserve_intervention == "none"
+    assert control.coord.data.setpoint_calculation is None
 
 
 @pytest.mark.parametrize("action", [ACTION_CHARGE, ACTION_PV_CHARGE])
@@ -522,6 +570,156 @@ async def test_reconfiguring_grid_source_drops_old_sensor_reading(target_control
     await settle(control)
     assert_status(control, "ready", replacement)
     assert_control(control, ACTION_CHARGE, 3000)
+
+
+@pytest.mark.parametrize("target_control", [{"entities": {CONF_BATTERY_POWER_ENTITY: BATTERY}}], indirect=True)
+async def test_no_ram_write_when_configured_and_device_ranges_are_disjoint(target_control):
+    control = target_control
+    control.coord.max_grid_setpoint = 1000
+    control.coord.peak_import_limit = 4000
+    control.states[RAM] = MockState("2000", {"min": 2000, "max": 5000})
+    control.report(6000, notify=False)
+    control.report(0, source=BATTERY, notify=False)
+    control.coord.hass.services.async_call.reset_mock()
+    await control.switch.async_turn_on()
+    await control.mode.async_select_option(MODE_MANUAL)
+    await settle(control)
+
+    assert writes(control.coord) == []
+    assert_control(control, ACTION_IDLE, 2000)
+    assert control.coord.data.peak_control_reason == "setpoint_bounds"
+    assert control.coord.data.reserve_intervention == "none"
+
+
+@pytest.mark.parametrize("target_control", [{"entities": {CONF_BATTERY_POWER_ENTITY: BATTERY}}], indirect=True)
+@pytest.mark.parametrize("stop", ["off", "watchdog", "shutdown"])
+async def test_reserve_release_restores_signed_idle_outside_active_range(target_control, stop):
+    control = target_control
+    control.coord.min_grid_setpoint = 0
+    control.coord.peak_import_limit = 4000
+    await control.numbers["idle_setpoint"].async_set_native_value(-400)
+    control.report(6000, notify=False)
+    control.report(0, source=BATTERY, notify=False)
+    await control.switch.async_turn_on()
+    await control.mode.async_select_option(MODE_MANUAL)
+    await settle(control)
+    assert_control(control, ACTION_DISCHARGE, 4000)
+
+    if stop == "shutdown":
+        await control.coord.async_shutdown()
+    else:
+        if stop == "watchdog":
+            control.report("unavailable", source=SOC, notify=False)
+        else:
+            await control.mode.async_select_option(MODE_OFF)
+        await settle(control)
+        assert control.coord.data.target_setpoint == -400
+    assert float(control.states[RAM].state) == float(control.states[PERMANENT].state) == -400
+
+
+@pytest.mark.parametrize("target_control", [{
+    "soc": 20, "entities": {CONF_BATTERY_POWER_ENTITY: BATTERY, CONF_SOLAR_SURPLUS_ENTITY: SOLAR},
+}], indirect=True)
+@pytest.mark.parametrize(("source", "watts"), [(SOLAR, 0), (SOLAR, 500), (SOLAR, None), (GRID, 1500)])
+async def test_solar_loss_precedes_next_grid_battery_pair_at_min(target_control, source, watts):
+    control = target_control
+    control.coord.charge_power = 1000
+    control.coord.peak_import_limit = 4000
+    control.report(2500, source=SOLAR, notify=False)
+    control.report(0, source=BATTERY, notify=False)
+    control.report(-2500, notify=False)
+    await control.switch.async_turn_on()
+    await control.mode.async_select_option(MODE_MANUAL)
+    await settle(control)
+    assert_control(control, ACTION_PV_CHARGE, -1500)
+
+    await control.clock.advance(3)
+    control.report(watts, source=source)
+    await settle(control)
+    assert_control(control, ACTION_PV_CHARGE if source == SOLAR and watts else ACTION_IDLE, 0)
+    assert control.coord.data.peak_control_status == "monitoring_only"
+
+
+@pytest.mark.parametrize("target_control", [{
+    "soc": 20, "entities": {CONF_BATTERY_POWER_ENTITY: BATTERY, CONF_SOLAR_SURPLUS_ENTITY: SOLAR},
+}], indirect=True)
+async def test_replacing_a_meter_cannot_reopen_older_solar_evidence(target_control):
+    control = target_control
+    replacement = "sensor.replacement_battery_power"
+    control.coord.charge_power = 1000
+    control.report(2500, source=SOLAR, notify=False)
+    await control.clock.advance(7)
+    control.report(0, notify=False)
+    control.report(0, source=BATTERY, notify=False)
+    control.report(2500, source=replacement, notify=False)
+    await control.switch.async_turn_on()
+    await control.mode.async_select_option(MODE_MANUAL)
+    await settle(control)
+    assert_control(control, ACTION_IDLE, 0)
+
+    # A different battery sensor offers a conflicting value at the accepted acquisition time.
+    control.coord.update_entity_references({**control.entry.data, CONF_BATTERY_POWER_ENTITY: replacement})
+    await settle(control)
+    assert_control(control, ACTION_IDLE, 0)
+    await control.clock.advance(7)
+    control.report(0, source=replacement, notify=False)
+    control.report(-1500, notify=False)
+    await settle(control)
+    assert_control(control, ACTION_PV_CHARGE, -500)
+    control.report(None, source=replacement)
+    await settle(control)
+    assert_control(control, ACTION_IDLE, 0)
+    assert control.coord.data.reserve_intervention == "none"
+
+
+@pytest.mark.parametrize("target_control", [{"soc": 20, "entities": {CONF_SOLAR_SURPLUS_ENTITY: SOLAR}}], indirect=True)
+@pytest.mark.parametrize("source", [SOLAR, "sensor.replacement_solar"])
+async def test_solar_seen_before_enable_cannot_increase_at_the_same_time(target_control, source):
+    control = target_control
+    control.coord.charge_power = 1000
+    control.report(500, source=SOLAR)
+    await settle(control)
+    control.report(2500, source=source, notify=False)
+    if source != SOLAR:
+        control.coord.update_entity_references({**control.entry.data, CONF_SOLAR_SURPLUS_ENTITY: source})
+    await control.switch.async_turn_on()
+    await control.mode.async_select_option(MODE_MANUAL)
+    await settle(control)
+    assert_control(control, ACTION_PV_CHARGE, 0)
+    await control.clock.advance(7)
+    control.report(2500, source=source)
+    await settle(control)
+    assert_control(control, ACTION_PV_CHARGE, -1500)
+
+
+@pytest.mark.parametrize("target_control", [{
+    "soc": 20, "entities": {CONF_BATTERY_POWER_ENTITY: BATTERY, CONF_SOLAR_SURPLUS_ENTITY: SOLAR},
+}], indirect=True)
+@pytest.mark.parametrize(("source", "watts"), [(GRID, 0), (BATTERY, -2500), (SOLAR, 0), (SOLAR, None)])
+async def test_disputed_acquisition_cannot_reopen_reserve_export(target_control, source, watts):
+    control = target_control
+    control.coord.charge_power = 1000
+    control.report(2500, source=SOLAR, notify=False)
+    control.report(-2500, notify=False)
+    control.report(0, source=BATTERY, notify=False)
+    await control.switch.async_turn_on()
+    await control.mode.async_select_option(MODE_MANUAL)
+    await settle(control)
+    assert_control(control, ACTION_PV_CHARGE, -1500)
+
+    # The site either reports no export or battery-powered export. The solar
+    # meter can also correct its own optimistic report without advancing time.
+    control.report(watts, source=source, notify=False)
+    await settle(control)
+    assert_control(control, ACTION_IDLE, 0)
+    control.report(None, source=BATTERY if source != BATTERY else GRID, notify=False)
+    control.report(2500, source=SOLAR, notify=False)
+    await settle(control)
+    assert_control(control, ACTION_IDLE, 0)
+    await control.clock.advance(7)
+    control.report(2500, source=SOLAR, notify=False)
+    await settle(control)
+    assert_control(control, ACTION_PV_CHARGE, -1500)
 
 
 @pytest.mark.parametrize("idle", [-500, 500], ids=["reserve-off", "meter-loss-watchdog"])

@@ -89,6 +89,7 @@ from .const import (
 )
 
 from .solar import sample_solar_surplus
+from .peak_budget import PeakBudget
 from .epex import (
     EpexSource,
     PriceInterval,
@@ -154,6 +155,9 @@ from .forecast import SolcastForecastCoordinator
 _LOGGER = logging.getLogger(__name__)
 
 SOC_SETTINGS = ("min_soc", "target_soc", "max_soc")
+METER_MAX_AGE = timedelta(seconds=120)
+MAX_PAIR_SKEW = timedelta(seconds=1)
+PAIR_HOLD = timedelta(seconds=2 * RAM_REFRESH_SECONDS)
 
 type _TariffSaveRequest = tuple[Mapping[str, Any], dict[str, list[str]] | None]
 
@@ -193,7 +197,7 @@ class ChargeControlData:
     """Snapshot of all computed state, exposed to sensor entities."""
 
     desired_action: str = ACTION_IDLE
-    target_setpoint: float = 0.0
+    target_setpoint: float | None = 0.0
     setpoint_calculation: dict[str, float] | None = None
     charge_hours: list[dict[str, Any]] = field(default_factory=list)
     discharge_hours: list[dict[str, Any]] = field(default_factory=list)
@@ -222,6 +226,10 @@ class ChargeControlData:
     solar_surplus_window_samples: int = 0
     discharge_solar_only: bool = False
     discharge_blocked_by_soc: bool = False
+    reserve_intervention: str = "none"
+    peak_allowance_w: float | None = None
+    peak_control_status: str = "disabled"
+    peak_control_reason: str | None = None
 
 
 class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
@@ -288,6 +296,31 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             entry.data.get(CONF_GRID_CONSUMER_ENTITY) or None
         )
         self.grid_power_entity: str | None = entry.data.get(CONF_GRID_POWER_ENTITY) or None
+        self._peak_budget = PeakBudget(max_sample_age=METER_MAX_AGE)
+        self._peak_reports: dict[str, tuple[datetime | None, float | None, Any]] = {}
+        self._pair_times: tuple[datetime, datetime] | None = None
+        self._pair_watts: tuple[float, float] | None = None
+        self._pair_demand: float | None = None
+        self._pair_wait_since: datetime | None = None
+        self._reserve_report_times: dict[str, datetime] = {}
+        self._reserve_invalid_times: dict[str, datetime] = {}
+        self._solar_contradicted_at: datetime | None = None
+        self._verified_site_surplus: tuple[datetime, float] | None = None
+        self._solar_report: tuple[datetime, float] | None = None
+        self._solar_revised_at: datetime | None = None
+        self._net_demand: float | None = None
+        self._ram_changed_at: datetime | None = None
+        self._ramp_grid: tuple[datetime, float] | None = None
+        self._reserve_grid_target: float | None = None
+        self._peak_control_status = "disabled"
+        self._peak_control_reason: str | None = None
+        self._recover_grid_after: datetime | None = None
+        self._peak_min_soc_blocked = True
+        self._reserve_intervention = "none"
+        self._applied_intervention = "none"
+        self._applied_reserve = False
+        self._applied_action = ACTION_IDLE
+        self._peak_allowance: float | None = None
         self._grid_power_unsub: Any = None
         self._grid_consumer_enabled = False
         self._grid_consumer_offset = 0.0
@@ -318,6 +351,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self.min_soc: float = DEFAULT_MIN_SOC
         self.max_soc: float = DEFAULT_MAX_SOC
         self.target_soc: float = 50.0
+        self.peak_import_limit: float = 0.0
         self.confirmed_soc_settings: set[str] = set()
         self._target_soc_mode = False
         self.soc_hysteresis: float = DEFAULT_SOC_HYSTERESIS
@@ -358,6 +392,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         # --- Cost tracking from cumulative kWh meters ---
         self._last_grid_consumption_kwh: float | None = None
         self._last_grid_feed_in_kwh: float | None = None
+        self.last_grid_consumption_unit: str | None = None
+        self.last_grid_feed_in_unit: str | None = None
         self._grid_energy_cost: float = 0.0
         self._grid_energy_revenue: float = 0.0
         self._grid_energy_import: float = 0.0
@@ -493,6 +529,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def control_mode(self, mode: str) -> None:
         if mode != self._control_mode:
             self._reset_battery_feedback()
+            if mode == MODE_OFF:
+                self._peak_min_soc_blocked = True
         self._control_mode = mode
         self._sample_grid_consumer()
 
@@ -517,13 +555,13 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         """Read fresh, signed battery watts; reports, not value changes, define age."""
         return self._live_power(self._battery_power_entity)[1]
 
-    def _live_power(self, entity_id: str | None) -> tuple[str, float | None]:
-        """Read signed power in watts and distinguish a missing, invalid or aged report."""
-        state = self.hass.states.get(entity_id) if entity_id else None
+    @staticmethod
+    def _power_value(state: Any) -> tuple[str, float | None]:
+        """Normalize signed power without assigning it a new timestamp."""
         if state is None or state.state in ("unknown", "unavailable"):
             return "missing", None
         unit = state.attributes.get("unit_of_measurement")
-        if unit not in ("W", "kW"):
+        if unit not in ("W", "kW") or state.attributes.get("device_class") not in (None, "power"):
             return "invalid", None
         try:
             power = float(state.state)
@@ -533,10 +571,24 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             power *= 1000
         if not math.isfinite(power):
             return "invalid", None
-        age = (dt_util.utcnow() - state.last_reported).total_seconds()
-        if age < 0:
+        return "ready", power
+
+    def _live_power(self, entity_id: str | None) -> tuple[str, float | None]:
+        """Read fresh signed power, distinguishing invalid and aged reports."""
+        state = self.hass.states.get(entity_id) if entity_id else None
+        return self._fresh_power(state)
+
+    def _fresh_power(self, state: Any) -> tuple[str, float | None]:
+        status, power = self._power_value(state)
+        if power is None:
+            return status, None
+        reported = getattr(state, "last_reported", None)
+        if not isinstance(reported, datetime) or reported.tzinfo is None:
             return "invalid", None
-        if age > 120:
+        age = dt_util.utcnow() - reported
+        if age < timedelta(0):
+            return "invalid", None
+        if age > METER_MAX_AGE:
             return "stale", None
         return "ready", power
 
@@ -565,6 +617,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     def _set_target_soc_mode(self, enabled: bool) -> None:
         previous_solar = self.solar_surplus_entity
+        if enabled != self._target_soc_mode:
+            self._peak_min_soc_blocked = True
         self._target_soc_mode = enabled
         if previous_solar != self.solar_surplus_entity:
             self._clear_solar_history()
@@ -594,11 +648,14 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             return "disabled"
         if not self._reserve_ready:
             return "invalid_bounds"
-        return self._live_power(self.grid_power_entity)[0]
+        status, _ = self._reserve_power(self.grid_power_entity)
+        return "invalid" if status == "out_of_order" else status
 
     @property
     def _grid_charge_paused(self) -> bool:
-        return self.target_soc_mode and self.target_soc_status != "ready"
+        return self.target_soc_mode and (
+            self.target_soc_status != "ready" or self._peak_control_reason in ("allowance_unavailable", "grid_delayed")
+        )
 
     @callback
     def _listen_grid_power(self) -> None:
@@ -609,13 +666,71 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             return
 
         @callback
-        def _changed(_event: Any) -> None:
+        def _changed(event: Any) -> None:
+            # Capture changed reports even while the control lock is busy or the mode is off.
+            self._observe_peak_meters(event)
             if self.target_soc_mode:
+                if event and event.data["entity_id"] == self.grid_power_entity:
+                    self._record_reserve_power(self.grid_power_entity, event.data["new_state"])
                 self.hass.async_create_task(self.async_request_refresh())
 
+        entities = [self.grid_power_entity]
+        if self.grid_consumption_entity and self.grid_consumption_entity != self.grid_power_entity:
+            entities.append(self.grid_consumption_entity)
         self._grid_power_unsub = async_track_state_change_event(
-            self.hass, [self.grid_power_entity], _changed
+            self.hass, entities, _changed
         )
+
+    def _observe_peak_meters(self, event: Any = None) -> None:
+        if not self.grid_power_entity:
+            return
+        now = dt_util.utcnow()
+        reports = []
+        for entity, units, observe in (
+            (self.grid_power_entity, ("W", "kW"), self._peak_budget.observe_power),
+            (self.grid_consumption_entity, ("Wh", "kWh"), self._peak_budget.observe_import),
+        ):
+            if not entity:
+                continue
+            cumulative = units[0] == "Wh"
+            if cumulative and entity == self.grid_power_entity:
+                continue
+            if event is not None and event.data["entity_id"] == entity:
+                state = event.data["new_state"]
+            else:
+                state = self.hass.states.get(entity)
+            stamp = getattr(state, "last_reported", None)
+            value = None
+            if isinstance(stamp, datetime) and stamp.tzinfo and stamp <= now:
+                unit = state.attributes.get("unit_of_measurement")
+                if not cumulative:
+                    _, value = self._power_value(state)
+                elif (
+                    unit in units and state.attributes.get("device_class") in (None, "energy")
+                    and state.attributes.get("state_class") in (None, "total", "total_increasing")
+                ):
+                    try:
+                        watts_or_wh = float(state.state) * (1000 if unit == units[1] else 1)
+                        if math.isfinite(watts_or_wh):
+                            value = watts_or_wh
+                    except (ValueError, TypeError, OverflowError):
+                        pass
+            else:
+                stamp = None
+            reset = state.attributes.get("last_reset") if cumulative and state else None
+            sample = (stamp, value, reset)
+            if entity not in self._peak_reports and value is None:
+                continue  # There is no prior reading to invalidate.
+            previous = self._peak_reports.get(entity)
+            if previous and previous[0] and stamp and stamp < previous[0]:
+                continue
+            if previous != sample:
+                self._peak_reports[entity] = sample
+                reports.append((stamp or now, observe, value, previous is not None and reset != previous[2]))
+        for stamp, observe, value, baseline_changed in sorted(reports, key=lambda report: report[0]):
+            if baseline_changed:
+                self._peak_budget.reset_import_anchor()
+            observe(dt_util.as_local(stamp), value)
 
     @property
     def battery_feedback_status(self) -> str:
@@ -684,10 +799,14 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             return
 
         @callback
-        def _changed(_event: Any) -> None:
+        def _changed(event: Any) -> None:
             # Valid reports are sampled by the existing five-second control loop.
+            if event and self.target_soc_mode:
+                self._record_reserve_power(self.battery_power_entity, event.data["new_state"])
             if self.battery_power_control_enabled and self.battery_power is None:
                 self._reset_battery_feedback()
+                self.hass.async_create_task(self.async_request_refresh())
+            elif self.target_soc_mode:
                 self.hass.async_create_task(self.async_request_refresh())
             self.async_update_listeners()
 
@@ -919,10 +1038,27 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def update_entity_references(self, data: dict[str, Any]) -> None:
         """Update entity references from config entry data."""
         previous_solar = self.solar_surplus_entity
+        previous_grid = self.grid_power_entity
+        previous_battery = self.battery_power_entity
         grid_power_entity = data.get(CONF_GRID_POWER_ENTITY) or None
         grid_power_changed = grid_power_entity != self.grid_power_entity
+        consumption_entity = data.get(CONF_GRID_CONSUMPTION_ENTITY) or None
+        meter_changed = grid_power_changed or (
+            grid_power_entity is not None and consumption_entity != self._grid_consumption_entity
+        )
+        self.grid_power_entity = grid_power_entity
         if grid_power_changed:
-            self.grid_power_entity = grid_power_entity
+            self._peak_budget = PeakBudget(max_sample_age=METER_MAX_AGE)
+            self._peak_reports.clear()
+            self._recover_grid_after = None
+        elif meter_changed:
+            self._peak_budget.reset_import_anchor()
+            if self._grid_consumption_entity and self._grid_consumption_entity != grid_power_entity:
+                self._peak_reports.pop(self._grid_consumption_entity, None)
+        if consumption_entity != self._grid_consumption_entity:
+            self._last_grid_consumption_kwh = self.last_grid_consumption_unit = None
+        self._grid_consumption_entity = consumption_entity
+        if meter_changed:
             self._listen_grid_power()
         battery_entity = data.get(CONF_BATTERY_POWER_ENTITY) or None
         battery_changed = (
@@ -935,6 +1071,22 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             if battery_entity is None:
                 self._battery_power_control_enabled = False
             self._listen_battery_power()
+        if grid_power_changed or battery_changed:
+            for old, new in ((previous_grid, grid_power_entity), (previous_battery, battery_entity)):
+                if old is not None and old != new:
+                    self._reserve_report_times.pop(old, None)
+                    self._reserve_invalid_times.pop(old, None)
+            self._pair_times = None
+            self._pair_watts = None
+            self._pair_demand = None
+            self._pair_wait_since = None
+            self._ram_changed_at = None
+            self._ramp_grid = None
+            if self._ac_grid_setpoint_entity != data[CONF_AC_GRID_SETPOINT_ENTITY]:
+                self._last_applied_setpoint = None
+                self._applied_intervention = "none"
+                self._applied_reserve = False
+                self._applied_action = ACTION_IDLE
         self._battery_soc_entity = data[CONF_BATTERY_SOC_ENTITY]
         self._grid_setpoint_entity = data[CONF_GRID_SETPOINT_ENTITY]
         self._ac_grid_setpoint_entity = data[CONF_AC_GRID_SETPOINT_ENTITY]
@@ -946,10 +1098,10 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._max_discharge_power_entity = discharge_entity
             if discharge_entity is None:
                 self.disable_discharge = False
-        self._grid_consumption_entity = data.get(CONF_GRID_CONSUMPTION_ENTITY) or None
-        self._grid_feed_in_energy_entity = (
-            data.get(CONF_GRID_FEED_IN_ENERGY_ENTITY) or None
-        )
+        export_entity = data.get(CONF_GRID_FEED_IN_ENERGY_ENTITY) or None
+        if export_entity != self._grid_feed_in_energy_entity:
+            self._last_grid_feed_in_kwh = self.last_grid_feed_in_unit = None
+        self._grid_feed_in_energy_entity = export_entity
         solar_entity = data.get(CONF_SOLAR_SURPLUS_ENTITY) or None
         self._dc_coupled_pv_feed_in_entity = (
             data.get(CONF_DC_COUPLED_PV_FEED_IN_ENTITY) or None
@@ -962,6 +1114,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         solar_changed = previous_solar != self.solar_surplus_entity
         if solar_changed:
             self._clear_solar_history()
+            if previous_solar:
+                self._reserve_report_times.pop(previous_solar, None)
+                self._reserve_invalid_times.pop(previous_solar, None)
         if consumer_changed or solar_changed:
             self._clear_grid_consumer_offset()
             self._grid_consumer_entity = consumer_entity
@@ -969,7 +1124,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 self._grid_consumer_enabled = False
             self._listen_grid_consumer()
             self._sample_grid_consumer()
-        if battery_changed or grid_power_changed or discharge_changed or consumer_changed:
+        if battery_changed or meter_changed or discharge_changed or consumer_changed:
             self.hass.async_create_task(self.async_request_refresh())
 
     def restore_cost_state(
@@ -979,6 +1134,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         last_update: datetime | None = None,
         last_grid_consumption_kwh: float | None = None,
         last_grid_feed_in_kwh: float | None = None,
+        import_unit: str | None = None,
+        export_unit: str | None = None,
     ) -> None:
         """Restore persisted cumulative cost tracker state."""
         if tracker == "grid_cost":
@@ -990,9 +1147,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
         if last_grid_consumption_kwh is not None:
             self._last_grid_consumption_kwh = last_grid_consumption_kwh
+            self.last_grid_consumption_unit = import_unit
 
         if last_grid_feed_in_kwh is not None:
             self._last_grid_feed_in_kwh = last_grid_feed_in_kwh
+            self.last_grid_feed_in_unit = export_unit
 
         if last_update is not None and (
             self._last_cost_update is None or last_update > self._last_cost_update
@@ -1006,6 +1165,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         last_update: datetime | None = None,
         last_grid_consumption_kwh: float | None = None,
         last_grid_feed_in_kwh: float | None = None,
+        import_unit: str | None = None,
+        export_unit: str | None = None,
     ) -> None:
         """Restore persisted cumulative energy (kWh) tracker state."""
         if tracker == "grid_import":
@@ -1017,9 +1178,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
         if last_grid_consumption_kwh is not None:
             self._last_grid_consumption_kwh = last_grid_consumption_kwh
+            self.last_grid_consumption_unit = import_unit
 
         if last_grid_feed_in_kwh is not None:
             self._last_grid_feed_in_kwh = last_grid_feed_in_kwh
+            self.last_grid_feed_in_unit = export_unit
 
         if last_update is not None and (
             self._last_cost_update is None or last_update > self._last_cost_update
@@ -1893,12 +2056,14 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         *,
         entity_id: str | None,
         last_attr: str,
+        unit_attr: str,
     ) -> tuple[bool, float | None]:
         """Return a positive meter delta and update the stored baseline."""
         last_kwh = getattr(self, last_attr)
-        new_last, delta, _ = read_meter_delta(self.hass, entity_id, last_kwh)
+        new_last, delta, unit = read_meter_delta(self.hass, entity_id, last_kwh, last_unit=getattr(self, unit_attr))
         if new_last is not None:
             setattr(self, last_attr, new_last)
+            setattr(self, unit_attr, unit)
             return True, delta
         return False, None
 
@@ -1907,10 +2072,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         updated_consumption, consumption_delta_kwh = self._read_meter_delta(
             entity_id=self._grid_consumption_entity,
             last_attr="_last_grid_consumption_kwh",
+            unit_attr="last_grid_consumption_unit",
         )
         updated_feed_in, feed_in_delta_kwh = self._read_meter_delta(
             entity_id=self._grid_feed_in_energy_entity,
             last_attr="_last_grid_feed_in_kwh",
+            unit_attr="last_grid_feed_in_unit",
         )
 
         new_cost, new_revenue, new_import, new_export, baselines_changed = (
@@ -1947,6 +2114,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._solar_surplus_mean = sample_solar_surplus(
             self.hass, self.solar_surplus_entity, self._solar_samples
         )
+        if self.solar_surplus_entity:
+            self._reserve_power(self.solar_surplus_entity)
 
     def _update_soc_hysteresis(self, soc: float) -> None:
         """Update SOC hysteresis blocked flags (Schmitt-trigger style)."""
@@ -2009,11 +2178,22 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         ) or (
             self._last_published_action == ACTION_PV_CHARGE and not self._pv_source_usable
         )
+        # Do not continue a grid charge after its authorization ends during debounce.
+        reserve_transition = self.target_soc_mode and (
+            self.peak_import_limit > 0 or self._idle_reserve_depleted()
+        )
+        unsafe_charge |= (
+            reserve_transition and self._last_published_action in (ACTION_CHARGE, ACTION_PV_CHARGE)
+            and live_action != self._last_published_action
+        )
         result = decision_resolve_published_action(
             live_action,
             control_mode=self._decision_mode,
             action_confirm_seconds=self.action_confirm_seconds,
-            discharge_blocked_by_soc=self._discharge_blocked_by_soc,
+            discharge_blocked_by_soc=self._discharge_blocked_by_soc or (
+                reserve_transition and self._last_published_action == ACTION_DISCHARGE
+                and live_action != ACTION_DISCHARGE
+            ),
             charge_blocked_by_soc=self._charge_blocked_by_soc or unsafe_charge,
             state=DebounceState(
                 last_published_action=self._last_published_action,
@@ -2039,7 +2219,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         """A grid meter outage permits only independently measured PV charging."""
         return not self.target_soc_mode or (
             self.solar_surplus_entity is not None and (
-                not self._grid_charge_paused or self._live_power(self.solar_surplus_entity)[0] == "ready"
+                not self._grid_charge_paused or self._reserve_power(self.solar_surplus_entity)[0] == "ready"
             )
         )
 
@@ -2050,7 +2230,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         status = self.target_soc_status
         if status == "invalid_bounds" or self._get_battery_soc() is None:
             return 0.0, 0.0
-        paused = status != "ready"
+        paused = self._grid_charge_paused
         if paused and action == ACTION_CHARGE:
             return 0.0, 0.0
         minimum = -math.inf
@@ -2058,9 +2238,338 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             minimum = 0.0
             if action in (ACTION_CHARGE, ACTION_PV_CHARGE):
                 # A trailing average or a feedback correction cannot establish spare PV now.
-                _, solar_w = self._live_power(self.solar_surplus_entity)
+                _, solar_w = self._reserve_power(self.solar_surplus_entity)
                 minimum = -max(0.0, solar_w or 0.0)
-        return minimum, 0.0 if paused else math.inf
+        no_idle_recharge = action in (None, ACTION_IDLE) and self._idle_reserve_depleted()
+        return minimum, 0.0 if paused or no_idle_recharge else math.inf
+
+    def _reserve_window(self) -> str | None:
+        """Reserve interventions run in real Idle and regular Charge windows only."""
+        if self._decision_mode == MODE_FORCE_CHARGE:
+            return ACTION_CHARGE
+        if self._decision_mode not in (MODE_AUTO, MODE_MANUAL):
+            return None
+        now = dt_util.now()
+        if active_slot(self._pv_charge_hours, now):
+            return None
+        if active_slot(self._charge_hours, now):
+            return ACTION_CHARGE
+        return None if active_slot(self._discharge_hours, now) else ACTION_IDLE
+
+    def _idle_reserve_depleted(self) -> bool:
+        soc = self._get_battery_soc()
+        return soc is not None and soc < self.target_soc and self._reserve_window() == ACTION_IDLE
+
+    def _reserve_solar_power(self) -> float | None:
+        entity = self.solar_surplus_entity
+        if not entity or entity in (self.battery_power_entity, self.grid_consumer_entity):
+            return None
+        state = self.hass.states.get(entity)
+        solar = self._reserve_power(entity)[1]
+        if solar is None:
+            return None
+        battery = self.battery_power_entity
+        if (
+            battery and battery != self.grid_power_entity and (self._reserve_power(battery)[1] or 0.0) < 0
+            and self.hass.states.get(battery).last_reported >= state.last_reported
+        ):
+            stamp = self.hass.states.get(battery).last_reported
+            self._solar_contradicted_at = max(self._solar_contradicted_at or stamp, stamp)
+        if (
+            self._solar_contradicted_at and state.last_reported <= self._solar_contradicted_at
+            and not (
+                self._net_demand is not None and self._net_demand < 0 and self._pair_times
+                and min(self._pair_times) >= self._solar_contradicted_at
+            )
+        ):
+            return None
+        # Meter loss cannot make the same solar acquisition authorize more export.
+        if self._verified_site_surplus and state.last_reported <= self._verified_site_surplus[0]:
+            verified = self._verified_site_surplus[1]
+            if self._net_demand is None and solar > verified:
+                return None
+            return min(solar, verified)
+        return solar
+
+    def _peak_discharge_power(self) -> float:
+        if (
+            self._peak_min_soc_blocked or not self.discharge_allowed
+            or self._desired_discharge_entity() or self._discharge_may_be_applied
+        ):
+            return 0.0
+        limit = self.discharge_power
+        if self.max_discharge_power_entity:
+            device = self._get_entity_float(self.max_discharge_power_entity)
+            if device is None or not math.isfinite(device) or device < -1:
+                return 0.0
+            if device != -1:
+                limit = min(limit, device)
+        return max(0.0, limit)
+
+    def _reserve_power(self, entity: str | None) -> tuple[str, float | None]:
+        """Accept fresh power reports in acquisition order for each reserve source."""
+        if not entity:
+            return "missing", None
+        return self._record_reserve_power(entity, self.hass.states.get(entity))
+
+    def _record_reserve_power(self, entity: str, state: Any) -> tuple[str, float | None]:
+        status, watts = self._fresh_power(state)
+        previous = self._reserve_report_times.get(entity)
+        invalid = self._reserve_invalid_times.get(entity)
+        independent_solar = entity == self.solar_surplus_entity and entity not in (
+            self.grid_power_entity, self.battery_power_entity, self.grid_consumer_entity
+        )
+        if watts is None:
+            if entity in (self.grid_power_entity, self.battery_power_entity):
+                self._pair_demand = None
+            if status != "stale" and (previous is not None or state is not None):
+                now = dt_util.utcnow()
+                stamp = getattr(state, "last_reported", None)
+                if not isinstance(stamp, datetime) or not stamp.tzinfo or stamp > now:
+                    stamp = invalid or now
+                cutoff = max(invalid or previous or stamp, stamp)
+                self._reserve_invalid_times[entity] = cutoff
+                if independent_solar and self._solar_report and cutoff >= self._solar_report[0]:
+                    self._solar_report = cutoff, 0.0
+                    self._solar_revised_at = cutoff
+            return status, None
+        if invalid is not None and (
+            state.last_reported < invalid or previous is not None and state.last_reported == invalid
+        ):
+            return "out_of_order", None
+        if entity == self.grid_power_entity:
+            report = self._peak_reports.get(entity)
+            if report and report[0] and state.last_reported < report[0]:
+                return "out_of_order", None
+        if previous is not None and state.last_reported < previous:
+            return "out_of_order", None
+        if (
+            self._verified_site_surplus and self._verified_site_surplus[1] > 0
+            and self._pair_times and self._pair_watts
+        ):
+            # A disputed acquisition cannot justify export, even if its partner has since dropped out.
+            grid_at, battery_at = self._pair_times
+            grid_w, battery_w = self._pair_watts
+            if (
+                entity == self.grid_power_entity and state.last_reported == grid_at and watts > grid_w
+                or entity == self.battery_power_entity and state.last_reported == battery_at and watts < battery_w
+            ):
+                self._verified_site_surplus = self._verified_site_surplus[0], 0.0
+                self._pair_demand = None
+        if independent_solar:
+            if self._solar_report and state.last_reported <= self._solar_report[0]:
+                last_at, last_watts = self._solar_report
+                if state.last_reported < last_at:
+                    return "out_of_order", None
+                if watts < last_watts:
+                    self._solar_revised_at = last_at
+                watts = min(watts, last_watts)
+            self._solar_report = state.last_reported, watts
+        self._reserve_invalid_times.pop(entity, None)
+        self._reserve_report_times[entity] = state.last_reported
+        return "ready", watts
+
+    def _paired_site_demand(self) -> tuple[str | None, float | None]:
+        """Infer net site demand from simultaneous signed grid and battery powers."""
+        grid = self.grid_power_entity
+        battery = self.battery_power_entity
+        grid_status, grid_w = self._reserve_power(grid)
+        if grid_w is None:
+            return "grid_invalid" if grid_status == "out_of_order" else f"grid_{grid_status}", None
+        if battery and battery in (grid, self.solar_surplus_entity, self.grid_consumer_entity):
+            return "shared_source", None
+        battery_status, battery_w = self._reserve_power(battery)
+        if battery_w is None:
+            return "unpaired_reports" if battery_status == "out_of_order" else f"battery_{battery_status}", None
+        grid_at = self.hass.states.get(grid).last_reported
+        battery_at = self.hass.states.get(battery).last_reported
+        times = (grid_at, battery_at)
+        now = dt_util.utcnow()
+        skew = abs(grid_at - battery_at)
+        fresh_pair = self._pair_times is None or all(
+            new > old for new, old in zip(times, self._pair_times, strict=True)
+        )
+        if self._ramp_grid and grid_at > self._ramp_grid[0]:
+            # A staggered pair during an ESS ramp mixes two different battery flows.
+            prior_at, prior_w = self._ramp_grid
+            settled = (
+                self._ram_changed_at < prior_at <= min(times) and abs(grid_w - prior_w) <= 1
+            )
+            self._ramp_grid = None if settled else (grid_at, grid_w)
+        unresolved = grid_at != battery_at and (
+            self._ramp_grid is not None
+            or self._ram_changed_at is not None and min(times) <= self._ram_changed_at < max(times)
+        )
+        if not fresh_pair or skew > MAX_PAIR_SKEW or unresolved:
+            if self._pair_demand is None or not self._pair_times:
+                return "unpaired_reports", None
+            if self._pair_demand < 0:
+                battery_export = battery_at > self._pair_times[1] and battery_w < 0
+                grid_reversal = (
+                    grid_at > self._pair_times[0] and grid_w > 0
+                    and self._last_applied_setpoint is not None and self._last_applied_setpoint < 0
+                )
+                if battery_export or grid_reversal:
+                    self._solar_contradicted_at = max(self._solar_contradicted_at or grid_at, *times)
+                    return "unpaired_reports", None
+            if times == self._pair_times:
+                return None, self._pair_demand
+            if self._pair_wait_since is None:
+                self._pair_wait_since = now
+            if (
+                now - self._pair_wait_since < PAIR_HOLD and skew <= PAIR_HOLD
+                and now - min(self._pair_times) <= METER_MAX_AGE
+            ):
+                return None, self._pair_demand
+            return "unpaired_reports", None
+        demand = grid_w - battery_w
+        if not math.isfinite(demand):
+            return "unpaired_reports", None
+        at, surplus = max(times), max(0.0, -demand)
+        if self._verified_site_surplus:
+            last_at, last_surplus = self._verified_site_surplus
+            # A source replacement can present an older snapshot or a conflicting duplicate.
+            if at < last_at or at == last_at and surplus > last_surplus:
+                return "unpaired_reports", None
+        self._verified_site_surplus = at, surplus
+        self._pair_times, self._pair_demand = times, demand
+        self._pair_watts = grid_w, battery_w
+        self._pair_wait_since = None
+        return None, demand
+
+    def _update_peak_state(self) -> None:
+        self._peak_control_status = "disabled"
+        self._peak_control_reason = None
+        self._peak_allowance = None
+        self._net_demand = None
+        self._observe_peak_meters()
+        if not self.target_soc_mode or self._decision_mode == MODE_OFF:
+            self._recover_grid_after = None
+            return
+        reason, self._net_demand = self._paired_site_demand()
+        solar = self.solar_surplus_entity
+        if (
+            self._net_demand is not None and self._net_demand < 0 and self._pair_times
+            and self._reserve_window() == ACTION_IDLE
+            and solar and solar not in (self.battery_power_entity, self.grid_consumer_entity)
+        ):
+            _, watts = self._reserve_power(solar)
+            solar_at = self._reserve_invalid_times.get(solar) or self._reserve_report_times.get(solar)
+            paired_at = max(self._pair_times)
+            if solar_at and (
+                solar_at > paired_at or solar_at == paired_at == self._solar_revised_at
+            ) and (watts or 0) < -self._net_demand:
+                # Falling PV precedes the next grid/battery pair. Exporting its old
+                # surplus could now draw the difference from the battery.
+                reason, self._net_demand = "unpaired_reports", None
+        if reason:
+            self._pair_demand = None
+            self._pair_wait_since = None
+        if self.peak_import_limit <= 0:
+            self._recover_grid_after = None
+            return
+        self._peak_allowance = self._peak_budget.allowance(dt_util.now(), self.peak_import_limit)
+        if self.target_soc_status != "ready":
+            meter = self._peak_reports.get(self.grid_consumption_entity)
+            if meter is not None and meter[0] is not None and meter[1] is not None:
+                self._recover_grid_after = meter[0]
+        elif self._recover_grid_after and self.hass.states.get(self.grid_power_entity).last_reported < self._recover_grid_after:
+            reason = "grid_delayed"
+        elif self._peak_allowance is None:
+            reason = "allowance_unavailable"
+        else:
+            self._recover_grid_after = None
+        self._peak_control_reason = reason
+        self._peak_control_status = "monitoring_only" if reason else "available"
+
+    def _ram_bounds(self, *, configured: bool = True) -> tuple[float, float]:
+        """Return the device range, optionally intersected with configured grid limits."""
+        state = self.hass.states.get(self.ac_grid_setpoint_entity)
+        attrs = state.attributes if state else {}
+        minimum, maximum = attrs.get("min"), attrs.get("max")
+        low = self.min_grid_setpoint if configured else -math.inf
+        high = self.max_grid_setpoint if configured else math.inf
+        if isinstance(minimum, (float, int)) and math.isfinite(minimum):
+            low = max(low, minimum)
+        if isinstance(maximum, (float, int)) and math.isfinite(maximum):
+            high = min(high, maximum)
+        return low, high
+
+    def _reserve_decision(
+        self, action: str, target: float, live_action: str, is_reduced: bool,
+        calculation: dict[str, float] | None,
+    ) -> tuple[str, float]:
+        """Choose an absolute grid target. Battery watts equal grid watts minus net demand."""
+        window = self._reserve_window()
+        if window is None or action not in (ACTION_IDLE, ACTION_CHARGE):
+            return action, target
+        demand = self._net_demand
+        solar = self._reserve_solar_power()
+        refill = (
+            self._idle_reserve_depleted() and action == live_action == ACTION_IDLE
+            and not self._charge_blocked_by_soc and (solar or 0) > 0 and self.charge_power > 0
+            and (demand is None or demand < 0)
+        )
+        active_peak = self._peak_control_status == "available"
+        if not refill and not active_peak:
+            return action, target
+
+        minimum, maximum = self._ram_bounds()
+        if is_reduced:
+            minimum = max(minimum, -self.reduced_max_grid_feed_in)
+        if refill:
+            # Only the independently measured surplus can authorize intentional refill.
+            if demand is None:
+                demand = -solar
+            charge = min(solar, -demand, self.charge_power)
+            raw = demand + charge
+            intervention = "solar_refill"
+            action = ACTION_PV_CHARGE
+            safe_min, safe_max = demand, min(0.0, raw)
+        else:
+            assert demand is not None and self._peak_allowance is not None
+            charging = action == live_action == ACTION_CHARGE and window == ACTION_CHARGE
+            charge = min(self.charge_power, max(0.0, target - demand)) if charging else 0.0
+            safe_min = demand
+            if demand > self._peak_allowance:
+                safe_min -= self._peak_discharge_power()
+            safe_max = demand + charge
+            # In Idle an export surplus may stay on site under ordinary ESS control.
+            if (
+                not charging and demand < 0 and not self._charge_blocked_by_soc
+                and not self._idle_reserve_depleted()
+            ):
+                safe_max = max(demand, min(0.0, target))
+            raw = max(safe_min, min(safe_max, self._peak_allowance))
+            if self._pair_wait_since is not None and self._applied_reserve and self._last_applied_setpoint is not None:
+                raw = max(safe_min, min(safe_max, self._last_applied_setpoint))
+
+        bounded = max(minimum, min(maximum, raw))
+        if minimum > maximum or not safe_min <= bounded <= safe_max:
+            self._peak_control_status = "limited"
+            self._peak_control_reason = "setpoint_bounds"
+            intervention = "none"
+            action = ACTION_DISCHARGE if bounded < demand else ACTION_IDLE
+        elif not refill:
+            if bounded < demand:
+                action, intervention = ACTION_DISCHARGE, "peak_discharge"
+            elif charging:
+                action = ACTION_CHARGE if bounded > demand else ACTION_IDLE
+                intervention = "peak_trim" if bounded < safe_max and self._peak_allowance < safe_max else "none"
+            else:
+                action, intervention = ACTION_IDLE, "none"
+
+        self._reserve_intervention = intervention
+        self._reserve_grid_target = bounded
+        if calculation is not None:
+            if refill:
+                calculation.update(
+                    setting_w=0.0, pv_charge_w=charge, surplus_w=demand,
+                    grid_consumer_w=0.0, battery_feedback_w=0.0, limits_w=bounded - raw,
+                )
+            else:
+                calculation["limits_w"] += bounded - target
+        return action, bounded
 
     def _compute_setpoint(
         self, action: str, *, is_reduced: bool = False,
@@ -2104,13 +2613,26 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         battery_generation = self._battery_generation
         battery_entity = self._ac_grid_setpoint_entity
         battery_clearing = self._battery_clear_pending
-        battery_write = self.battery_power_control_enabled and self._battery_action == action and (
-            self._battery_feedback_status in ("waiting", "active")
+        battery_write = (
+            self.battery_power_control_enabled and self._battery_feedback_status in ("waiting", "active")
+            and (self._battery_action == action or (
+                self._reserve_grid_target is not None and self._battery_action == ACTION_CHARGE
+            ))
         )
         minimum, maximum = self._target_soc_limits(action)
+        if self._reserve_grid_target is not None:
+            minimum = maximum = self._reserve_grid_target
         target_setpoint = max(minimum, min(target_setpoint, maximum))
+        reserve = self._reserve_grid_target is not None and self.control_mode != MODE_OFF
+        low, high = self._ram_bounds(configured=reserve and not self._shutdown_requested)
+        if not low <= target_setpoint <= high:
+            return False
         if action == ACTION_DISCHARGE and self._discharge_solar_only:
             minimum = max(minimum, target_setpoint)
+        previous = self._last_applied_setpoint
+        if self.grid_power_entity and previous is None:
+            previous = self._get_entity_float(self.ac_grid_setpoint_entity)
+        intervention = self._reserve_intervention if self.control_mode != MODE_OFF else "none"
         applied = await actuation_apply_setpoint(
             self.hass,
             entity_id=self._ac_grid_setpoint_entity,
@@ -2119,13 +2641,27 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             last_applied_setpoint=self._last_applied_setpoint,
             setpoint_deadband=self.setpoint_deadband,
             safe_range=(minimum, maximum),
-            force=force or clearing or battery_clearing or (
-                battery_write and target_setpoint != self._battery_baseline
+            force=(
+                force or clearing or battery_clearing or self._applied_reserve != reserve
+                or self._applied_intervention != intervention
+                or battery_write and target_setpoint != self._battery_baseline
             ),
             allow_unknown=True,
         )
         if applied:
-            if battery_generation == self._battery_generation and battery_entity == self._ac_grid_setpoint_entity:
+            if battery_entity != self._ac_grid_setpoint_entity:
+                return False
+            self._applied_intervention = intervention
+            self._applied_reserve = reserve
+            self._applied_action = action or ACTION_IDLE
+            if self.grid_power_entity and target_setpoint != previous:
+                self._ram_changed_at = dt_util.utcnow()
+                _, measured = self._reserve_power(self.grid_power_entity)
+                self._ramp_grid = (
+                    (self._ram_changed_at, measured)
+                    if measured is not None and abs(measured - target_setpoint) > 1 else None
+                )
+            if battery_generation == self._battery_generation:
                 if battery_write:
                     if target_setpoint != self._battery_baseline:
                         self._battery_report_after = dt_util.utcnow() + timedelta(seconds=RAM_REFRESH_SECONDS)
@@ -2473,7 +3009,13 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self.control_mode, self._get_battery_soc(), self.idle_setpoint,
             self._get_unsafe_entities(), self._grid_consumer_generation,
             self.target_soc_status,
-            (self.target_soc, self.grid_power_entity, self._live_power(self.solar_surplus_entity))
+            (self.target_soc, self.peak_import_limit, self._reserve_window(),
+             self.grid_power_entity, self.solar_surplus_entity, self.grid_consumer_entity,
+             self._reserve_power(self.grid_power_entity), self._live_power(self.solar_surplus_entity),
+             self._reserve_power(self.battery_power_entity), self._reserve_report_times.copy(),
+             self._reserve_solar_power(), self._ram_bounds(),
+             self._peak_discharge_power(),
+             self._peak_reports.copy() if self.peak_import_limit > 0 else None)
             if self.target_soc_mode else None,
             self._desired_discharge_entity(), self._battery_generation,
             self.battery_power if self.battery_power_control_enabled else None,
@@ -2488,7 +3030,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     async def _async_reconcile_setpoint(
         self,
-    ) -> tuple[float | None, bool, str, float, dict[str, float]] | None:
+    ) -> tuple[float | None, bool, str, float | None, dict[str, float]] | None:
         """Correct a changed decision before yielding to ancillary services."""
         for _ in range(2):
             await self._step_safety()
@@ -2504,7 +3046,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 calculation=calculation
             )
             inputs = self._setpoint_inputs()
-            await self._step_apply_setpoint(action, setpoint)
+            action, setpoint = await self._step_apply_setpoint(action, setpoint, calculation)
             if self._shutdown_requested:
                 return None
             if inputs == self._setpoint_inputs():
@@ -2580,6 +3122,15 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         value in the same tick.
         """
         self._sample_grid_consumer()
+        self._reserve_intervention = "none"
+        self._reserve_grid_target = None
+        self._update_peak_state()
+        if self.target_soc_mode and self._decision_mode != MODE_OFF:
+            soc = self._get_battery_soc()
+            if soc <= self.min_soc:
+                self._peak_min_soc_blocked = True
+            elif soc > self.min_soc + self.soc_hysteresis:
+                self._peak_min_soc_blocked = False
         current_price_ct = self._get_current_price_ct()
         is_reduced = self._is_reduced_feed_in_mode(current_price_ct)
         live_action = self._determine_action()
@@ -2597,43 +3148,67 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             setpoint = self._compute_setpoint(
                 action, is_reduced=is_reduced, calculation=calculation
             )
+            if self.target_soc_mode:
+                action, setpoint = self._reserve_decision(
+                    action, setpoint, live_action, is_reduced, calculation
+                )
+                if self._reserve_grid_target is not None and self._battery_action == ACTION_CHARGE:
+                    self._battery_target = setpoint
         return current_price_ct, is_reduced, action, setpoint
 
-    async def _step_apply_setpoint(self, action: str, setpoint: float) -> None:
+    async def _step_apply_setpoint(
+        self, action: str, setpoint: float, calculation: dict[str, float] | None = None,
+    ) -> tuple[str, float | None]:
         """Maintain the permanent idle fallback and refresh active RAM control."""
         before = self._setpoint_inputs()
         fallback_ready = await self._ensure_idle_fallback()
         if self._shutdown_requested:
-            return
+            return action, setpoint
         # The fallback await can invalidate the safety or consumer decision.
         if before != self._setpoint_inputs():
             await self._step_safety()
-            _, _, action, setpoint = self._step_decide()
+            _, _, action, setpoint = self._step_decide(calculation=calculation)
+        reserve_write = self._reserve_grid_target is not None or self._applied_reserve
+        desired = (action, setpoint)
         minimum, maximum = self._target_soc_limits(ACTION_IDLE)
         if self.control_mode == MODE_OFF or self._get_battery_soc() is None or not fallback_ready:
+            self._reserve_intervention = "none"
+            self._reserve_grid_target = None
             action = ACTION_IDLE
             setpoint = max(minimum, min(self.idle_setpoint, maximum))
+            if reserve_write and calculation is not None:
+                calculation.clear()
+        if self._applied_reserve or self.target_soc_mode or self.control_mode == MODE_OFF:
+            low, high = self._ram_bounds(configured=self.control_mode != MODE_OFF)
+            if not low <= setpoint <= high:
+                self._peak_control_status, self._peak_control_reason = "limited", "setpoint_bounds"
+                self._reserve_intervention = "none"
+                self._reserve_grid_target = setpoint = max(low, min(high, setpoint))
+                reserve_write = True
+                if calculation is not None:
+                    calculation.clear()
         # A failed or unconfirmed flash write may still fall back to unsafe power.
         protect_fallback = (
             (not fallback_ready or self._permanent_waiting_readback)
             and (math.isfinite(minimum) or math.isfinite(maximum))
         )
         active = self.control_mode != MODE_OFF and (
-            action != ACTION_IDLE or setpoint != self.idle_setpoint or protect_fallback
+            action != ACTION_IDLE or setpoint != self.idle_setpoint or protect_fallback or self._reserve_grid_target is not None
         )
-        if action == ACTION_IDLE and self._battery_baseline is not None:
+        if action == ACTION_IDLE and self._reserve_grid_target is None and self._battery_baseline is not None:
             # A failed permanent fallback invalidates the active RAM baseline.
             context = self._battery_action
             self._reset_battery_feedback()
             self._battery_action = context
             self._battery_feedback_status = "waiting"
+        written = False
         if active:
             self._idle_correction_pending = True
             due = self._ram_refresh_due or self._last_ram_write is None or (
                 self.hass.loop.time() - self._last_ram_write >= RAM_REFRESH_SECONDS
             )
             # Idle with a consumer/limit adjustment is still active control.
-            await self._apply_setpoint(setpoint, action=None if action == ACTION_IDLE else action, force=due)
+            written = await self._apply_setpoint(setpoint, action=None if action == ACTION_IDLE else action, force=due)
         else:
             state = self.hass.states.get(self._ac_grid_setpoint_entity)
             try:
@@ -2642,17 +3217,33 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 current = None
             needs_idle = (
                 self._idle_correction_pending
-                or self._last_applied_setpoint != self.idle_setpoint
-                or (current is not None and current != self.idle_setpoint)
+                or self._last_applied_setpoint != setpoint
+                or (current is not None and current != setpoint)
                 or self._grid_consumer_clear_pending
                 or self._battery_clear_pending
+                or self._applied_reserve
             )
             if needs_idle:
                 self._idle_correction_pending = True
-                if await self._apply_setpoint(self.idle_setpoint, action=ACTION_IDLE, force=True):
+                written = await self._apply_setpoint(setpoint, action=ACTION_IDLE, force=True)
+                if written:
                     self._idle_correction_pending = False
             self._ram_refresh_due = False
         self._schedule_ram_refresh(active or self._idle_correction_pending or not fallback_ready)
+        if not reserve_write:
+            return desired
+        if written:
+            return self._applied_action, self._last_applied_setpoint
+        # A rejected write or a skipped keepalive can confirm only what RAM reads back.
+        current = self._get_entity_float(self.ac_grid_setpoint_entity)
+        if current is None or not math.isfinite(current):
+            current = None
+        confirmed = current is not None and current == self._last_applied_setpoint
+        self._reserve_intervention = self._applied_intervention if confirmed else "none"
+        action = self._applied_action if confirmed else ACTION_IDLE
+        if calculation is not None and (action, current) != desired:
+            calculation.clear()
+        return action, current
 
     def _step_load_epex_view(self) -> EpexPriceView:
         """Read the EPEX state and assemble the today/tomorrow price lists."""
@@ -2693,7 +3284,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self,
         *,
         action: str,
-        setpoint: float,
+        setpoint: float | None,
         price_view: EpexPriceView,
         feed_in_active: bool,
         applied_feed_in: float | None,
@@ -2716,8 +3307,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         return ChargeControlData(
             desired_action=action,
             target_setpoint=setpoint,
+            reserve_intervention=self._reserve_intervention,
+            peak_allowance_w=self._peak_allowance,
+            peak_control_status=self._peak_control_status,
+            peak_control_reason=self._peak_control_reason,
             setpoint_calculation=(
-                calculation if calculation is not None
+                calculation if calculation
                 and all(math.isfinite(value) for value in calculation.values())
                 else None
             ),
@@ -2786,6 +3381,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         @callback
         def _state_changed(event: Any) -> None:
             """Handle state changes of tracked entities."""
+            if self.solar_surplus_entity and event and event.data["entity_id"] == self.solar_surplus_entity:
+                self._record_reserve_power(self.solar_surplus_entity, event.data["new_state"])
             self.hass.async_create_task(self.async_request_refresh())
 
         self._unsub_listeners.append(
@@ -2876,8 +3473,13 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             async with self._control_lock:
                 await self._async_reconcile_discharge(shutdown=True)
                 await self._ensure_idle_fallback()
+                self._reserve_grid_target = None
+                self._reserve_intervention = "none"
                 self._idle_correction_pending = True
-                if await self._apply_setpoint(self.idle_setpoint, action=ACTION_IDLE, force=True):
+                low, high = self._ram_bounds(configured=False)
+                if low <= high and await self._apply_setpoint(
+                    max(low, min(high, self.idle_setpoint)), action=ACTION_IDLE, force=True
+                ):
                     self._idle_correction_pending = False
         await asyncio.gather(*self._schedule_save_tasks)
         if self._tariff_save_task is not None:

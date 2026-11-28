@@ -12,14 +12,16 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from homeassistant.components.number import NumberMode
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from homeassistant.components.recorder.db_schema import StateAttributes
-from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfTime
+from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfPower, UnitOfTime
 
 from custom_components.victron_charge_control.const import (
     ACTION_CHARGE,
     ACTION_IDLE,
     ACTION_PV_CHARGE,
+    CONF_POWER_LIMIT,
     CONTROL_MODES,
     DEFAULT_BLOCKED_CHARGING_HOURS,
     DEFAULT_BLOCKED_DISCHARGING_HOURS,
@@ -542,7 +544,41 @@ class TestVictronCCNumber:
     """Tests for the configurable number entities."""
 
     def test_number_descriptions_count(self):
-        assert len(NUMBERS) == 18
+        assert len(NUMBERS) == 19
+
+    @pytest.mark.parametrize("saved, expected", [
+        (None, 0), ("unavailable", 0), ("nan", 0), ("-100", 0),
+        ("100100", 0), ("20000", 20000), ("0", 0),
+    ])
+    async def test_peak_import_limit_is_restored_independently(self, coordinator, saved, expected):
+        entry = MockConfigEntry()
+        entry.options[CONF_POWER_LIMIT] = 6000
+        coordinator.peak_import_limit = 0
+        descriptions = {desc.key: desc for desc in NUMBERS}
+        peak = VictronCCNumber(coordinator, entry, descriptions["peak_import_limit"])
+        grid = VictronCCNumber(coordinator, entry, descriptions["max_grid_setpoint"])
+        assert peak.native_value == 0
+        assert (peak.native_min_value, peak.native_max_value, peak.native_step) == (0, 100000, 100)
+        assert peak.mode == NumberMode.BOX
+        assert peak.native_unit_of_measurement == UnitOfPower.WATT
+        assert grid.native_max_value == 6000
+
+        coordinator.async_request_refresh = AsyncMock()
+        peak.async_get_last_state = AsyncMock(return_value=_last_state(saved) if saved is not None else None)
+        peak.async_write_ha_state = MagicMock()
+        grid_setpoint = grid.native_value
+        with patch("homeassistant.helpers.update_coordinator.CoordinatorEntity.async_added_to_hass", new=AsyncMock()):
+            await peak.async_added_to_hass()
+        assert peak.native_value == expected
+        coordinator.async_request_refresh.assert_not_awaited()
+
+        await peak.async_set_native_value(30000)
+        assert peak.native_value == 30000
+        assert grid.native_value == grid_setpoint
+        coordinator.async_request_refresh.assert_awaited_once()
+        await peak.async_set_native_value(0)
+        assert peak.native_value == 0
+        assert grid.native_value == grid_setpoint
 
     def test_native_value_reads_coordinator(self, coordinator):
         entry = MockConfigEntry()
@@ -655,6 +691,31 @@ class TestVictronCCSwitch:
 
     def test_switch_descriptions_count(self):
         assert len(SWITCHES) == 9
+
+    def test_target_soc_switch_exposes_intervention(self, coordinator):
+        desc = next(desc for desc in SWITCHES if desc.key == "target_soc_mode")
+        switch = VictronCCSwitch(coordinator, MockConfigEntry(), desc)
+        coordinator.data = None
+        assert switch.extra_state_attributes["reserve_intervention"] == "none"
+        assert switch.extra_state_attributes["peak_allowance_w"] is None
+        assert switch.extra_state_attributes["peak_control_status"] == "disabled"
+        assert switch.extra_state_attributes["peak_control_reason"] is None
+
+        coordinator.data = SimpleNamespace(
+            reserve_intervention="none", peak_allowance_w=8000.0,
+            peak_control_status="monitoring_only", peak_control_reason="battery_missing",
+        )
+        assert switch.extra_state_attributes["reserve_intervention"] == "none"
+        assert switch.extra_state_attributes["peak_allowance_w"] == 8000.0
+        assert switch.extra_state_attributes["peak_control_status"] == "monitoring_only"
+        assert switch.extra_state_attributes["peak_control_reason"] == "battery_missing"
+
+        coordinator.data.reserve_intervention = "peak_trim"
+        coordinator.data.peak_control_status = "available"
+        coordinator.data.peak_control_reason = None
+        assert switch.extra_state_attributes["reserve_intervention"] == "peak_trim"
+        assert switch.extra_state_attributes["peak_control_status"] == "available"
+        assert switch.extra_state_attributes["peak_control_reason"] is None
 
     def test_is_on(self, coordinator):
         entry = MockConfigEntry()

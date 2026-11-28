@@ -158,6 +158,107 @@ test('Settings Target SOC uses live number limits and commits through the shared
   assert.doesNotMatch(card.render(), /aria-label=Target SOC min=/);
 });
 
+test('Settings shows and saves the Peak Import Limit independently of Max Grid Setpoint', async () => {
+  const { card, templates, calls, states, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  const entityId = `number.new_${prefix}_peak_import_limit_2`;
+  const maxGrid = `number.${prefix}_max_grid_setpoint`;
+  states[maxGrid] = { state: '5000', attributes: { min: 0, max: 6000, step: 100 } };
+  assert.doesNotMatch(card.render(), /aria-label="Peak Import Limit \(W\)"/);
+
+  const peak = { state: '0', attributes: { min: 0, max: 100000, step: 100 } };
+  card.hass = { ...card.hass, states: { ...states, [entityId]: peak } };
+  card.render();
+  const field = templates.find(node => node.strings.join('').includes('aria-label="Peak Import Limit (W)"'));
+  assert.deepEqual(['min', 'max', 'step', '.value'].map(name => binding(field, name)),
+    [0, 100000, 100, '0']);
+
+  const input = { value: '', reportValidity: () => false };
+  binding(field, '@change')({ target: input });
+  assert.equal(calls.length, 0);
+  input.value = '20000';
+  input.reportValidity = () => true;
+  input.blur = () => binding(field, '@change')({ target: input });
+  binding(field, '@keydown')({ key: 'Enter', target: input });
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['number', 'set_value', { entity_id: entityId, value: 20000 }]]);
+  assert.equal(states[maxGrid].state, '5000');
+  peak.state = 'unavailable';
+  assert.doesNotMatch(card.render(), /aria-label="Peak Import Limit \(W\)"/);
+});
+
+for (const [status, intervention, message] of [
+  ['ready', 'peak_trim', 'The controller requested less grid charging to shave an import peak.'],
+  ['ready', 'peak_discharge', 'The controller requested battery discharge to shave an import peak.'],
+  ['stale', 'solar_refill', 'Grid charging is paused. Check that sensor.meter is connected and sending fresh readings. The controller requested reserve refill from surplus solar.'],
+]) test(`Target SOC Mode reports ${intervention} in Settings`, () => {
+  const { card, templates, states, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  states[`switch.${prefix}_target_soc_mode`] = { state: 'on', attributes: {
+    source_entity: 'sensor.meter', status, reserve_intervention: intervention,
+    peak_control_status: status === 'ready' ? 'available' : 'monitoring_only',
+    peak_control_reason: status === 'stale' ? 'grid_stale' : null,
+    peak_allowance_w: 2000,
+  } };
+  const rendered = card.render();
+  assert.ok(templates.some(node => node.strings.join('').includes('role="status"')
+    && node.values.some(value => typeof value === 'string' && value.includes(message))));
+  if (status === 'stale') {
+    assert.match(rendered, /monitoring-only mode\. Peak shaving needs a fresh whole-site Grid Power reading/);
+    assert.doesNotMatch(rendered, /Current quarter import allowance/);
+  }
+});
+
+for (const [reason, detail] of [
+  ['battery_missing', /Select a distinct signed Battery Power sensor/],
+  ['battery_invalid', /reports numeric W or kW, positive for charging and negative for discharging/],
+  ['battery_stale', /Battery Power sensor is sending fresh readings/],
+  ['shared_source', /Select a distinct signed Battery Power sensor/],
+  ['grid_delayed', /Waiting for a current Grid Power report after a delayed reading/],
+  ['unpaired_reports', /fresh Grid Power and Battery Power readings taken within one second of each other\. The previous safe command may briefly stay in effect while reports arrive or the command settles\./],
+  ['allowance_unavailable', /Waiting for a quarter-hour import allowance/],
+]) test(`Target SOC Mode explains monitoring-only status for ${reason}`, () => {
+  const { card, states, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  const attrs = {
+    source_entity: 'sensor.meter', status: 'ready', reserve_intervention: 'peak_discharge',
+    peak_control_status: 'monitoring_only', peak_control_reason: reason,
+    peak_allowance_w: reason === 'allowance_unavailable' ? null : 0,
+  };
+  states[`switch.${prefix}_target_soc_mode`] = { state: 'on', attributes: attrs };
+  const rendered = card.render();
+  assert.match(rendered, /Peak shaving is in monitoring-only mode/);
+  assert.match(rendered, detail);
+  assert.doesNotMatch(rendered, /requested battery discharge/);
+  assert.equal(rendered.includes('Current quarter import allowance: 0 W.'), attrs.peak_allowance_w === 0);
+});
+
+test('Target SOC Mode reports eligibility separately from an intervention', () => {
+  const { card, states, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  states[`switch.${prefix}_target_soc_mode`] = { state: 'on', attributes: {
+    source_entity: 'sensor.meter', status: 'ready', reserve_intervention: 'none',
+    peak_control_status: 'available', peak_allowance_w: 900.25,
+  } };
+  const rendered = card.render();
+  assert.match(rendered, /Peak shaving is available/);
+  assert.match(rendered, /Current quarter import allowance: .* W\./);
+  assert.doesNotMatch(rendered, /monitoring-only|requested battery discharge|requested less grid charging/);
+});
+
+for (const status of ['ready', 'stale']) test(`Target SOC Mode explains setpoint bounds with a ${status} grid meter`, () => {
+  const { card, states, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  states[`switch.${prefix}_target_soc_mode`] = { state: 'on', attributes: {
+    source_entity: 'sensor.meter', status, reserve_intervention: 'none',
+    peak_control_status: 'limited', peak_control_reason: 'setpoint_bounds',
+  } };
+  const rendered = card.render();
+  assert.match(rendered, /The grid target needed to protect the battery is outside the configured range/);
+  assert.match(rendered, /Review Min Grid Setpoint and Max Grid Setpoint in Settings → Grid Settings/);
+  assert.equal(rendered.includes('Grid charging is paused. Check that sensor.meter is connected and sending fresh readings.'), status === 'stale');
+  assert.doesNotMatch(rendered, /Peak shaving is available|controller requested/);
+});
+
 test('directional price labels show signed ct/kWh and unavailable rates', () => {
   const { card, states, prefix } = setup();
   const sensor = states[`sensor.${prefix}_current_price`];
@@ -607,7 +708,7 @@ for (const relative of ['off', 'on']) test(`every Settings help dialog has an ex
   const { card, templates, calls, states, prefix } = relativeSetup(relative);
   states[`switch.${prefix}_grid_feed_in_control`] = { state: 'on', attributes: {} };
   for (const key of ['charge_power', 'discharge_power', 'pv_charging_battery_share',
-    'min_soc', 'max_soc', 'soc_hysteresis', 'idle_setpoint', 'min_grid_setpoint', 'max_grid_setpoint',
+    'min_soc', 'max_soc', 'soc_hysteresis', 'idle_setpoint', 'min_grid_setpoint', 'max_grid_setpoint', 'peak_import_limit',
     'grid_feed_in_price_threshold', 'default_max_grid_feed_in', 'reduced_max_grid_feed_in']) {
     states[`number.${prefix}_${key}`] = { state: '1', attributes: { min: 0, max: 100, step: 1 } };
   }
@@ -630,7 +731,7 @@ for (const relative of ['off', 'on']) test(`every Settings help dialog has an ex
     }
   }
   assert.ok(topics.has('price_formulas'));
-  assert.equal(topics.size, 31, 'all Settings help topics are reachable');
+  assert.equal(topics.size, 32, 'all Settings help topics are reachable');
   card._helpTopic = null;
   assert.match(card._renderHelpDialog('settings', 'Settings'), /SOC means battery level/);
   assert.equal(calls.length, 0);
