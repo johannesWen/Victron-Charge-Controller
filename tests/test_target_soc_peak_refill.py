@@ -294,6 +294,39 @@ async def test_bad_battery_telemetry_suspends_peak_control_until_fresh_pair(targ
 
 
 @pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
+@pytest.mark.parametrize(("source", "good_watts"), [(GRID, 6000), (BATTERY, 0)], ids=["grid", "battery"])
+async def test_buffered_power_report_from_before_outage_cannot_restore_peak(target_control, source, good_watts):
+    control = target_control
+    await start_midquarter(control)
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+
+    await control.clock.advance(7)
+    invalidated_at = dt_util.utcnow()
+    control.report("unavailable", source=source, notify=False)
+    unaffected = BATTERY if source == GRID else GRID
+    control.report(0 if unaffected == BATTERY else 6000, source=unaffected, notify=False)
+    await settle(control)
+    reason = "grid_missing" if source == GRID else "battery_missing"
+    assert_peak_status(control, "monitoring_only", reason)
+    assert_command(control, 0, ACTION_IDLE, "none")
+
+    await control.clock.advance(1)
+    for invalid_time in (invalidated_at - timedelta(seconds=2), invalidated_at + timedelta(minutes=5)):
+        control.report("unavailable", source=source, notify=False)
+        control.states[source].last_reported = invalid_time
+        await settle(control)
+    control.report(good_watts, source=source, notify=False)
+    control.states[source].last_reported = invalidated_at - timedelta(seconds=1)
+    await settle(control)
+    assert control.coord.data.peak_control_status == "monitoring_only"
+    assert_command(control, 0, ACTION_IDLE, "none")
+
+    await sample_pair(control, 7, 6000, 0)
+    assert_peak_status(control, "available")
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+
+
+@pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
 async def test_idle_load_drop_returns_to_battery_neutral_without_grid_refill(target_control):
     control = target_control
     await start_midquarter(control)
@@ -852,6 +885,32 @@ async def test_refill_continues_on_grid_loss_but_stops_on_solar_loss(target_cont
     assert max(writes(control.coord)) == 0
 
 
+@pytest.mark.parametrize("target_control", [SOLAR_CONFIG], indirect=True)
+async def test_buffered_solar_report_from_before_outage_cannot_restore_refill(target_control):
+    control = target_control
+    control.report(-4500)
+    control.report(4500, source=SOLAR)
+    await start(control)
+    assert_command(control, -1500, ACTION_PV_CHARGE, "solar_refill")
+
+    await control.clock.advance(7)
+    invalidated_at = dt_util.utcnow()
+    control.report("unavailable", source=SOLAR, notify=False)
+    await settle(control)
+    assert_command(control, 0, ACTION_IDLE, "none")
+
+    await control.clock.advance(1)
+    control.report(4500, source=SOLAR, notify=False)
+    control.states[SOLAR].last_reported = invalidated_at - timedelta(seconds=1)
+    await settle(control)
+    assert_command(control, 0, ACTION_IDLE, "none")
+
+    await control.clock.advance(7)
+    control.report(4500, source=SOLAR)
+    await settle(control)
+    assert_command(control, -1500, ACTION_PV_CHARGE, "solar_refill")
+
+
 @pytest.mark.parametrize(
     "target_control",
     [{"soc": 32, "entities": {**BATTERY_CONFIG["entities"], CONF_SOLAR_SURPLUS_ENTITY: SOLAR}}],
@@ -911,18 +970,27 @@ async def test_battery_discharge_with_lagging_grid_withdraws_refill_at_min(targe
     [{"soc": 32, "entities": {**BATTERY_CONFIG["entities"], CONF_SOLAR_SURPLUS_ENTITY: SOLAR}}],
     indirect=True,
 )
-async def test_ordinary_idle_resumes_at_target_with_paired_surplus(target_control):
+@pytest.mark.parametrize(
+    ("idle", "surplus", "soc", "refill_target"),
+    [(0, 4500, 40, -1500), (-500, 500, 43, 0)],
+    ids=["zero-idle-at-target", "negative-idle-above-hysteresis"],
+)
+async def test_ordinary_idle_resumes_at_target_with_paired_surplus(target_control, idle, surplus, soc, refill_target):
     control = target_control
-    control.report(4500, source=SOLAR, notify=False)
-    control.report(-4500)
+    await control.numbers["idle_setpoint"].async_set_native_value(idle)
+    control.report(surplus, source=SOLAR, notify=False)
+    control.report(-surplus)
     control.report(0, source=BATTERY, notify=False)
     await start(control)
-    assert_command(control, -1500, ACTION_PV_CHARGE, "solar_refill")
-    assert await report_ess(control, 7, -4500) == (-1500, 3000)
+    assert_command(control, refill_target, ACTION_PV_CHARGE, "solar_refill")
+    assert await report_ess(control, 7, -surplus) == (refill_target, surplus + refill_target)
 
-    control.report(40, source=SOC, notify=False)
+    control.report(soc, source=SOC, notify=False)
     await settle(control)
-    assert_command(control, 0, ACTION_IDLE, "none")
+    assert_command(control, idle, ACTION_IDLE, "none")
+    control.coord.peak_import_limit = 0
+    await settle(control)
+    assert_command(control, idle, ACTION_IDLE, "none")
 
 
 @pytest.mark.parametrize(
