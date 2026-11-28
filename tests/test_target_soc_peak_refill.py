@@ -47,6 +47,13 @@ async def start(control, *, limit=4000, action=ACTION_IDLE, mode=MODE_MANUAL):
     await settle(control)
 
 
+async def start_midquarter(control, demand=6000, *, action=ACTION_IDLE):
+    await control.clock.advance(180)
+    control.report(demand)
+    control.report(0, source=BATTERY, notify=False)
+    await start(control, action=action)
+
+
 async def meter(control, seconds, watts, *, unit="W", notify=True):
     await control.clock.advance(seconds)
     value = watts / 1000 if unit == "kW" else watts
@@ -157,10 +164,7 @@ async def test_fresh_quarter_shaves_immediately_and_sustains_assistance(target_c
 @pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
 async def test_fresh_equal_grid_report_can_reveal_a_changed_load(target_control):
     control = target_control
-    await control.clock.advance(180)
-    control.report(6000)
-    control.report(0, source=BATTERY, notify=False)
-    await start(control)
+    await start_midquarter(control)
     assert ess_flow(control, 6000) == (4000, -2000)
     assert await report_ess(control, 6, 6000) == (4000, -2000)
     assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
@@ -197,10 +201,7 @@ async def test_grid_without_independent_battery_only_monitors_allowance(target_c
 @pytest.mark.parametrize("problem", ["missing", "invalid", "stale", "unpaired", "out-of-order"])
 async def test_bad_battery_telemetry_suspends_peak_control_until_fresh_pair(target_control, problem):
     control = target_control
-    await control.clock.advance(180)
-    control.report(6000)
-    control.report(0, source=BATTERY, notify=False)
-    await start(control)
+    await start_midquarter(control)
     assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
     assert await report_ess(control, 7, 6000) == (4000, -2000)
 
@@ -228,10 +229,7 @@ async def test_bad_battery_telemetry_suspends_peak_control_until_fresh_pair(targ
 @pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
 async def test_idle_load_drop_returns_to_battery_neutral_without_grid_refill(target_control):
     control = target_control
-    await control.clock.advance(180)
-    control.report(6000)
-    control.report(0, source=BATTERY, notify=False)
-    await start(control)
+    await start_midquarter(control)
     assert await report_ess(control, 7, 6000) == (4000, -2000)
 
     # The old command initially draws grid power into the battery as demand drops.
@@ -315,10 +313,7 @@ async def test_exhausted_budget_aims_for_zero_import_until_rollover(target_contr
 @pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
 async def test_charge_is_trimmed_then_reversed_under_heavier_load(target_control):
     control = target_control
-    await control.clock.advance(180)
-    control.report(0)
-    control.report(0, source=BATTERY, notify=False)
-    await start(control, action=ACTION_CHARGE)
+    await start_midquarter(control, demand=0, action=ACTION_CHARGE)
     assert_command(control, 3000, ACTION_CHARGE)
     assert ess_flow(control, 0) == (3000, 3000)
 
@@ -342,10 +337,7 @@ async def test_charge_is_trimmed_then_reversed_under_heavier_load(target_control
 async def test_peak_spends_reserve_down_to_min_and_respects_hysteresis(target_control):
     control = target_control
     control.coord.max_grid_setpoint = 10000
-    await control.clock.advance(180)
-    control.report(6000)
-    control.report(0, source=BATTERY, notify=False)
-    await start(control)
+    await start_midquarter(control)
     assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
 
     await control.clock.advance(7)
@@ -374,10 +366,7 @@ async def test_active_disable_discharge_hold_blocks_charge_reversal(target_contr
     control.report(-1, source=DISCHARGE_LIMIT, notify=False)
     hold = switch_for(control, "disable_discharge")
     await hold.async_turn_on()
-    await control.clock.advance(180)
-    control.report(0)
-    control.report(0, source=BATTERY, notify=False)
-    await start(control, action=ACTION_CHARGE)
+    await start_midquarter(control, demand=0, action=ACTION_CHARGE)
     assert writes(control.coord, DISCHARGE_LIMIT)[-1] == 0
     assert_command(control, 3000, ACTION_CHARGE)
 
@@ -514,10 +503,7 @@ async def test_delayed_grid_sample_after_counter_does_not_resume_unbounded_charg
 @pytest.mark.parametrize("reject_neutral", [False, True], ids=["neutral-applied", "neutral-rejected"])
 async def test_permanent_write_failure_publishes_actual_reserve_ram(target_control, reject_neutral):
     control = target_control
-    await control.clock.advance(180)
-    control.report(6000)
-    control.report(0, source=BATTERY, notify=False)
-    await start(control)
+    await start_midquarter(control)
     assert control.switch.extra_state_attributes["reserve_intervention"] == "peak_discharge"
     active_command = ram(control)
     assert active_command != 0
@@ -546,9 +532,6 @@ async def test_permanent_write_failure_publishes_actual_reserve_ram(target_contr
 @pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
 async def test_failed_initial_reserve_write_publishes_ram_readback(target_control):
     control = target_control
-    await control.clock.advance(180)
-    control.report(6000)
-    control.report(0, source=BATTERY, notify=False)
     calls = control.coord.hass.services.async_call
     write = calls.side_effect
 
@@ -558,7 +541,7 @@ async def test_failed_initial_reserve_write_publishes_ram_readback(target_contro
         await write(domain, service, data, **kwargs)
 
     calls.side_effect = fail_active
-    await start(control)
+    await start_midquarter(control)
     assert any(value != 0 for value in writes(control.coord))
     assert_command(control, 0, ACTION_IDLE, "none")
 
@@ -704,10 +687,7 @@ async def test_off_while_refill_write_is_pending_clears_ram_before_refresh_retur
 async def test_infeasible_min_soc_target_uses_most_protective_grid_bound(target_control):
     control = target_control
     control.coord.max_grid_setpoint = 4500
-    await control.clock.advance(180)
-    control.report(6000)
-    control.report(0, source=BATTERY, notify=False)
-    await start(control)
+    await start_midquarter(control)
     assert await report_ess(control, 7, 6000) == (4000, -2000)
 
     control.report(20, source=SOC, notify=False)
