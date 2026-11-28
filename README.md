@@ -379,7 +379,11 @@ During Idle, the controller can use fresh, independently measured surplus solar 
 
 Set **Peak Import Limit** in watts to use the reserve for peak shaving during Idle and scheduled Charge. The default of `0 W` leaves peak shaving off. This setting applies to average whole-site import over fixed clock quarters starting at :00, :15, :30 and :45. Max Grid Setpoint still bounds the command sent to Victron. Export earns no import credit.
 
-Grid Power alone lets you monitor the quarter and see the remaining import allowance in watts. For active peak shaving, select a separate **Battery Power** sensor. New grid and battery readings must be within one second of each other. While the inverter is responding to a command, the controller can hold the previous protective target briefly until it has a coherent pair. The **Battery Power Control** switch can stay off. If the battery reading is unavailable, the card shows monitoring only and the reason.
+Grid Power alone lets you monitor the quarter and see the remaining import allowance in watts. For active peak shaving, select a separate **Battery Power** sensor. The **Battery Power Control** switch can stay off. If the battery reading is unavailable, the card shows monitoring only and the reason.
+
+Under **Settings → Devices & Services → Victron Charge Control → Configure**, choose the Grid Power and Battery Power pairing window. It sets the maximum gap between the two reports' timestamps in Home Assistant. Existing and new installations default to **1 second**. Choose **5 seconds** if the sensors report several seconds apart and the card reports a pairing problem. The wider window can make the demand estimate less accurate when power changes quickly. Sensors keep their own reporting or polling cadence.
+
+The card shows the selected window when it is waiting for a pair. While the inverter responds to a command, the controller can briefly hold the previous protective target as it waits for valid readings after settling.
 
 A `4,000 W` limit gives each quarter a budget of 1 kWh. A 6 kW load at the start of the quarter calls for 2 kW of battery assistance. If the first ten minutes averaged 2 kW of import, the last five can average 8 kW. A 10 kW load then calls for 2 kW of assistance. The controller reduces scheduled grid charging first and can then discharge down to Min SOC if permitted. Unused budget alone never starts a grid charge.
 

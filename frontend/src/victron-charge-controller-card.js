@@ -1251,6 +1251,7 @@ class VictronChargeControllerCard extends LitElement {
 
   _peakControlMessage(attrs, action) {
     const { status, peak_control_status: peakStatus, peak_control_reason: reason, peak_allowance_w: allowance } = attrs;
+    const pairWindow = attrs.pair_window_seconds ?? 1;
     const batterySetup = 'Select a distinct signed Battery Power sensor in Victron Charge Control → Configure.';
     const monitoringReason = {
       grid_missing: 'Peak shaving needs a whole-site Grid Power reading.',
@@ -1262,7 +1263,7 @@ class VictronChargeControllerCard extends LitElement {
       battery_invalid: 'Check that the Battery Power sensor reports numeric W or kW, positive for charging and negative for discharging.',
       battery_stale: 'Check that the Battery Power sensor is sending fresh readings.',
       shared_source: batterySetup,
-      unpaired_reports: 'Waiting for fresh Grid Power and Battery Power readings taken within one second of each other. The previous safe command may briefly stay in effect while reports arrive or the command settles.',
+      unpaired_reports: `Waiting for fresh Grid Power and Battery Power readings taken within ${pairWindow} ${pairWindow === 1 ? 'second' : 'seconds'} of each other. The previous safe command may briefly stay in effect while reports arrive or the command settles.`,
     }[reason];
     const peakMessage = peakStatus === 'monitoring_only'
       ? `Peak shaving is in monitoring-only mode. ${monitoringReason ?? 'Waiting for valid meter readings.'}`
