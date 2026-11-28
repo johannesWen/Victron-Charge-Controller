@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from homeassistant.core import State
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
 from custom_components.victron_charge_control.const import (
@@ -11,6 +12,7 @@ from custom_components.victron_charge_control.const import (
     ACTION_DISCHARGE,
     ACTION_IDLE,
     ACTION_PV_CHARGE,
+    CONF_BATTERY_POWER_ENTITY,
     CONF_GRID_CONSUMER_ENTITY,
     CONF_GRID_CONSUMPTION_ENTITY,
     CONF_MAX_DISCHARGE_POWER_ENTITY,
@@ -21,14 +23,16 @@ from custom_components.victron_charge_control.const import (
 )
 from custom_components.victron_charge_control.switch import SWITCHES, VictronCCSwitch
 
+from .conftest import MockState
 from .test_ram_setpoint import PERMANENT, writes
-from .test_target_soc import BASE, GRID, RAM, SOC, SOLAR, assert_status, settle, target_control  # noqa: F401
+from .test_target_soc import BASE, BATTERY, GRID, RAM, SOC, SOLAR, assert_status, settle, target_control  # noqa: F401
 
 CONSUMER = "sensor.grid_consumer"
 IMPORT = "sensor.grid_import_energy"
 DISCHARGE_LIMIT = "number.max_discharge_power"
 QUIET_INTERVALS = (17, 59, 97, 116, 33, 79, 106, 93)  # Ten minutes, all within meter freshness.
 SOLAR_CONFIG = {"soc": 32, "entities": {CONF_SOLAR_SURPLUS_ENTITY: SOLAR}}
+BATTERY_CONFIG = {"entities": {CONF_BATTERY_POWER_ENTITY: BATTERY}}
 
 
 async def start(control, *, limit=4000, action=ACTION_IDLE, mode=MODE_MANUAL):
@@ -85,11 +89,13 @@ def assert_allowance(control, watts):
     assert control.switch.extra_state_attributes["peak_allowance_w"] == pytest.approx(watts, abs=0.001)
 
 
-def report_import(control, kwh):
+def report_import(control, kwh, *, source=IMPORT, last_reset=None):
     now = dt_util.utcnow()
-    control.states[IMPORT] = State(
-        IMPORT, str(kwh),
-        {"unit_of_measurement": "kWh", "device_class": "energy", "state_class": "total_increasing"},
+    attributes = {"unit_of_measurement": "kWh", "device_class": "energy", "state_class": "total_increasing"}
+    if last_reset is not None:
+        attributes.update(state_class="total", last_reset=last_reset)
+    control.states[source] = State(
+        source, str(kwh), attributes,
         last_changed=now, last_updated=now, last_reported=now,
     )
 
@@ -294,6 +300,84 @@ async def test_midquarter_uses_only_verified_import(target_control, early_watts,
     assert_status(control, "ready")
     assert_allowance(control, allowance)
     assert_command(control, command, ACTION_DISCHARGE, "peak_discharge")
+
+
+@pytest.mark.parametrize("target_control", [{"entities": {CONF_GRID_CONSUMPTION_ENTITY: IMPORT}}], indirect=True)
+async def test_cumulative_reset_with_higher_total_cannot_fill_missing_live_history(target_control):
+    control = target_control
+    control.report(None)
+    report_import(control, 0.5, last_reset="2026-11-03T11:59:00+00:00")
+    await start(control)
+    await control.clock.advance(600)
+    report_import(control, 0.6, last_reset="2026-11-03T12:02:00+00:00")
+    await meter(control, 0, 10000)
+    assert_status(control, "ready")
+    assert_allowance(control, 4000)
+
+
+@pytest.mark.parametrize("target_control", [{"entities": {CONF_GRID_CONSUMPTION_ENTITY: IMPORT}}], indirect=True)
+async def test_replacing_the_cumulative_meter_preserves_live_quarter_history(target_control):
+    control = target_control
+    control.report(2000)
+    report_import(control, 100)
+    await start(control)
+    for elapsed in QUIET_INTERVALS:
+        await meter(control, elapsed, 2000)
+    assert_allowance(control, 8000)
+
+    replacement = "sensor.replacement_import_energy"
+    report_import(control, 500, source=replacement)
+    control.coord.update_entity_references({**control.entry.data, CONF_GRID_CONSUMPTION_ENTITY: replacement})
+    await meter(control, 0, 10000)
+    assert_status(control, "ready")
+    assert_allowance(control, 8000)
+
+
+@pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
+async def test_permanent_write_failure_publishes_applied_neutral_fallback(target_control):
+    control = target_control
+    await control.clock.advance(180)
+    control.report(6000)
+    control.report(0, source=BATTERY, notify=False)
+    await start(control)
+    assert control.switch.extra_state_attributes["reserve_intervention"] == "peak_discharge"
+    assert ram(control) != 0
+
+    control.states[PERMANENT] = MockState("900")
+    calls = control.coord.hass.services.async_call
+    write = calls.side_effect
+    calls.reset_mock()
+
+    async def fail_permanent(domain, service, data, **kwargs):
+        if data.get("entity_id") == PERMANENT:
+            raise HomeAssistantError("Permanent setpoint write failed")
+        await write(domain, service, data, **kwargs)
+
+    calls.side_effect = fail_permanent
+    await control.coord.async_refresh()
+    assert writes(control.coord, PERMANENT) == [0]
+    assert writes(control.coord) == [0]
+    assert_command(control, 0, ACTION_IDLE, "none")
+
+
+@pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
+async def test_failed_initial_reserve_write_publishes_ram_readback(target_control):
+    control = target_control
+    await control.clock.advance(180)
+    control.report(6000)
+    control.report(0, source=BATTERY, notify=False)
+    calls = control.coord.hass.services.async_call
+    write = calls.side_effect
+
+    async def fail_active(domain, service, data, **kwargs):
+        if data.get("entity_id") == RAM and data["value"] != 0:
+            raise HomeAssistantError("Reserve setpoint write failed")
+        await write(domain, service, data, **kwargs)
+
+    calls.side_effect = fail_active
+    await start(control)
+    assert any(value != 0 for value in writes(control.coord))
+    assert_command(control, 0, ACTION_IDLE, "none")
 
 
 @pytest.mark.parametrize(
