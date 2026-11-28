@@ -474,7 +474,11 @@ async def test_replacing_the_cumulative_meter_preserves_live_quarter_history(tar
     assert_allowance(control, 8000)
 
 
-@pytest.mark.parametrize("target_control", [{"entities": {CONF_GRID_CONSUMPTION_ENTITY: IMPORT}}], indirect=True)
+@pytest.mark.parametrize(
+    "target_control",
+    [{"entities": {**BATTERY_CONFIG["entities"], CONF_GRID_CONSUMPTION_ENTITY: IMPORT}}],
+    indirect=True,
+)
 async def test_delayed_grid_sample_after_counter_does_not_resume_unbounded_charge(target_control):
     control = target_control
     control.report(None)
@@ -491,7 +495,19 @@ async def test_delayed_grid_sample_after_counter_does_not_resume_unbounded_charg
     await settle(control)
     assert_status(control, "ready")
     assert_command(control, 0, ACTION_IDLE, "none")
+    assert_peak_status(control, "monitoring_only", "grid_delayed")
     assert not any(value > 0 for value in writes(control.coord))
+
+    await sample_pair(control, 7, 7000, 0)
+    assert_peak_status(control, "available")
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+    assert ess_flow(control, 7000) == (4000, -3000)
+
+    await control.clock.advance(1)
+    report_import(control, 100.501)
+    await settle(control)
+    assert_peak_status(control, "available")
+    assert await report_ess(control, 6, 7000) == (4000, -3000)
 
 
 @pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
