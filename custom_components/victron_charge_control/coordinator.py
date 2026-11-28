@@ -2267,7 +2267,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             battery and battery != self.grid_power_entity and (self._reserve_power(battery)[1] or 0.0) < 0
             and self.hass.states.get(battery).last_reported >= state.last_reported
         ):
-            self._solar_contradicted_at = self.hass.states.get(battery).last_reported
+            stamp = self.hass.states.get(battery).last_reported
+            self._solar_contradicted_at = max(self._solar_contradicted_at or stamp, stamp)
         if (
             self._solar_contradicted_at and state.last_reported <= self._solar_contradicted_at
             and not (
@@ -2361,8 +2362,15 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if not fresh_pair or skew > MAX_PAIR_SKEW or unresolved:
             if self._pair_demand is None or not self._pair_times:
                 return "unpaired_reports", None
-            if battery_at > self._pair_times[1] and battery_w < 0 and self._pair_demand < 0:
-                return "unpaired_reports", None
+            if self._pair_demand < 0:
+                battery_export = battery_at > self._pair_times[1] and battery_w < 0
+                grid_reversal = (
+                    grid_at > self._pair_times[0] and grid_w > 0
+                    and self._last_applied_setpoint is not None and self._last_applied_setpoint < 0
+                )
+                if battery_export or grid_reversal:
+                    self._solar_contradicted_at = max(times)
+                    return "unpaired_reports", None
             if times == self._pair_times:
                 return None, self._pair_demand
             if self._pair_wait_since is None:
@@ -2390,6 +2398,18 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._recover_grid_after = None
             return
         reason, self._net_demand = self._paired_site_demand()
+        solar = self.solar_surplus_entity
+        if (
+            self._net_demand is not None and self._net_demand < 0 and self._pair_times
+            and self._reserve_window() == ACTION_IDLE
+            and solar and solar not in (self.battery_power_entity, self.grid_consumer_entity)
+        ):
+            _, watts = self._reserve_power(solar)
+            solar_at = self._reserve_invalid_times.get(solar) or self._reserve_report_times.get(solar)
+            if solar_at and solar_at > max(self._pair_times) and (watts or 0) < -self._net_demand:
+                # Falling PV precedes the next grid/battery pair. Exporting its old
+                # surplus could now draw the difference from the battery.
+                reason, self._net_demand = "unpaired_reports", None
         if reason:
             self._pair_demand = None
             self._pair_wait_since = None
@@ -2469,6 +2489,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             ):
                 safe_max = max(demand, min(0.0, target))
             raw = max(safe_min, min(safe_max, self._peak_allowance))
+            if self._pair_wait_since is not None and self._applied_reserve and self._last_applied_setpoint is not None:
+                raw = max(safe_min, min(safe_max, self._last_applied_setpoint))
 
         bounded = max(minimum, min(maximum, raw))
         if minimum > maximum or not safe_min <= bounded <= safe_max:
@@ -2481,7 +2503,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 action, intervention = ACTION_DISCHARGE, "peak_discharge"
             elif charging:
                 action = ACTION_CHARGE if bounded > demand else ACTION_IDLE
-                intervention = "peak_trim" if charge > 0 and self._peak_allowance < safe_max and bounded <= raw else "none"
+                intervention = "peak_trim" if bounded < safe_max and self._peak_allowance < safe_max else "none"
             else:
                 action, intervention = ACTION_IDLE, "none"
 
@@ -2549,7 +2571,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if self._reserve_grid_target is not None:
             minimum = maximum = self._reserve_grid_target
         target_setpoint = max(minimum, min(target_setpoint, maximum))
-        low, high = self._ram_bounds(configured=self._reserve_grid_target is not None or self._applied_reserve)
+        reserve = self._reserve_grid_target is not None and self.control_mode != MODE_OFF
+        low, high = self._ram_bounds(configured=reserve and not self._shutdown_requested)
         if not low <= target_setpoint <= high:
             return False
         if action == ACTION_DISCHARGE and self._discharge_solar_only:
@@ -2558,7 +2581,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if self.grid_power_entity and previous is None:
             previous = self._get_entity_float(self.ac_grid_setpoint_entity)
         intervention = self._reserve_intervention if self.control_mode != MODE_OFF else "none"
-        reserve = self._reserve_grid_target is not None
         applied = await actuation_apply_setpoint(
             self.hass,
             entity_id=self._ac_grid_setpoint_entity,
@@ -3104,8 +3126,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             setpoint = max(minimum, min(self.idle_setpoint, maximum))
             if reserve_write and calculation is not None:
                 calculation.clear()
-        if self._applied_reserve or self.target_soc_mode and self.control_mode != MODE_OFF:
-            low, high = self._ram_bounds()
+        if self._applied_reserve or self.target_soc_mode or self.control_mode == MODE_OFF:
+            low, high = self._ram_bounds(configured=self.control_mode != MODE_OFF)
             if not low <= setpoint <= high:
                 self._peak_control_status, self._peak_control_reason = "limited", "setpoint_bounds"
                 self._reserve_intervention = "none"
@@ -3402,7 +3424,10 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 self._reserve_grid_target = None
                 self._reserve_intervention = "none"
                 self._idle_correction_pending = True
-                if await self._apply_setpoint(self.idle_setpoint, action=ACTION_IDLE, force=True):
+                low, high = self._ram_bounds(configured=False)
+                if low <= high and await self._apply_setpoint(
+                    max(low, min(high, self.idle_setpoint)), action=ACTION_IDLE, force=True
+                ):
                     self._idle_correction_pending = False
         await asyncio.gather(*self._schedule_save_tasks)
         if self._tariff_save_task is not None:

@@ -590,6 +590,55 @@ async def test_no_ram_write_when_configured_and_device_ranges_are_disjoint(targe
     assert control.coord.data.reserve_intervention == "none"
 
 
+@pytest.mark.parametrize("target_control", [{"entities": {CONF_BATTERY_POWER_ENTITY: BATTERY}}], indirect=True)
+@pytest.mark.parametrize("stop", ["off", "watchdog", "shutdown"])
+async def test_reserve_release_restores_signed_idle_outside_active_range(target_control, stop):
+    control = target_control
+    control.coord.min_grid_setpoint = 0
+    control.coord.peak_import_limit = 4000
+    await control.numbers["idle_setpoint"].async_set_native_value(-400)
+    control.report(6000, notify=False)
+    control.report(0, source=BATTERY, notify=False)
+    await control.switch.async_turn_on()
+    await control.mode.async_select_option(MODE_MANUAL)
+    await settle(control)
+    assert_control(control, ACTION_DISCHARGE, 4000)
+
+    if stop == "shutdown":
+        await control.coord.async_shutdown()
+    else:
+        if stop == "watchdog":
+            control.report("unavailable", source=SOC, notify=False)
+        else:
+            await control.mode.async_select_option(MODE_OFF)
+        await settle(control)
+        assert control.coord.data.target_setpoint == -400
+    assert float(control.states[RAM].state) == float(control.states[PERMANENT].state) == -400
+
+
+@pytest.mark.parametrize("target_control", [{
+    "soc": 20, "entities": {CONF_BATTERY_POWER_ENTITY: BATTERY, CONF_SOLAR_SURPLUS_ENTITY: SOLAR},
+}], indirect=True)
+@pytest.mark.parametrize(("source", "watts"), [(SOLAR, 0), (SOLAR, 500), (SOLAR, None), (GRID, 1500)])
+async def test_solar_loss_precedes_next_grid_battery_pair_at_min(target_control, source, watts):
+    control = target_control
+    control.coord.charge_power = 1000
+    control.coord.peak_import_limit = 4000
+    control.report(2500, source=SOLAR, notify=False)
+    control.report(0, source=BATTERY, notify=False)
+    control.report(-2500, notify=False)
+    await control.switch.async_turn_on()
+    await control.mode.async_select_option(MODE_MANUAL)
+    await settle(control)
+    assert_control(control, ACTION_PV_CHARGE, -1500)
+
+    await control.clock.advance(3)
+    control.report(watts, source=source)
+    await settle(control)
+    assert_control(control, ACTION_PV_CHARGE if source == SOLAR and watts else ACTION_IDLE, 0)
+    assert control.coord.data.peak_control_status == "monitoring_only"
+
+
 @pytest.mark.parametrize("idle", [-500, 500], ids=["reserve-off", "meter-loss-watchdog"])
 async def test_signed_idle_setpoint_holds_safe_ram_until_off(target_control, idle):
     control = target_control
