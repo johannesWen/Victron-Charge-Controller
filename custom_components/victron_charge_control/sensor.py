@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from math import isfinite
+from typing import Any, Literal
 
 from homeassistant.components.sensor import (
     RestoreSensor,
@@ -180,6 +182,46 @@ class VictronCCBaseRestoreSensor(
             return dt_util.parse_datetime(value)
         return None
 
+    def _restored_meter_baseline(
+        self, attributes: Mapping[str, Any], meter: Literal["consumption", "feed_in"]
+    ) -> tuple[float | None, str | None]:
+        prefix = f"last_grid_{meter}"
+        baseline = self._as_float(attributes.get(f"{prefix}_kwh"))
+        importing = meter == "consumption"
+        entity_id = (
+            self.coordinator.grid_consumption_entity if importing
+            else self.coordinator.grid_feed_in_energy_entity
+        )
+        if baseline is None or entity_id is None:
+            return None, None
+
+        saved_source = attributes.get(f"{prefix}_source")
+        source_entities = attributes.get("source_entities")
+        if saved_source is None and isinstance(source_entities, (list, tuple)):
+            if len(source_entities) == 2:
+                saved_source = source_entities[0 if importing else 1]
+            elif len(source_entities) == 1:
+                other_meter = "feed_in" if importing else "consumption"
+                if self._as_float(attributes.get(f"last_grid_{other_meter}_kwh")) is not None:
+                    # A legacy one-item list cannot identify which of two baselines it describes.
+                    return None, None
+                saved_source = source_entities[0]
+            elif not source_entities:
+                return None, None
+        if saved_source is not None and saved_source != entity_id:
+            return None, None
+        return baseline, attributes.get(f"{prefix}_unit")
+
+    def _meter_baseline_attributes(self) -> dict[str, object]:
+        return {
+            "last_grid_consumption_kwh": self.coordinator.last_grid_consumption_kwh,
+            "last_grid_feed_in_kwh": self.coordinator.last_grid_feed_in_kwh,
+            "last_grid_consumption_unit": self.coordinator.last_grid_consumption_unit,
+            "last_grid_feed_in_unit": self.coordinator.last_grid_feed_in_unit,
+            "last_grid_consumption_source": self.coordinator.grid_consumption_entity,
+            "last_grid_feed_in_source": self.coordinator.grid_feed_in_energy_entity,
+        }
+
 
 class GridEnergyCostSensor(VictronCCBaseRestoreSensor):
     """Sensor showing cumulative gross cost/revenue from optional kWh meters."""
@@ -239,30 +281,19 @@ class GridEnergyCostSensor(VictronCCBaseRestoreSensor):
 
         last_state = await self.async_get_last_state()
         attributes = last_state.attributes if last_state is not None else {}
-        last_grid_consumption_kwh = None
-        last_grid_feed_in_kwh = None
-        last_cost_update = None
-        if last_state is not None:
-            if total is None:
-                total = self._as_float(last_state.state)
-            last_grid_consumption_kwh = self._as_float(
-                attributes.get("last_grid_consumption_kwh")
-            )
-            last_grid_feed_in_kwh = self._as_float(
-                attributes.get("last_grid_feed_in_kwh")
-            )
-            last_cost_update = self._as_datetime(
-                attributes.get("last_cost_update")
-            )
+        if total is None and last_state is not None:
+            total = self._as_float(last_state.state)
+        import_kwh, import_unit = self._restored_meter_baseline(attributes, "consumption")
+        export_kwh, export_unit = self._restored_meter_baseline(attributes, "feed_in")
 
         self.coordinator.restore_cost_state(
             self._tracker,
             total,
-            last_cost_update,
-            last_grid_consumption_kwh,
-            last_grid_feed_in_kwh,
-            import_unit=attributes.get("last_grid_consumption_unit"),
-            export_unit=attributes.get("last_grid_feed_in_unit"),
+            self._as_datetime(attributes.get("last_cost_update")),
+            import_kwh,
+            export_kwh,
+            import_unit=import_unit,
+            export_unit=export_unit,
         )
 
     def _build_attributes(self) -> dict[str, object]:
@@ -270,10 +301,7 @@ class GridEnergyCostSensor(VictronCCBaseRestoreSensor):
         last_cost_update = self.coordinator.last_cost_update
         return {
             "source_entities": self._source_entities,
-            "last_grid_consumption_kwh": self.coordinator.last_grid_consumption_kwh,
-            "last_grid_feed_in_kwh": self.coordinator.last_grid_feed_in_kwh,
-            "last_grid_consumption_unit": self.coordinator.last_grid_consumption_unit,
-            "last_grid_feed_in_unit": self.coordinator.last_grid_feed_in_unit,
+            **self._meter_baseline_attributes(),
             "last_cost_update": (
                 last_cost_update.isoformat() if last_cost_update else None
             ),
@@ -356,30 +384,19 @@ class GridEnergySensor(VictronCCBaseRestoreSensor):
 
         last_state = await self.async_get_last_state()
         attributes = last_state.attributes if last_state is not None else {}
-        last_grid_consumption_kwh = None
-        last_grid_feed_in_kwh = None
-        last_energy_update = None
-        if last_state is not None:
-            if total is None:
-                total = self._as_float(last_state.state)
-            last_grid_consumption_kwh = self._as_float(
-                attributes.get("last_grid_consumption_kwh")
-            )
-            last_grid_feed_in_kwh = self._as_float(
-                attributes.get("last_grid_feed_in_kwh")
-            )
-            last_energy_update = self._as_datetime(
-                attributes.get("last_energy_update")
-            )
+        if total is None and last_state is not None:
+            total = self._as_float(last_state.state)
+        import_kwh, import_unit = self._restored_meter_baseline(attributes, "consumption")
+        export_kwh, export_unit = self._restored_meter_baseline(attributes, "feed_in")
 
         self.coordinator.restore_energy_state(
             self._tracker,
             total,
-            last_energy_update,
-            last_grid_consumption_kwh,
-            last_grid_feed_in_kwh,
-            import_unit=attributes.get("last_grid_consumption_unit"),
-            export_unit=attributes.get("last_grid_feed_in_unit"),
+            self._as_datetime(attributes.get("last_energy_update")),
+            import_kwh,
+            export_kwh,
+            import_unit=import_unit,
+            export_unit=export_unit,
         )
 
     def _build_attributes(self) -> dict[str, object]:
@@ -387,10 +404,7 @@ class GridEnergySensor(VictronCCBaseRestoreSensor):
         last_energy_update = self.coordinator.last_energy_update
         return {
             "source_entities": self._source_entities,
-            "last_grid_consumption_kwh": self.coordinator.last_grid_consumption_kwh,
-            "last_grid_feed_in_kwh": self.coordinator.last_grid_feed_in_kwh,
-            "last_grid_consumption_unit": self.coordinator.last_grid_consumption_unit,
-            "last_grid_feed_in_unit": self.coordinator.last_grid_feed_in_unit,
+            **self._meter_baseline_attributes(),
             "last_energy_update": (
                 last_energy_update.isoformat() if last_energy_update else None
             ),
