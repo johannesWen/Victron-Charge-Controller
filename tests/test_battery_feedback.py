@@ -118,14 +118,14 @@ async def test_peak_respects_measured_battery_limit_at_positive_grid_setpoint(fe
     await switch.async_turn_on()
     await clock.drain()
 
-    # 3000 W RAM with 1000 W charging makes 2000 W the battery-neutral command.
+    # 7000 W grid import with 1000 W charging makes net site demand 6000 W.
     assert coord.data.reserve_intervention == "peak_discharge"
     assert coord.data.desired_action == ACTION_DISCHARGE
-    assert float(states[RAM].state) == 1500
+    assert float(states[RAM].state) == 5500
     coord.discharge_allowed = False
     await coord.async_request_refresh()
     assert coord.data.reserve_intervention == "peak_trim"
-    assert float(states[RAM].state) == 2000
+    assert float(states[RAM].state) == 6000
 
 
 @pytest.mark.parametrize("measured,unit,target", [("2000", "W", 4000), ("2", "kW", 4000), ("-2000", "W", 8000)])

@@ -30,20 +30,6 @@ from .epex import get_battery_soc
 from .schedule import ScheduleSlot, active_slot
 
 
-@dataclass(frozen=True)
-class MeterFeedback:
-    """A settled measurement paired with the successful grid command it reflects."""
-
-    reported: datetime
-    watts: float
-    applied: float
-
-    @property
-    def offset(self) -> float:
-        """Grid command corresponding to zero measured watts."""
-        return self.applied - self.watts
-
-
 @dataclass
 class SocHysteresisState:
     """Latched SOC blocking flags updated by ``update_soc_hysteresis``."""
