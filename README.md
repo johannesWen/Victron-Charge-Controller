@@ -377,7 +377,7 @@ With Min SOC at 20%, Target SOC at 40%, and Max SOC at 90%, the controller stops
 
 If the Grid Power reading is missing, invalid, or more than 120 seconds old, the switch reports the reason and the controller pauses grid charging. The reserve stays protected. PV Charge can continue when its solar source supplies a valid reading. A fresh valid grid reading permits grid charging to resume under the existing schedule and controls. Turning the mode off restores the ordinary Min/Max SOC rules.
 
-If a restart restores inconsistent SOC limits, the switch stays on and reports the problem. Correct the limits or turn the mode off to resume active control. Controller Off and watchdog stops use the configured Idle Setpoint. Victron's own load management can still move the battery SOC.
+If the previous Target SOC cannot be recovered after a restart, or if the restored SOC limits are inconsistent, the switch stays on and pauses active control. Set Target SOC again between Min SOC and Max SOC, correct the limits, or turn the mode off. Controller Off and watchdog stops use the configured Idle Setpoint. Victron's own load management can still move the battery SOC.
 
 ## Disable Discharge
 
