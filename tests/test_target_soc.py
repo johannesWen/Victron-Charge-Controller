@@ -571,6 +571,25 @@ async def test_reconfiguring_grid_source_drops_old_sensor_reading(target_control
     assert_control(control, ACTION_CHARGE, 3000)
 
 
+@pytest.mark.parametrize("target_control", [{"entities": {CONF_BATTERY_POWER_ENTITY: BATTERY}}], indirect=True)
+async def test_no_ram_write_when_configured_and_device_ranges_are_disjoint(target_control):
+    control = target_control
+    control.coord.max_grid_setpoint = 1000
+    control.coord.peak_import_limit = 4000
+    control.states[RAM] = MockState("2000", {"min": 2000, "max": 5000})
+    control.report(6000, notify=False)
+    control.report(0, source=BATTERY, notify=False)
+    control.coord.hass.services.async_call.reset_mock()
+    await control.switch.async_turn_on()
+    await control.mode.async_select_option(MODE_MANUAL)
+    await settle(control)
+
+    assert writes(control.coord) == []
+    assert_control(control, ACTION_IDLE, 2000)
+    assert control.coord.data.peak_control_reason == "setpoint_bounds"
+    assert control.coord.data.reserve_intervention == "none"
+
+
 @pytest.mark.parametrize("idle", [-500, 500], ids=["reserve-off", "meter-loss-watchdog"])
 async def test_signed_idle_setpoint_holds_safe_ram_until_off(target_control, idle):
     control = target_control
