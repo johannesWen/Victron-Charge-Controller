@@ -375,7 +375,7 @@ If you use PV Charge, select a separate solar surplus sensor. The controller rel
 
 With Min SOC at 20%, Target SOC at 40%, and Max SOC at 90%, the controller stops requesting scheduled or forced battery discharge at 40%. A higher SOC alone does not trigger discharge. Scheduled Charge and PV Charge can still charge past 40% up to Max SOC.
 
-During Idle, the controller can use fresh, independently measured surplus solar to refill the reserve. Refill ends at Target SOC. Without usable surplus the battery can stay below Target until a later solar opportunity or a scheduled charge.
+During Idle, the controller can use fresh, independently measured surplus solar to refill the reserve. Refill ends at Target SOC. Without usable surplus the battery can stay below Target until a later solar opportunity or a scheduled charge. Export limits can leave more solar on site than the requested battery Charge Power. For example, with 4.5 kW of surplus and only 0.5 kW of permitted export, up to 4 kW can still reach the battery unless the equipment curtails PV. Settings shows when the grid setpoint bounds limit control.
 
 Set **Peak Import Limit** in watts to use the reserve for peak shaving during Idle and scheduled Charge. The default of `0 W` leaves peak shaving off. This setting applies to average whole-site import over fixed clock quarters starting at :00, :15, :30 and :45. Max Grid Setpoint still bounds the command sent to Victron. Export earns no import credit.
 
