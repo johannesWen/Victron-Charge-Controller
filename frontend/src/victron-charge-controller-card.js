@@ -1262,7 +1262,7 @@ class VictronChargeControllerCard extends LitElement {
       battery_invalid: 'Check that the Battery Power sensor reports numeric W or kW, positive for charging and negative for discharging.',
       battery_stale: 'Check that the Battery Power sensor is sending fresh readings.',
       shared_source: batterySetup,
-      unpaired_reports: 'Waiting for recent Grid Power and Battery Power reports within five seconds of each other.',
+      unpaired_reports: 'Waiting for fresh Grid Power and Battery Power readings taken within one second of each other. The previous safe command may briefly stay in effect while reports arrive or the command settles.',
     }[reason];
     const peakMessage = peakStatus === 'monitoring_only'
       ? `Peak shaving is in monitoring-only mode. ${monitoringReason ?? 'Waiting for valid meter readings.'}`
