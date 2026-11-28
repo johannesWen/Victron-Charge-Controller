@@ -56,7 +56,7 @@ for (const [state, status, source, disabled, message] of [
   ['on', 'missing', 'sensor.meter', false, 'Check that sensor.meter exists'],
   ['on', 'invalid', 'sensor.meter', false, 'reports a numeric power reading in W or kW'],
   ['on', 'stale', 'sensor.meter', false, 'sending fresh readings'],
-  ['on', 'invalid_bounds', undefined, false, 'Active control is paused. In Settings → Battery Limits, set Target SOC above Min SOC and below Max SOC, or turn off Target SOC Mode.'],
+  ['on', 'invalid_bounds', undefined, false, 'Active control is paused. In Settings → Battery Limits, set Target SOC again to a value above Min SOC and below Max SOC, even if the displayed target already looks valid. Adjust Min SOC or Max SOC if needed, or turn off Target SOC Mode.'],
   ['unavailable', undefined, undefined, true, 'Target SOC Mode switch is unavailable. If setup is incomplete, select a whole-site Grid Power sensor in Victron Charge Control → Configure.'],
   ['unavailable', 'stale', 'sensor.meter', true, 'Target SOC Mode switch is unavailable'],
 ]) test(`Target SOC Mode handles ${state}/${status} with ${source ?? 'no meter'}`, () => {
