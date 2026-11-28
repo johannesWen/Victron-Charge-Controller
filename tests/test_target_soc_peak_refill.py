@@ -183,6 +183,20 @@ async def test_fresh_equal_grid_report_can_reveal_a_changed_load(target_control)
     assert_command(control, 4500, ACTION_DISCHARGE, "peak_discharge")
 
 
+@pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
+async def test_conflicting_duplicate_battery_report_cannot_exceed_discharge_cap(target_control):
+    control = target_control
+    await start_midquarter(control)
+    assert await report_ess(control, 7, 6000) == (4000, -2000)
+    timestamp = control.states[BATTERY].last_reported
+
+    # A conflicting payload for the accepted timestamp is not fresh evidence.
+    control.report(2000, source=BATTERY, notify=False)
+    assert control.states[BATTERY].last_reported == timestamp
+    await settle(control)
+    assert ess_flow(control, 6000)[1] >= -3000
+
+
 @pytest.mark.parametrize(
     ("target_control", "reason"),
     [({}, "battery_missing"), ({"entities": {CONF_BATTERY_POWER_ENTITY: GRID}}, "shared_source")],
