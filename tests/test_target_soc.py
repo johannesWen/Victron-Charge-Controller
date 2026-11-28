@@ -132,7 +132,7 @@ async def target_control(mock_hass, request, monkeypatch):
             for key, value in config.get("restore", {}).items():
                 entity = restored[key]
                 entity.async_get_last_state = AsyncMock(
-                    return_value=None if value is None else MockState(value)
+                    return_value=MockState(value) if isinstance(value, str) else value
                 )
                 await entity.async_added_to_hass()
         await coord.async_setup()
@@ -455,6 +455,50 @@ async def test_restored_reserve_waits_for_known_target(target_control, recovery)
 
     control.report(85, source=SOC)
     await settle(control)
+    assert_control(control, ACTION_DISCHARGE, -3000)
+
+
+@pytest.mark.parametrize("target_control", [{"soc": 65, "restore": {
+    "target_soc_mode": MockState("on", {"soc_settings": {"min_soc": 20, "target_soc": 80, "max_soc": 90}}),
+    "target_soc": None, "control_mode": MODE_FORCE_DISCHARGE,
+}}], indirect=True)
+async def test_restore_recovers_missing_target_from_switch_settings(target_control):
+    control = target_control
+    assert control.switch.is_on
+    assert_status(control, "ready")
+    assert control.numbers["target_soc"].native_value == 80
+    assert control.numbers["target_soc"].extra_state_attributes["value_confirmed"] is True
+    assert control.switch.extra_state_attributes["soc_settings"] == {"min_soc": 20, "target_soc": 80, "max_soc": 90}
+    assert_control(control, ACTION_IDLE, 0)
+    assert all(value == 0 for value in writes(control.coord))
+
+    control.report(85, source=SOC)
+    await settle(control)
+    assert_control(control, ACTION_DISCHARGE, -3000)
+
+
+@pytest.mark.parametrize("target_control", [{"soc": 65, "restore": {
+    "target_soc": MockState("50", {"value_confirmed": False}),
+    "target_soc_mode": MockState("on", {"soc_settings": {"min_soc": 20, "max_soc": 90}}),
+    "control_mode": MODE_FORCE_DISCHARGE,
+}}], indirect=True)
+async def test_restarting_with_unconfirmed_target_keeps_reserve_held(target_control):
+    control = target_control
+    target = control.numbers["target_soc"]
+    assert control.switch.is_on
+    assert target.native_value == 50
+    assert target.extra_state_attributes["value_confirmed"] is False
+    assert "target_soc" not in control.switch.extra_state_attributes["soc_settings"]
+    await control.clock.advance(5)
+    assert_status(control, "invalid_bounds")
+    assert_control(control, ACTION_IDLE, 0)
+    assert all(value == 0 for value in writes(control.coord))
+
+    await target.async_set_native_value(50)
+    await settle(control)
+    assert target.extra_state_attributes["value_confirmed"] is True
+    assert control.switch.extra_state_attributes["soc_settings"]["target_soc"] == 50
+    assert_status(control, "ready")
     assert_control(control, ACTION_DISCHARGE, -3000)
 
 
