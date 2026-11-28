@@ -299,11 +299,15 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._peak_budget = PeakBudget(max_sample_age=METER_MAX_AGE)
         self._peak_reports: dict[str, tuple[datetime | None, float | None, Any]] = {}
         self._pair_times: tuple[datetime, datetime] | None = None
+        self._pair_watts: tuple[float, float] | None = None
         self._pair_demand: float | None = None
         self._pair_wait_since: datetime | None = None
         self._reserve_report_times: dict[str, datetime] = {}
         self._reserve_invalid_times: dict[str, datetime] = {}
         self._solar_contradicted_at: datetime | None = None
+        self._verified_site_surplus: tuple[datetime, float] | None = None
+        self._solar_report: tuple[datetime, float] | None = None
+        self._solar_revised_at: datetime | None = None
         self._net_demand: float | None = None
         self._ram_changed_at: datetime | None = None
         self._ramp_grid: tuple[datetime, float] | None = None
@@ -1073,6 +1077,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                     self._reserve_report_times.pop(old, None)
                     self._reserve_invalid_times.pop(old, None)
             self._pair_times = None
+            self._pair_watts = None
             self._pair_demand = None
             self._pair_wait_since = None
             self._ram_changed_at = None
@@ -1109,7 +1114,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         solar_changed = previous_solar != self.solar_surplus_entity
         if solar_changed:
             self._clear_solar_history()
-            self._solar_contradicted_at = None
             if previous_solar:
                 self._reserve_report_times.pop(previous_solar, None)
                 self._reserve_invalid_times.pop(previous_solar, None)
@@ -2110,6 +2114,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._solar_surplus_mean = sample_solar_surplus(
             self.hass, self.solar_surplus_entity, self._solar_samples
         )
+        if self.solar_surplus_entity:
+            self._reserve_power(self.solar_surplus_entity)
 
     def _update_soc_hysteresis(self, soc: float) -> None:
         """Update SOC hysteresis blocked flags (Schmitt-trigger style)."""
@@ -2277,6 +2283,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             )
         ):
             return None
+        # Meter loss cannot make the same solar acquisition authorize more export.
+        if self._verified_site_surplus and state.last_reported <= self._verified_site_surplus[0]:
+            verified = self._verified_site_surplus[1]
+            if self._net_demand is None and solar > verified:
+                return None
+            return min(solar, verified)
         return solar
 
     def _peak_discharge_power(self) -> float:
@@ -2304,6 +2316,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         status, watts = self._fresh_power(state)
         previous = self._reserve_report_times.get(entity)
         invalid = self._reserve_invalid_times.get(entity)
+        independent_solar = entity == self.solar_surplus_entity and entity not in (
+            self.grid_power_entity, self.battery_power_entity, self.grid_consumer_entity
+        )
         if watts is None:
             if entity in (self.grid_power_entity, self.battery_power_entity):
                 self._pair_demand = None
@@ -2312,7 +2327,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 stamp = getattr(state, "last_reported", None)
                 if not isinstance(stamp, datetime) or not stamp.tzinfo or stamp > now:
                     stamp = invalid or now
-                self._reserve_invalid_times[entity] = max(invalid or previous or stamp, stamp)
+                cutoff = max(invalid or previous or stamp, stamp)
+                self._reserve_invalid_times[entity] = cutoff
+                if independent_solar and self._solar_report and cutoff >= self._solar_report[0]:
+                    self._solar_report = cutoff, 0.0
+                    self._solar_revised_at = cutoff
             return status, None
         if invalid is not None and (
             state.last_reported < invalid or previous is not None and state.last_reported == invalid
@@ -2324,6 +2343,28 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 return "out_of_order", None
         if previous is not None and state.last_reported < previous:
             return "out_of_order", None
+        if (
+            self._verified_site_surplus and self._verified_site_surplus[1] > 0
+            and self._pair_times and self._pair_watts
+        ):
+            # A disputed acquisition cannot justify export, even if its partner has since dropped out.
+            grid_at, battery_at = self._pair_times
+            grid_w, battery_w = self._pair_watts
+            if (
+                entity == self.grid_power_entity and state.last_reported == grid_at and watts > grid_w
+                or entity == self.battery_power_entity and state.last_reported == battery_at and watts < battery_w
+            ):
+                self._verified_site_surplus = self._verified_site_surplus[0], 0.0
+                self._pair_demand = None
+        if independent_solar:
+            if self._solar_report and state.last_reported <= self._solar_report[0]:
+                last_at, last_watts = self._solar_report
+                if state.last_reported < last_at:
+                    return "out_of_order", None
+                if watts < last_watts:
+                    self._solar_revised_at = last_at
+                watts = min(watts, last_watts)
+            self._solar_report = state.last_reported, watts
         self._reserve_invalid_times.pop(entity, None)
         self._reserve_report_times[entity] = state.last_reported
         return "ready", watts
@@ -2369,7 +2410,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                     and self._last_applied_setpoint is not None and self._last_applied_setpoint < 0
                 )
                 if battery_export or grid_reversal:
-                    self._solar_contradicted_at = max(times)
+                    self._solar_contradicted_at = max(self._solar_contradicted_at or grid_at, *times)
                     return "unpaired_reports", None
             if times == self._pair_times:
                 return None, self._pair_demand
@@ -2384,7 +2425,15 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         demand = grid_w - battery_w
         if not math.isfinite(demand):
             return "unpaired_reports", None
+        at, surplus = max(times), max(0.0, -demand)
+        if self._verified_site_surplus:
+            last_at, last_surplus = self._verified_site_surplus
+            # A source replacement can present an older snapshot or a conflicting duplicate.
+            if at < last_at or at == last_at and surplus > last_surplus:
+                return "unpaired_reports", None
+        self._verified_site_surplus = at, surplus
         self._pair_times, self._pair_demand = times, demand
+        self._pair_watts = grid_w, battery_w
         self._pair_wait_since = None
         return None, demand
 
@@ -2406,7 +2455,10 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         ):
             _, watts = self._reserve_power(solar)
             solar_at = self._reserve_invalid_times.get(solar) or self._reserve_report_times.get(solar)
-            if solar_at and solar_at > max(self._pair_times) and (watts or 0) < -self._net_demand:
+            paired_at = max(self._pair_times)
+            if solar_at and (
+                solar_at > paired_at or solar_at == paired_at == self._solar_revised_at
+            ) and (watts or 0) < -self._net_demand:
                 # Falling PV precedes the next grid/battery pair. Exporting its old
                 # surplus could now draw the difference from the battery.
                 reason, self._net_demand = "unpaired_reports", None
@@ -3329,7 +3381,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         @callback
         def _state_changed(event: Any) -> None:
             """Handle state changes of tracked entities."""
-            if event and self.target_soc_mode and event.data["entity_id"] == self.solar_surplus_entity:
+            if self.solar_surplus_entity and event and event.data["entity_id"] == self.solar_surplus_entity:
                 self._record_reserve_power(self.solar_surplus_entity, event.data["new_state"])
             self.hass.async_create_task(self.async_request_refresh())
 
