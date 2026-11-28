@@ -95,7 +95,7 @@ Select these entities during setup. Leave optional fields empty if you do not us
 | Grid Power sensor | No | Live whole-site power measured at the grid connection in W or kW. Positive means import and negative means export. Required for [Target SOC Mode](#target-soc-mode). |
 | Grid feed-in energy sensor | No | Total grid export in kWh, for revenue tracking. |
 | Grid consumer power sensor | No | Load in W or kW, such as an electric vehicle charger. See [Grid Consumer](#grid-consumer). |
-| Battery power sensor | No | Battery power in W or kW: positive charging, negative discharging. See [Battery Power Control](#battery-power-control). |
+| Battery power sensor | No | Signed battery power in W or kW. Positive means charging and negative means discharging. Required for active peak shaving. Also used by [Battery Power Control](#battery-power-control). |
 | Solar surplus sensor | No | Spare solar power in watts, for solar charging and export. |
 | DC coupled PV feed in switch | No | Controls DC solar export in reduced feed-in mode. Example: GX Device - DC-coupled PV - feed in excess. |
 
@@ -378,6 +378,8 @@ With Min SOC at 20%, Target SOC at 40%, and Max SOC at 90%, the controller stops
 During Idle, the controller can use fresh, independently measured surplus solar to refill the reserve. Refill ends at Target SOC. Without usable surplus the battery can stay below Target until a later solar opportunity or a scheduled charge.
 
 Set **Peak Import Limit** in watts to use the reserve for peak shaving during Idle and scheduled Charge. The default of `0 W` leaves peak shaving off. This setting applies to average whole-site import over fixed clock quarters starting at :00, :15, :30 and :45. Max Grid Setpoint still bounds the command sent to Victron. Export earns no import credit.
+
+Grid Power alone lets you monitor the quarter and see the remaining import allowance in watts. For active peak shaving, select a separate **Battery Power** sensor. The two sensors must provide fresh readings close together in time. The **Battery Power Control** switch can stay off. If the battery reading is unavailable, the card shows monitoring only and the reason.
 
 A `4,000 W` limit gives each quarter a budget of 1 kWh. A 6 kW load at the start of the quarter calls for 2 kW of battery assistance. If the first ten minutes averaged 2 kW of import, the last five can average 8 kW. A 10 kW load then calls for 2 kW of assistance. The controller reduces scheduled grid charging first and can then discharge down to Min SOC if permitted. Unused budget alone never starts a grid charge.
 
