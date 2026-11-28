@@ -1208,13 +1208,15 @@ class VictronChargeControllerCard extends LitElement {
     const on = state.state === 'on';
     const available = on || state.state === 'off';
     const disabled = !available || (!on && !source);
-    const configure = 'Select a whole-site Grid Power sensor in Victron Charge Control → Configure.';
+    const meterSelection = 'a whole-site Grid Power sensor in Victron Charge Control → Configure';
+    const configure = `Select ${meterSelection}.`;
     const meterIssue = !source ? configure : ({
       missing: `Check that ${source} exists in Home Assistant or select another Grid Power sensor in the integration options.`,
       invalid: `Check that ${source} is available and reports a numeric power reading in W or kW.`,
       stale: `Check that ${source} is connected and sending fresh readings.`,
     })[status];
-    const message = !available ? 'Target SOC Mode switch is unavailable.'
+    const message = !available
+      ? `Target SOC Mode switch is unavailable.${source ? '' : ` If setup is incomplete, select ${meterSelection}.`}`
       : on && meterIssue ? `Grid charging is paused. ${meterIssue}`
       : on && status === 'ready' ? 'Grid power readings are available.'
       : !on && !source ? configure : '';

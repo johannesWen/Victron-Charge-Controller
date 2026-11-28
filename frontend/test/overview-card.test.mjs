@@ -56,19 +56,24 @@ for (const [state, status, source, disabled, message] of [
   ['on', 'missing', 'sensor.meter', false, 'Check that sensor.meter exists'],
   ['on', 'invalid', 'sensor.meter', false, 'reports a numeric power reading in W or kW'],
   ['on', 'stale', 'sensor.meter', false, 'sending fresh readings'],
+  ['unavailable', undefined, undefined, true, 'Target SOC Mode switch is unavailable. If setup is incomplete, select a whole-site Grid Power sensor in Victron Charge Control → Configure.'],
   ['unavailable', 'stale', 'sensor.meter', true, 'Target SOC Mode switch is unavailable'],
 ]) test(`Target SOC Mode handles ${state}/${status} with ${source ?? 'no meter'}`, () => {
   const { card, templates, calls, states, prefix } = setup();
   const entityId = `switch.new_${prefix}_target_soc_mode_2`;
   card.hass = { ...card.hass, states: { ...states, [entityId]: {
-    state, attributes: { source_entity: source, status },
+    state, attributes: status === undefined ? {} : { source_entity: source, status },
   } } };
   const rendered = card.render();
   const toggle = templates.find(node => node.strings.join('').includes('class="control-row toggle-row"')
     && node.values.includes('Target SOC Mode'));
   assert.equal(binding(toggle, '.checked'), state === 'on');
   assert.equal(binding(toggle, '.disabled'), disabled);
-  if (message) assert.ok(rendered.includes(message), message);
+  if (message) {
+    const statusLine = templates.find(node => node.strings.join('').includes('role="status"')
+      && node.values.some(value => typeof value === 'string' && value.includes(message)));
+    assert.ok(statusLine, message);
+  }
   assert.equal(rendered.includes('Grid charging is paused.'), state === 'on' && status !== 'ready');
   assert.equal(calls.length, 0);
   binding(toggle, '@change')();
