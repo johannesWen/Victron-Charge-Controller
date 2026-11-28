@@ -92,6 +92,7 @@ Select these entities during setup. Leave optional fields empty if you do not us
 | Max grid feed-in entity | Yes | Writable export limit in watts. Example: GX Device - ESS max feed-in power. |
 | Maximum discharge power entity | No | Writable number in W that accepts `0` to prevent battery discharge and `−1` for unlimited discharge. Required for [Disable Discharge](#disable-discharge). |
 | Grid consumption energy sensor | No | Total grid import in kWh, for cost tracking. |
+| Grid Power sensor | No | Live whole-site power measured at the grid connection in W or kW. Positive means import and negative means export. Required for [Target SOC Mode](#target-soc-mode). |
 | Grid feed-in energy sensor | No | Total grid export in kWh, for revenue tracking. |
 | Grid consumer power sensor | No | Load in W or kW, such as an electric vehicle charger. See [Grid Consumer](#grid-consumer). |
 | Battery power sensor | No | Battery power in W or kW: positive charging, negative discharging. See [Battery Power Control](#battery-power-control). |
@@ -367,6 +368,14 @@ PV charging requires a solar surplus sensor and follows the maximum SOC limit.
 It does not depend on Charge Allowed or blocked charging hours.
 Grid Consumer can request grid import during PV Charge or Idle.
 
+### Target SOC Mode
+
+Select a whole-site Grid Power sensor in the integration configuration, set Target SOC strictly between Min SOC and Max SOC, and turn on Target SOC Mode. The mode defaults off.
+
+With Min SOC at 20%, Target SOC at 40%, and Max SOC at 90%, scheduled and forced battery discharge stop at 40%. A higher SOC alone does not trigger discharge. Scheduled Charge and PV Charge can still charge past 40% up to Max SOC.
+
+If the Grid Power reading is missing, invalid, or more than 120 seconds old, the switch reports the reason and the controller pauses grid charging. The reserve stays protected. PV Charge can continue when its solar source supplies a valid reading. A fresh valid grid reading permits grid charging to resume under the existing schedule and controls. Turning the mode off restores the ordinary Min/Max SOC rules.
+
 ## Disable Discharge
 
 Select the optional Maximum discharge power entity in the integration configuration, then enable Disable Discharge in the card's Settings view, directly below Charge Allowed and Discharge Allowed.
@@ -398,6 +407,8 @@ Existing settings and schedules remain saved.
 | Grid Consumer | Switch | Enable the load adjustment described in [Grid Consumer](#grid-consumer). |
 | Grid Feed-in Control Enabled | Switch | Enables price-based grid feed-in limiting. |
 | Min SOC | Number | Minimum battery charge level. |
+| Target SOC | Number | Reserve level for ordinary discharge while Target SOC Mode is on. |
+| Target SOC Mode | Switch | Enable the reserve and require fresh whole-site grid power for grid charging. |
 | Max SOC | Number | Maximum battery charge level. |
 | SOC Hysteresis | Number | Buffer before charging or discharging resumes at a battery limit. |
 | Charge Power | Number | Target grid import while charging, or desired battery charging watts with active Battery Power Control. |
@@ -486,6 +497,8 @@ Change these values through the dashboard or Home Assistant entities.
 | Parameter | Default |
 | --- | --- |
 | Min SOC | 10% |
+| Target SOC | 50% |
+| Target SOC Mode | Off |
 | Max SOC | 95% |
 | SOC Hysteresis | 2% |
 | Charge Power | 3000 W |
