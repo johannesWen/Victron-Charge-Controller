@@ -960,6 +960,46 @@ async def test_newer_battery_discharge_at_min_overrides_older_solar_surplus(targ
     [{"soc": 20, "entities": {**BATTERY_CONFIG["entities"], CONF_SOLAR_SURPLUS_ENTITY: SOLAR}}],
     indirect=True,
 )
+@pytest.mark.parametrize("lost", [GRID, BATTERY], ids=["grid-outage", "battery-outage"])
+@pytest.mark.parametrize("demand", [0, 2000, -500], ids=["zero-surplus", "net-import", "reduced-surplus"])
+async def test_meter_outage_does_not_restore_disproved_solar_at_min(target_control, lost, demand):
+    control = target_control
+    control.coord.charge_power = 1000
+    control.report(2500, source=SOLAR, notify=False)
+    await control.clock.advance(7)
+    # New grid and battery samples show less surplus than the older solar report.
+    control.report(demand, notify=False)
+    control.report(0, source=BATTERY, notify=False)
+    await switch_for(control, "discharge_allowed").async_turn_off()
+    await start(control)
+    expected_flow = max(0, demand), max(0, -demand)
+    assert_command(control, expected_flow[0])
+    assert ess_flow(control, demand) == expected_flow
+
+    await control.clock.advance(7)
+    control.coord.hass.services.async_call.reset_mock()
+    control.report(None, source=lost)
+    await settle(control)
+    commands = writes(control.coord)
+    assert all(value >= 0 for value in commands), commands
+    assert_command(control, 0, ACTION_IDLE, "none")
+    # With the paired reading lost, native Min SOC protection prevents discharge.
+    assert ess_flow(control, demand, discharge_limit=0) == expected_flow
+
+    await control.clock.advance(7)
+    control.report(2500, source=SOLAR)
+    await settle(control)
+    assert control.states[lost] is None
+    assert_command(control, -1500, ACTION_PV_CHARGE, "solar_refill")
+    assert writes(control.coord)[-1] == -1500
+    assert ess_flow(control, -2500) == (-1500, 1000)
+
+
+@pytest.mark.parametrize(
+    "target_control",
+    [{"soc": 20, "entities": {**BATTERY_CONFIG["entities"], CONF_SOLAR_SURPLUS_ENTITY: SOLAR}}],
+    indirect=True,
+)
 @pytest.mark.parametrize(
     ("source", "watts", "remaining_surplus"),
     [(BATTERY, -1500, 0), (SOLAR, 0, 0), (SOLAR, 500, 500), (SOLAR, "unavailable", 0)],
