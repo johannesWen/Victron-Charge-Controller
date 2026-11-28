@@ -62,6 +62,11 @@ class PeakBudget:
         if self._complete:
             self._import_anchor = (total_wh, self._imported_wh)
 
+    def reset_import_anchor(self) -> None:
+        """Discard the counter baseline and replay state, preserving quarter usage."""
+        self._import_anchor = None
+        self._last_import = None
+
     def allowance(self, now: datetime, limit_w: float) -> float | None:
         """Return the remaining average W allowance, or None without fresh power."""
         stamp = now.astimezone(UTC)

@@ -201,3 +201,38 @@ def test_same_timestamp_conflict_cannot_recover_missing_power_history(budget):
     assert budget.allowance(stamp(300), LIMIT) == pytest.approx(1200)
     budget.observe_import(stamp(300), 5100)
     assert budget.allowance(stamp(300), LIMIT) == LIMIT
+
+
+def test_explicit_counter_reset_preserves_usage_and_accepts_new_baseline(budget):
+    budget.observe_power(START, 2000)
+    budget.observe_import(START, 10000)
+    budget.observe_import(stamp(60), 10400)
+    budget.reset_import_anchor()
+    budget.observe_import(stamp(60), 20000)
+    assert budget.allowance(stamp(60), LIMIT) == pytest.approx(18000 / 7)
+
+    budget.observe_import(stamp(120), 20100)
+    assert budget.allowance(stamp(120), LIMIT) == pytest.approx(30000 / 13)
+
+
+def test_explicit_counter_reset_forgets_disputed_timestamp(budget):
+    budget.observe_power(START, 2000)
+    budget.observe_import(START, 10000)
+    budget.observe_import(stamp(60), 10600)
+    budget.observe_import(stamp(60), 10000)
+    budget.reset_import_anchor()
+    budget.observe_import(stamp(60), 20000)
+
+    budget.observe_power(stamp(300), 4000)
+    budget.observe_import(stamp(300), 20500)
+    assert budget.allowance(stamp(300), LIMIT) == pytest.approx(2800)
+
+
+def test_explicit_counter_reset_cannot_fill_a_gap(budget):
+    budget.observe_power(START, 2000)
+    budget.observe_import(START, 5000)
+    budget.observe_power(stamp(300), 4000)
+    budget.reset_import_anchor()
+    budget.observe_import(stamp(300), 6000)
+    budget.observe_import(stamp(360), 6100)
+    assert budget.allowance(stamp(360), LIMIT) == LIMIT
