@@ -539,6 +539,8 @@ Change these values through the dashboard or Home Assistant entities.
 | Negative, for example `-3000 W` | Request power export to the grid. |
 | `0 W` | Request zero net grid power. The battery can still supply local loads. |
 
+For example, with 6 kW of household demand and no solar, a `+4,000 W` grid target asks the grid to supply 4 kW. The battery supplies the remaining 2 kW if it can. With the same demand, a `−2,000 W` target requests 2 kW of export on top of supplying the house. [Victron ESS Mode 2, grid power setpoint](https://www.victronenergy.com/live/ess:ess_mode_2_and_3)
+
 ## Fixed Plans
 
 Fixed plans repeat the same charge, discharge, and PV-charge hours every day.
