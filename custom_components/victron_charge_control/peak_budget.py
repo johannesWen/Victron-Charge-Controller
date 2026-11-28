@@ -13,7 +13,7 @@ def _quarter_start(at: datetime) -> datetime:
 
 
 class PeakBudget:
-    """Account for chronological readings in the meter's local timezone."""
+    """Account for timestamped readings in the meter's local timezone."""
 
     def __init__(self, *, max_sample_age: timedelta) -> None:
         self._max_sample_age = max_sample_age
@@ -29,9 +29,19 @@ class PeakBudget:
     def observe_power(self, at: datetime, watts: float | None) -> None:
         """Apply a signed W report from its measurement time forward."""
         stamp = at.astimezone(UTC)
-        if self._advance(at, stamp):
-            self._power_at = stamp
-            self._watts = max(0.0, watts) if watts is not None and isfinite(watts) else None
+        if self._power_at is not None and stamp < self._power_at:
+            return
+        watts = max(0.0, watts) if watts is not None and isfinite(watts) else None
+        if (stamp, watts) == (self._power_at, self._watts):
+            return
+        if not self._advance(at, stamp):
+            # The live sample is usable, but the earlier estimate cannot be revised.
+            self._complete = False
+            if self._last_import is not None:
+                last_stamp, last_total, (prior_wh, _) = self._last_import
+                self._last_import = (last_stamp, last_total, (prior_wh, False))
+        self._power_at = stamp
+        self._watts = watts
 
     def observe_import(self, at: datetime, total_wh: float | None) -> None:
         """Apply a whole-site cumulative import report in Wh, if available."""
@@ -40,6 +50,7 @@ class PeakBudget:
             return
         if total_wh is not None and (not isfinite(total_wh) or total_wh < 0):
             total_wh = None
+        last_total = None
         if self._last_import is not None:
             last_stamp, last_total, prior_usage = self._last_import
             if last_stamp == stamp:
@@ -49,18 +60,19 @@ class PeakBudget:
                 return
 
         self._last_import = (stamp, total_wh, (self._imported_wh, self._complete))
-        anchor = self._import_anchor
-        self._import_anchor = None
         if total_wh is None:
+            self._import_anchor = None
             return
-        if anchor is not None:
-            previous_total_wh, previous_imported_wh = anchor
-            if total_wh >= previous_total_wh:
-                # The meter replaces the power estimate for the interval since the anchor.
-                self._imported_wh = previous_imported_wh + (total_wh - previous_total_wh)
-                self._complete = True
-        if self._complete:
-            self._import_anchor = (total_wh, self._imported_wh)
+        if self._import_anchor is None or last_total is None or total_wh < last_total:
+            self._import_anchor = (total_wh, self._imported_wh) if self._complete else None
+            return
+
+        anchor_total_wh, anchor_usage_wh = self._import_anchor
+        counter_wh = anchor_usage_wh + (total_wh - anchor_total_wh)
+        # A fixed anchor avoids counting delayed increments on top of overlapping power usage.
+        if counter_wh > self._imported_wh:
+            self._imported_wh = counter_wh
+            self._complete = self._complete or total_wh > last_total
 
     def reset_import_anchor(self) -> None:
         """Discard the counter baseline and replay state, preserving quarter usage."""
@@ -90,12 +102,12 @@ class PeakBudget:
         imported_wh = self._imported_wh if quarter == self._quarter else 0.0
         complete = quarter != self._quarter or self._complete
         start = max(self._through or quarter, quarter)
-        if stamp == start or not complete:
+        if stamp == start:
             return imported_wh, complete
         if not self._fresh(stamp):
             return imported_wh, False
         assert self._watts is not None
-        return imported_wh + self._watts * ((stamp - start).total_seconds() / 3600), True
+        return imported_wh + self._watts * ((stamp - start).total_seconds() / 3600), complete
 
     def _advance(self, at: datetime, stamp: datetime) -> bool:
         if self._through is not None and stamp < self._through:

@@ -236,3 +236,53 @@ def test_explicit_counter_reset_cannot_fill_a_gap(budget):
     budget.observe_import(stamp(300), 6000)
     budget.observe_import(stamp(360), 6100)
     assert budget.allowance(stamp(360), LIMIT) == LIMIT
+
+
+def test_flat_counter_keeps_exhausted_power_budget(budget):
+    for seconds in range(0, 601, 60):
+        budget.observe_power(stamp(seconds), 6000)
+        budget.observe_import(stamp(seconds), 100000)
+    assert budget.allowance(stamp(600), LIMIT) == 0
+
+
+def test_delayed_counter_catchup_neither_erases_nor_duplicates_power_usage(budget):
+    budget.observe_power(START, 6000)
+    budget.observe_import(START, 100000)
+    budget.observe_import(stamp(60), 100000)
+    budget.observe_power(stamp(120), 0)
+    budget.observe_import(stamp(120), 100100)
+    assert budget.allowance(stamp(120), LIMIT) == pytest.approx(800 / (780 / 3600))
+
+    budget.observe_import(stamp(180), 100200)
+    assert budget.allowance(stamp(180), LIMIT) == pytest.approx(LIMIT)
+
+
+def test_counter_must_explain_more_than_known_power_to_recover_gap(budget):
+    budget.observe_power(START, 2000)
+    budget.observe_import(START, 100000)
+    budget.observe_power(stamp(60), 2000)
+    budget.observe_power(stamp(240), 2000)
+    budget.observe_import(stamp(240), 100000)
+    assert budget.allowance(stamp(240), LIMIT) == LIMIT
+
+    budget.observe_import(stamp(300), 100030)
+    assert budget.allowance(stamp(300), LIMIT) == LIMIT
+
+    budget.observe_power(stamp(360), 2000)
+    budget.observe_import(stamp(360), 100520)
+    assert budget.allowance(stamp(360), LIMIT) == pytest.approx(3200)
+
+    budget.observe_import(stamp(420), 100520)
+    assert budget.allowance(stamp(420), LIMIT) == pytest.approx(3350)
+
+
+def test_late_fresh_power_preserves_conservative_allowance(budget):
+    budget.observe_power(START, 2000)
+    budget.observe_import(START, 100000)
+    budget.observe_import(stamp(180), 100000)
+    assert budget.allowance(stamp(180), LIMIT) is None
+
+    budget.observe_power(stamp(160), 7000)
+    assert budget.allowance(stamp(180), LIMIT) == LIMIT
+    assert budget.allowance(stamp(280), LIMIT) == LIMIT
+    assert budget.allowance(stamp(281), LIMIT) is None
