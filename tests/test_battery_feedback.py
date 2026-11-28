@@ -104,6 +104,30 @@ async def settled(feedback, value="2000", unit="W"):
     return coord.data.target_setpoint
 
 
+async def test_peak_respects_measured_battery_limit_at_positive_grid_setpoint(feedback):
+    coord, switch, clock, report, states, _ = feedback
+    await clock.advance(180)
+    grid = "sensor.whole_site_power"
+    report("7000", source=grid, notify=False)
+    report("1000", notify=False)
+    assert float(states[RAM].state) == 3000
+    coord.update_entity_references({**coord.config_entry.data, "grid_power_entity": grid})
+    coord.peak_import_limit = 4000
+    coord.discharge_power = 500
+    coord.target_soc_mode = True
+    await switch.async_turn_on()
+    await clock.drain()
+
+    # 3000 W RAM with 1000 W charging makes 2000 W the battery-neutral command.
+    assert coord.data.reserve_intervention == "peak_discharge"
+    assert coord.data.desired_action == ACTION_DISCHARGE
+    assert float(states[RAM].state) == 1500
+    coord.discharge_allowed = False
+    await coord.async_request_refresh()
+    assert coord.data.reserve_intervention == "peak_trim"
+    assert float(states[RAM].state) == 2000
+
+
 @pytest.mark.parametrize("measured,unit,target", [("2000", "W", 4000), ("2", "kW", 4000), ("-2000", "W", 8000)])
 async def test_charge_arithmetic_and_signed_units(feedback, measured, unit, target):
     coord, switch, _, _, _, _ = feedback
