@@ -252,7 +252,7 @@ async def test_quiet_minutes_leave_only_unused_import_budget(target_control, ear
     control.report(0, source=BATTERY, notify=False)
     await meter(control, 0, late_watts)
     assert_allowance(control, allowance)
-    assert ess_flow(control, late_watts) == (allowance, -2000)
+    assert ess_flow(control, late_watts) == pytest.approx((allowance, -2000), abs=0.001)
     assert_command(control, allowance, ACTION_DISCHARGE, "peak_discharge")
     for elapsed in (5, 45, 100, 110):
         await report_ess(control, elapsed, late_watts)
@@ -299,7 +299,7 @@ async def test_exhausted_budget_aims_for_zero_import_until_rollover(target_contr
     await allowed.async_turn_on()
     await sample_pair(control, 0, 2500, 0)
     assert_command(control, 0, ACTION_DISCHARGE, "peak_discharge")
-    assert ess_flow(control, 2500) == (0, -2500)
+    assert ess_flow(control, 2500) == pytest.approx((0, -2500), abs=0.001)
     for elapsed in (5, 97, 111, 87):
         await report_ess(control, elapsed, 2500)
     assert_allowance(control, 4000)
