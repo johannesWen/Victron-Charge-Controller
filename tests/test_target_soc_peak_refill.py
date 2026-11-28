@@ -197,6 +197,51 @@ async def test_conflicting_duplicate_battery_report_cannot_exceed_discharge_cap(
     assert ess_flow(control, 6000)[1] >= -3000
 
 
+@pytest.mark.parametrize("target_control", [{**BATTERY_CONFIG, "soc": 32}], indirect=True)
+async def test_staggered_reports_during_slow_regulation_do_not_overdischarge(target_control):
+    control = target_control
+    control.coord.discharge_power = 500
+    await control.clock.advance(180)
+    control.report(5000, notify=False)
+    control.report(500, source=BATTERY, notify=False)
+    await start(control)
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+    control.coord.hass.services.async_call.reset_mock()
+
+    # Demand is 4.5 kW throughout. During a slow sweep to 4 kW, battery power
+    # was +490 W at +6 s. The 4010 W grid reading at +9 s needs a later battery sample.
+    await control.clock.advance(9)
+    control.report(490, source=BATTERY, notify=False)
+    control.states[BATTERY].last_reported -= timedelta(seconds=3)
+    control.report(4010, notify=False)
+    await settle(control)
+    assert all(value >= 4000 for value in writes(control.coord))
+    assert ess_flow(control, 4500)[1] >= -500
+
+    assert await report_ess(control, 7, 4500) == (4000, -500)
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+
+
+@pytest.mark.parametrize("target_control", [{**BATTERY_CONFIG, "soc": 20}], indirect=True)
+async def test_staggered_reports_do_not_pulse_zero_ram_at_min_soc(target_control):
+    control = target_control
+    control.coord.max_grid_setpoint = 10000
+    await start_midquarter(control)
+    assert ess_flow(control, 6000) == (6000, 0)
+
+    await control.clock.advance(7)
+    control.coord.hass.services.async_call.reset_mock()
+    # Load rises to 6100 W. The battery reports 100 W of discharge 100 ms
+    # before the unchanged grid measurement arrives.
+    control.report(-100, source=BATTERY)
+    await control.coord.async_refresh()
+    assert ess_flow(control, 6100) == (6000, -100)
+    await meter(control, 0.1, 6000)
+    assert_command(control, 6100)
+    assert ess_flow(control, 6100) == (6100, 0)
+    assert all(value >= 6000 for value in writes(control.coord))
+
+
 @pytest.mark.parametrize(
     ("target_control", "reason"),
     [({}, "battery_missing"), ({"entities": {CONF_BATTERY_POWER_ENTITY: GRID}}, "shared_source")],
@@ -290,6 +335,33 @@ async def test_peak_command_respects_the_configured_grid_bound(target_control):
     await start(control)
     assert_command(control, 3500, ACTION_DISCHARGE, "peak_discharge")
     assert ess_flow(control, 6000) == (3500, -2500)
+
+
+@pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
+async def test_positive_only_ram_range_accepts_in_range_peak_target(target_control):
+    control = target_control
+    await control.numbers["idle_setpoint"].async_set_native_value(100)
+    bounds = {"min": 100, "max": 5000}
+    control.states[RAM] = MockState("100", bounds)
+    calls = control.coord.hass.services.async_call
+    write = calls.side_effect
+    calls.reset_mock()
+
+    async def write_bounded_ram(domain, service, data, **kwargs):
+        if data.get("entity_id") == RAM:
+            if not 100 <= data["value"] <= 5000:
+                raise HomeAssistantError("RAM target is outside the advertised range")
+            control.states[RAM] = MockState(str(data["value"]), bounds)
+        else:
+            await write(domain, service, data, **kwargs)
+
+    calls.side_effect = write_bounded_ram
+    control.report(6000, notify=False)
+    control.report(0, source=BATTERY, notify=False)
+    await start(control)
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+    assert ess_flow(control, 6000) == (4000, -2000)
+    assert all(100 <= value <= 5000 for value in writes(control.coord))
 
 
 @pytest.mark.parametrize(
@@ -654,6 +726,35 @@ async def test_failed_initial_reserve_write_publishes_ram_readback(target_contro
     calls.side_effect = fail_active
     await start_midquarter(control)
     assert any(value != 0 for value in writes(control.coord))
+    assert_command(control, 0, ACTION_IDLE, "none")
+
+
+@pytest.mark.parametrize("target_control", [{**BATTERY_CONFIG, "soc": 32}], indirect=True)
+async def test_failed_reserve_release_with_unknown_readback_retries(target_control):
+    control = target_control
+    await start_midquarter(control)
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+    calls = control.coord.hass.services.async_call
+    write = calls.side_effect
+    calls.reset_mock()
+
+    async def fail_release(domain, service, data, **kwargs):
+        if data.get("entity_id") == RAM:
+            control.states[RAM] = MockState("unknown")
+            raise HomeAssistantError("Reserve release was not acknowledged")
+        await write(domain, service, data, **kwargs)
+
+    calls.side_effect = fail_release
+    control.report(None, source=BATTERY, notify=False)
+    await settle(control)
+    assert 0 in writes(control.coord)
+    assert control.coord.data.target_setpoint is None
+    assert control.switch.extra_state_attributes["reserve_intervention"] == "none"
+
+    calls.side_effect = write
+    await control.clock.advance(7)
+    await settle(control)
+    assert writes(control.coord)[-1] == 0
     assert_command(control, 0, ACTION_IDLE, "none")
 
 
