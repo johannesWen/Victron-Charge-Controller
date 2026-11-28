@@ -286,3 +286,39 @@ def test_late_fresh_power_preserves_conservative_allowance(budget):
     assert budget.allowance(stamp(180), LIMIT) == LIMIT
     assert budget.allowance(stamp(280), LIMIT) == LIMIT
     assert budget.allowance(stamp(281), LIMIT) is None
+
+
+def test_exhausted_budget_stays_at_zero_after_meter_loss(budget):
+    budget.observe_import(START, 100000)
+    for seconds in range(0, 601, 120):
+        budget.observe_power(stamp(seconds), 6000)
+    budget.observe_import(stamp(600), 101000)
+    assert budget.allowance(stamp(600), LIMIT) == 0
+
+    budget.observe_power(stamp(620), None)
+    budget.observe_import(stamp(620), None)
+    assert budget.allowance(stamp(620), LIMIT) is None
+    budget.observe_power(stamp(640), 7000)
+    assert budget.allowance(stamp(640), LIMIT) == 0
+
+    budget.observe_power(stamp(900), 6000)
+    assert budget.allowance(stamp(900), LIMIT) == LIMIT
+
+
+def test_gap_preserves_partial_usage_and_overlapping_counter_increments_count_once(budget):
+    budget.observe_import(START, 100000)
+    for seconds in range(0, 600, 120):
+        budget.observe_power(stamp(seconds), 5400)
+    budget.observe_power(stamp(600), 0)
+    budget.observe_import(stamp(600), 100900)
+
+    budget.observe_power(stamp(620), None)
+    budget.observe_power(stamp(640), 1800)
+    assert budget.allowance(stamp(640), LIMIT) == pytest.approx(18000 / 13)
+
+    budget.observe_power(stamp(700), 1800)
+    budget.observe_import(stamp(700), 100930)
+    assert budget.allowance(stamp(700), LIMIT) == pytest.approx(1260)
+
+    budget.observe_import(stamp(720), 100955)
+    assert budget.allowance(stamp(720), LIMIT) == pytest.approx(900)

@@ -80,16 +80,18 @@ class PeakBudget:
         self._last_import = None
 
     def allowance(self, now: datetime, limit_w: float) -> float | None:
-        """Return the remaining average W allowance, or None without fresh power."""
+        """Return the remaining average W allowance, or None without fresh power.
+
+        Incomplete history limits headroom, but already measured import still spends the budget.
+        """
         stamp = now.astimezone(UTC)
         if (self._through is not None and stamp < self._through) or not self._fresh(stamp):
             return None
         quarter = _quarter_start(now)
         imported_wh, complete = self._usage_at(stamp, quarter)
-        if not complete:
-            return limit_w
         remaining = quarter + QUARTER - stamp
-        return max(0.0, limit_w / 4 - imported_wh) / (remaining.total_seconds() / 3600)
+        allowance_w = max(0.0, limit_w / 4 - imported_wh) / (remaining.total_seconds() / 3600)
+        return allowance_w if complete else min(limit_w, allowance_w)
 
     def _fresh(self, stamp: datetime) -> bool:
         return (
