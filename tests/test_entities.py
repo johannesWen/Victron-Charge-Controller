@@ -542,7 +542,7 @@ class TestVictronCCNumber:
     """Tests for the configurable number entities."""
 
     def test_number_descriptions_count(self):
-        assert len(NUMBERS) == 17
+        assert len(NUMBERS) == 18
 
     def test_native_value_reads_coordinator(self, coordinator):
         entry = MockConfigEntry()
@@ -654,7 +654,7 @@ class TestVictronCCSwitch:
     """Tests for the toggle switch entities."""
 
     def test_switch_descriptions_count(self):
-        assert len(SWITCHES) == 8
+        assert len(SWITCHES) == 9
 
     def test_is_on(self, coordinator):
         entry = MockConfigEntry()
