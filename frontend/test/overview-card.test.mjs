@@ -244,6 +244,20 @@ test('Target SOC Mode reports eligibility separately from an intervention', () =
   assert.doesNotMatch(rendered, /monitoring-only|requested battery discharge|requested less grid charging/);
 });
 
+for (const status of ['ready', 'stale']) test(`Target SOC Mode explains setpoint bounds with a ${status} grid meter`, () => {
+  const { card, states, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  states[`switch.${prefix}_target_soc_mode`] = { state: 'on', attributes: {
+    source_entity: 'sensor.meter', status, reserve_intervention: 'none',
+    peak_control_status: 'limited', peak_control_reason: 'setpoint_bounds',
+  } };
+  const rendered = card.render();
+  assert.match(rendered, /The grid target needed to protect the battery is outside the configured range/);
+  assert.match(rendered, /Review Min Grid Setpoint and Max Grid Setpoint in Settings → Grid Settings/);
+  assert.equal(rendered.includes('Grid charging is paused. Check that sensor.meter is connected and sending fresh readings.'), status === 'stale');
+  assert.doesNotMatch(rendered, /Peak shaving is available|controller requested/);
+});
+
 test('directional price labels show signed ct/kWh and unavailable rates', () => {
   const { card, states, prefix } = setup();
   const sensor = states[`sensor.${prefix}_current_price`];

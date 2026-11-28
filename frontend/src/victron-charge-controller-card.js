@@ -1265,7 +1265,9 @@ class VictronChargeControllerCard extends LitElement {
     }[reason];
     const peakMessage = peakStatus === 'monitoring_only'
       ? `Peak shaving is in monitoring-only mode. ${monitoringReason ?? 'Waiting for valid meter readings.'}`
-      : action || (peakStatus === 'available' && status === 'ready' ? 'Peak shaving is available.' : '');
+      : peakStatus === 'limited' && reason === 'setpoint_bounds'
+        ? 'The grid target needed to protect the battery is outside the configured range. Review Min Grid Setpoint and Max Grid Setpoint in Settings → Grid Settings.'
+        : action || (peakStatus === 'available' && status === 'ready' ? 'Peak shaving is available.' : '');
     const budget = status === 'ready' && peakStatus !== 'disabled' && Number.isFinite(allowance)
       ? `Current quarter import allowance: ${allowance.toLocaleString(undefined, { maximumFractionDigits: 1 })} W.`
       : '';
