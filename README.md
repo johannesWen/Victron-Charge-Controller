@@ -419,7 +419,7 @@ Existing settings and schedules remain saved.
 | Grid Feed-in Control Enabled | Switch | Enables price-based grid feed-in limiting. |
 | Min SOC | Number | Minimum battery charge level. |
 | Target SOC | Number | Reserve level for ordinary discharge while Target SOC Mode is on. |
-| Peak Import Limit | Number | Fixed quarter-hour average import limit in watts for Target SOC Mode. Set to zero to turn peak shaving off. |
+| Peak Import Limit | Number | Fixed quarter-hour average import limit for Target SOC Mode, adjustable from 0 to 100,000 W in 100 W steps. Zero turns peak shaving off. |
 | Target SOC Mode | Switch | Enable the reserve and require fresh whole-site grid power for grid charging. |
 | Max SOC | Number | Maximum battery charge level. |
 | SOC Hysteresis | Number | Buffer before charging or discharging resumes at a battery limit. |
