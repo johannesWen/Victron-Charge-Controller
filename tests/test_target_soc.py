@@ -131,7 +131,9 @@ async def target_control(mock_hass, request, monkeypatch):
         with patch.object(CoordinatorEntity, "async_added_to_hass", new_callable=AsyncMock):
             for key, value in config.get("restore", {}).items():
                 entity = restored[key]
-                entity.async_get_last_state = AsyncMock(return_value=MockState(value))
+                entity.async_get_last_state = AsyncMock(
+                    return_value=None if value is None else MockState(value)
+                )
                 await entity.async_added_to_hass()
         await coord.async_setup()
         try:
@@ -398,13 +400,62 @@ async def test_restore_checks_soc_order_after_all_platforms_restore(target_contr
 
 
 @pytest.mark.parametrize("target_control", [{"grid": False, "restore": {
-    "target_soc_mode": "on", "control_mode": MODE_FORCE_CHARGE,
+    "target_soc": "50", "target_soc_mode": "on", "control_mode": MODE_FORCE_CHARGE,
 }}], indirect=True)
 async def test_restored_mode_fails_safe_if_grid_sensor_was_removed(target_control):
     control = target_control
     assert control.switch.is_on
     assert_status(control, "missing", None)
     assert_control(control, ACTION_IDLE, 0)
+
+
+@pytest.mark.parametrize(
+    ("target_control", "recovery"),
+    [({"soc": 65, "restore": {
+        "min_soc": "20", "max_soc": "90", "target_soc_mode": "on",
+        "control_mode": MODE_FORCE_DISCHARGE, "target_soc": state,
+    }}, recovery) for state, recovery in ((None, "set"), ("unavailable", "disable"), (None, "restore"))],
+    indirect=["target_control"], ids=["missing-repair", "unavailable-disable", "late-restore"],
+)
+async def test_restored_reserve_waits_for_known_target(target_control, recovery):
+    control = target_control
+    assert control.switch.is_on
+    assert_control(control, ACTION_IDLE, 0)
+    assert_status(control, "invalid_bounds")
+    await control.clock.advance(10)
+    assert control.mode.current_option == MODE_FORCE_DISCHARGE
+    assert_control(control, ACTION_IDLE, 0)
+    assert all(value == 0 for value in writes(control.coord))
+
+    await control.numbers["max_soc"].async_set_native_value(95)
+    await settle(control)
+    assert_status(control, "invalid_bounds")
+    assert_control(control, ACTION_IDLE, 0)
+
+    if recovery == "disable":
+        await control.switch.async_turn_off()
+        await settle(control)
+        assert_status(control, "disabled")
+        assert_control(control, ACTION_DISCHARGE, -3000)
+        return
+
+    target = control.numbers["target_soc"]
+    if recovery == "set":
+        await target.async_set_native_value(80)
+    else:
+        target.async_get_last_state = AsyncMock(return_value=MockState("80"))
+        with patch.object(CoordinatorEntity, "async_added_to_hass", new_callable=AsyncMock):
+            await target.async_added_to_hass()
+    await settle(control)
+    assert target.native_value == 80
+    assert control.switch.is_on
+    assert_status(control, "ready")
+    assert_control(control, ACTION_IDLE, 0)
+    assert all(value == 0 for value in writes(control.coord))
+
+    control.report(85, source=SOC)
+    await settle(control)
+    assert_control(control, ACTION_DISCHARGE, -3000)
 
 
 async def test_reconfiguring_grid_source_drops_old_sensor_reading(target_control):
