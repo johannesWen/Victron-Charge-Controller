@@ -194,7 +194,7 @@ async def test_grid_without_independent_battery_only_monitors_allowance(target_c
 
 
 @pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
-@pytest.mark.parametrize("problem", ["missing", "invalid", "stale", "unpaired"])
+@pytest.mark.parametrize("problem", ["missing", "invalid", "stale", "unpaired", "out-of-order"])
 async def test_bad_battery_telemetry_suspends_peak_control_until_fresh_pair(target_control, problem):
     control = target_control
     await control.clock.advance(180)
@@ -204,13 +204,19 @@ async def test_bad_battery_telemetry_suspends_peak_control_until_fresh_pair(targ
     assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
     assert await report_ess(control, 7, 6000) == (4000, -2000)
 
-    if problem in ("missing", "invalid"):
+    if problem == "out-of-order":
+        accepted = control.states[BATTERY].last_reported
+        await control.clock.advance(7)
+        control.report(1000, source=BATTERY, notify=False)
+        control.states[BATTERY].last_reported = accepted - timedelta(seconds=1)
+        await meter(control, 0, 6000)
+    elif problem in ("missing", "invalid"):
         await control.clock.advance(7)
         control.report(None if problem == "missing" else "nan", source=BATTERY, notify=False)
         await meter(control, 0, 6000)
     else:
         await meter(control, 125 if problem == "stale" else 30, 6000)
-    reason = "unpaired_reports" if problem == "unpaired" else f"battery_{problem}"
+    reason = "unpaired_reports" if problem in ("unpaired", "out-of-order") else f"battery_{problem}"
     assert_peak_status(control, "monitoring_only", reason)
     assert_command(control, 0, ACTION_IDLE, "none")
 
@@ -489,14 +495,16 @@ async def test_delayed_grid_sample_after_counter_does_not_resume_unbounded_charg
 
 
 @pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
-async def test_permanent_write_failure_publishes_applied_neutral_fallback(target_control):
+@pytest.mark.parametrize("reject_neutral", [False, True], ids=["neutral-applied", "neutral-rejected"])
+async def test_permanent_write_failure_publishes_actual_reserve_ram(target_control, reject_neutral):
     control = target_control
     await control.clock.advance(180)
     control.report(6000)
     control.report(0, source=BATTERY, notify=False)
     await start(control)
     assert control.switch.extra_state_attributes["reserve_intervention"] == "peak_discharge"
-    assert ram(control) != 0
+    active_command = ram(control)
+    assert active_command != 0
 
     control.states[PERMANENT] = MockState("900")
     calls = control.coord.hass.services.async_call
@@ -504,15 +512,19 @@ async def test_permanent_write_failure_publishes_applied_neutral_fallback(target
     calls.reset_mock()
 
     async def fail_permanent(domain, service, data, **kwargs):
-        if data.get("entity_id") == PERMANENT:
-            raise HomeAssistantError("Permanent setpoint write failed")
+        entity = data.get("entity_id")
+        if entity == PERMANENT or (reject_neutral and entity == RAM and data["value"] == 0):
+            raise HomeAssistantError("Setpoint write failed")
         await write(domain, service, data, **kwargs)
 
     calls.side_effect = fail_permanent
     await control.coord.async_refresh()
     assert writes(control.coord, PERMANENT) == [0]
     assert writes(control.coord) == [0]
-    assert_command(control, 0, ACTION_IDLE, "none")
+    if reject_neutral:
+        assert_command(control, active_command, intervention="peak_discharge")
+    else:
+        assert_command(control, 0, ACTION_IDLE, "none")
 
 
 @pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
