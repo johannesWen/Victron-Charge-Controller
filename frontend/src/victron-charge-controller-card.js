@@ -242,6 +242,14 @@ const SETTINGS_HELP = {
     'Example: Max SOC is 90% and SOC Hysteresis is 2 percentage points. Charging stops at 90%. It can start again only below 88%, not at 88%.',
     'Other charging controlled by Victron can still happen. This setting limits this controller’s requests; it is not a guaranteed maximum battery level.',
   ],
+  target_soc_mode: [
+    'Enable Target SOC Mode to stop ordinary discharge at Target SOC. Charge and PV Charge periods can still charge up to Max SOC when their usual limits allow it. The mode starts off.',
+    'Choose a whole-site Grid Power sensor in Settings → Devices & services → Victron Charge Control → Configure. Use W or kW, with positive values for grid import and negative values for grid export.',
+    'If the grid reading is missing, invalid or stale, grid charging pauses and the reserve stays protected. You can turn the mode off during a meter outage.',
+  ],
+  target_soc: [
+    'Set the battery reserve for Target SOC Mode. The default is 50%. Keep Target SOC above Min SOC and below Max SOC while the mode is on.',
+  ],
   soc_hysteresis: [
     'Adds a buffer around the battery level limits so charging and discharging do not keep switching on and off. The value is in percentage points of battery level.',
     'Example: Max SOC is 90% and the buffer is 2. Charging stops at 90% and can restart only below 88%. With Min SOC at 20%, full discharge changes to solar-only export at 20% and can restart only above 22%.',
@@ -729,13 +737,13 @@ class VictronChargeControllerCard extends LitElement {
     }, onFail);
   }
 
-  _toggleSwitch(key) {
+  _toggleSwitch(key, onFail) {
     const state = this._val('switch', key);
     if (state !== 'on' && state !== 'off') return;
     const on = state === 'on';
     this._callService('switch', on ? 'turn_off' : 'turn_on', {
       entity_id: this._eid('switch', key),
-    });
+    }, onFail);
   }
 
   _selectMode(mode) {
@@ -1170,7 +1178,13 @@ class VictronChargeControllerCard extends LitElement {
             aria-label=${label}
             .checked=${on}
             .disabled=${disabled}
-            @change=${() => { if (!disabled) this._toggleSwitch(switchKey); }}
+            @change=${(event) => {
+              if (disabled) return;
+              const toggle = event.currentTarget;
+              this._toggleSwitch(switchKey, () => {
+                toggle.checked = this._val('switch', switchKey) === 'on';
+              });
+            }}
           ></ha-switch>
         </span>
       </div>`;
@@ -1190,6 +1204,33 @@ class VictronChargeControllerCard extends LitElement {
     return html`
       ${this._renderToggle('Grid Consumer', 'grid_consumer', disabled, disabled ? message : '')}
       ${message && !disabled ? html`<div class="forecast-status" role="status">${message}</div>` : nothing}
+    `;
+  }
+
+  _renderTargetSocMode() {
+    const state = this._state('switch', 'target_soc_mode');
+    if (!state) return nothing;
+    const { source_entity: source, status } = state.attributes ?? {};
+    const on = state.state === 'on';
+    const available = on || state.state === 'off';
+    const disabled = !available || (!on && !source);
+    const meterSelection = 'a whole-site Grid Power sensor in Victron Charge Control → Configure';
+    const configure = `Select ${meterSelection}.`;
+    const meterIssue = !source ? configure : ({
+      missing: `Check that ${source} exists in Home Assistant or select another Grid Power sensor in the integration options.`,
+      invalid: `Check that ${source} is available and reports a numeric power reading in W or kW.`,
+      stale: `Check that ${source} is connected and sending fresh readings.`,
+    })[status];
+    const message = !available
+      ? `Target SOC Mode switch is unavailable.${source ? '' : ` If setup is incomplete, select ${meterSelection}.`}`
+      : on && status === 'invalid_bounds'
+        ? 'Active control is paused. In Settings → Battery Limits, set Target SOC again to a value above Min SOC and below Max SOC, even if the displayed target already looks valid. Adjust Min SOC or Max SOC if needed, or turn off Target SOC Mode.'
+      : on && meterIssue ? `Grid charging is paused. ${meterIssue}`
+      : on && status === 'ready' ? 'Grid power readings are available.'
+      : !on && !source ? configure : '';
+    return html`
+      ${this._renderToggle('Target SOC Mode', 'target_soc_mode', disabled, disabled ? message : '')}
+      ${message ? html`<div class="forecast-status" role="status">${message}</div>` : nothing}
     `;
   }
 
@@ -1366,7 +1407,13 @@ class VictronChargeControllerCard extends LitElement {
     const disabled = input.disabled;
     // Commit if the slider was unlocked, then re-lock.
     if (this._sliderUnlocked.has(input)) {
-      if (!disabled) this._setNumber(numberKey, input.value);
+      const submitted = input.value;
+      if (!disabled) this._setNumber(numberKey, submitted, () => {
+        if (input.value === submitted && !this._sliderUnlocked.has(input)) {
+          input.value = this._val('number', numberKey);
+          input.dataset.lockedValue = input.value;
+        }
+      });
       this._sliderUnlocked.delete(input);
       input.classList.remove('unlocked');
     } else if (input.dataset.lockedValue !== undefined) {
@@ -1714,6 +1761,8 @@ class VictronChargeControllerCard extends LitElement {
           ${this._renderBatteryPowerControl(false)}
           <div>${this._renderGridConsumer()}</div>
         </div>
+        ${this._renderTargetSocMode()}
+        ${this._renderServiceErrorBanner()}
       `)}`;
   }
 
@@ -1741,6 +1790,9 @@ class VictronChargeControllerCard extends LitElement {
       ${this._renderSection('Battery Limits', 'mdi:battery-medium', html`
         ${this._renderSlider('Min SOC', 'min_soc', '%')}
         ${this._renderSlider('Max SOC', 'max_soc', '%')}
+        ${this._renderTargetSocMode()}
+        ${Number.isFinite(parseFloat(this._val('number', 'target_soc')))
+          ? this._renderSlider('Target SOC', 'target_soc', '%') : nothing}
         ${this._renderSlider('SOC Hysteresis', 'soc_hysteresis', '%')}
       `)}
 

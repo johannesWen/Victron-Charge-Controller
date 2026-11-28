@@ -40,7 +40,7 @@ from .const import (
     DEFAULT_SOC_HYSTERESIS,
     DOMAIN,
 )
-from .coordinator import VictronChargeControlCoordinator
+from .coordinator import SOC_SETTINGS, VictronChargeControlCoordinator
 from .planning import valid_duration
 
 POWER_LIMIT_KEYS = (
@@ -82,6 +82,14 @@ NUMBERS: tuple[VictronCCNumberDescription, ...] = (
         native_step=1,
         coordinator_attr="max_soc",
         default_value=DEFAULT_MAX_SOC,
+    ),
+    VictronCCNumberDescription(
+        key="target_soc",
+        translation_key="target_soc",
+        icon="mdi:battery-lock",
+        native_unit_of_measurement=PERCENTAGE,
+        coordinator_attr="target_soc",
+        default_value=50,
     ),
     VictronCCNumberDescription(
         key="soc_hysteresis",
@@ -304,14 +312,37 @@ class VictronCCNumber(CoordinatorEntity[VictronChargeControlCoordinator], Number
     def native_value(self) -> float:
         return getattr(self.coordinator, self.entity_description.coordinator_attr)
 
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        key = self.entity_description.key
+        if key in SOC_SETTINGS:
+            # An editable placeholder must not become a confirmed setting on the next boot.
+            return {"value_confirmed": key in self.coordinator.confirmed_soc_settings}
+        return None
+
+    def _apply_value(self, attr: str, value: float) -> None:
+        setattr(self.coordinator, attr, value)
+        if attr in SOC_SETTINGS:
+            self.coordinator.confirmed_soc_settings.add(attr)
+
+    def _allows_value(self, value: float) -> bool:
+        attr = self.entity_description.coordinator_attr
+        return (
+            not self.coordinator.target_soc_mode or attr not in SOC_SETTINGS
+            or not self.coordinator.valid_target_soc()
+            or self.coordinator.valid_target_soc(**{attr: value})
+        )
+
     async def async_set_native_value(self, value: float) -> None:
         """Update the coordinator attribute and trigger refresh."""
         if not math.isfinite(value):
             raise ServiceValidationError("Value must be finite")
         attr = self.entity_description.coordinator_attr
+        if not self._allows_value(value):
+            raise ServiceValidationError("Target SOC must be between Min SOC and Max SOC")
         if attr in ("cheapest_hours", "expensive_hours") and not valid_duration(value):
             raise ServiceValidationError("Duration must be finite, between 0 and 12 hours, in 0.25-hour increments")
-        setattr(self.coordinator, attr, value)
+        self._apply_value(attr, value)
 
         # Recalculate schedule if auto-mode params changed
         if attr in (
@@ -330,6 +361,11 @@ class VictronCCNumber(CoordinatorEntity[VictronChargeControlCoordinator], Number
         await super().async_added_to_hass()
         last_state = await self.async_get_last_state()
         if last_state is not None and last_state.state not in ("unavailable", "unknown"):
+            if (
+                self.entity_description.key in SOC_SETTINGS
+                and last_state.attributes.get("value_confirmed", True) is not True
+            ):
+                return
             try:
                 value = float(last_state.state)
                 if not math.isfinite(value):
@@ -339,6 +375,8 @@ class VictronCCNumber(CoordinatorEntity[VictronChargeControlCoordinator], Number
                     return
                 if attr in (*POWER_LIMIT_KEYS, "idle_setpoint"):
                     value = min(self.native_max_value, max(self.native_min_value, value))
-                setattr(self.coordinator, attr, value)
+                self._apply_value(attr, value)
             except (ValueError, TypeError):
-                pass
+                return
+            if attr in SOC_SETTINGS and self.coordinator.target_soc_mode:
+                await self.coordinator.async_request_refresh()

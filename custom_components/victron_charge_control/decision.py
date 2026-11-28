@@ -47,6 +47,7 @@ def update_soc_hysteresis(
     hysteresis: float,
     has_solar_surplus: bool,
     state: SocHysteresisState,
+    target_soc: float | None = None,
 ) -> SocHysteresisState:
     """Update SOC hysteresis blocked flags (Schmitt-trigger style).
 
@@ -64,6 +65,10 @@ def update_soc_hysteresis(
     else:
         charge_blocked = state.charge_blocked_by_soc
 
+    if target_soc is not None:
+        # A trailing solar mean cannot guarantee that export preserves the reserve.
+        min_soc = target_soc
+        has_solar_surplus = False
     stop_soc = max(0.0, min_soc - hysteresis) if has_solar_surplus else min_soc
     if soc <= stop_soc:
         discharge_blocked = True
@@ -100,6 +105,7 @@ class DecisionState:
     discharge_hours: list[ScheduleSlot]
     pv_charge_hours: list[ScheduleSlot]
     solar_surplus_entity: str | None
+    target_soc: float | None = None
 
 
 @dataclass
@@ -145,6 +151,7 @@ def determine_action(
         hysteresis=state.soc_hysteresis,
         has_solar_surplus=state.solar_surplus_entity is not None,
         state=soc_state,
+        target_soc=state.target_soc,
     )
 
     # Priority 3: Force modes

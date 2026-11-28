@@ -48,6 +48,116 @@ function binding(node, name) {
 const modes = templates => templates.filter(node => node.strings.join('').includes('class="mode-btn '));
 const switches = templates => templates.filter(node => node.strings.join('').includes('class="toggle-pair-item"'));
 
+for (const [state, status, source, disabled, message] of [
+  ['off', 'disabled', undefined, true, 'Select a whole-site Grid Power sensor'],
+  ['off', 'disabled', 'sensor.meter', false, ''],
+  ['on', 'ready', 'sensor.meter', false, 'Grid power readings are available'],
+  ['on', 'missing', undefined, false, 'Select a whole-site Grid Power sensor'],
+  ['on', 'missing', 'sensor.meter', false, 'Check that sensor.meter exists'],
+  ['on', 'invalid', 'sensor.meter', false, 'reports a numeric power reading in W or kW'],
+  ['on', 'stale', 'sensor.meter', false, 'sending fresh readings'],
+  ['on', 'invalid_bounds', undefined, false, 'Active control is paused. In Settings → Battery Limits, set Target SOC again to a value above Min SOC and below Max SOC, even if the displayed target already looks valid. Adjust Min SOC or Max SOC if needed, or turn off Target SOC Mode.'],
+  ['unavailable', undefined, undefined, true, 'Target SOC Mode switch is unavailable. If setup is incomplete, select a whole-site Grid Power sensor in Victron Charge Control → Configure.'],
+  ['unavailable', 'stale', 'sensor.meter', true, 'Target SOC Mode switch is unavailable'],
+]) test(`Target SOC Mode handles ${state}/${status} with ${source ?? 'no meter'}`, () => {
+  const { card, templates, calls, states, prefix } = setup();
+  const entityId = `switch.new_${prefix}_target_soc_mode_2`;
+  card.hass = { ...card.hass, states: { ...states, [entityId]: {
+    state, attributes: status === undefined ? {} : { source_entity: source, status },
+  } } };
+  const rendered = card.render();
+  const toggle = templates.find(node => node.strings.join('').includes('class="control-row toggle-row"')
+    && node.values.includes('Target SOC Mode'));
+  assert.equal(binding(toggle, '.checked'), state === 'on');
+  assert.equal(binding(toggle, '.disabled'), disabled);
+  if (message) {
+    const statusLine = templates.find(node => node.strings.join('').includes('role="status"')
+      && node.values.some(value => typeof value === 'string' && value.includes(message)));
+    assert.ok(statusLine, message);
+  }
+  assert.equal(rendered.includes('Grid charging is paused.'), state === 'on' && ['missing', 'invalid', 'stale'].includes(status));
+  assert.equal(calls.length, 0);
+  binding(toggle, '@change')({ currentTarget: { checked: state !== 'on' } });
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), disabled ? [] : [[
+    'switch', state === 'on' ? 'turn_off' : 'turn_on', { entity_id: entityId },
+  ]]);
+});
+
+test('A rejected Target SOC Mode enable restores the unchecked switch and shows the service error', async () => {
+  const { card, templates, states, prefix } = setup();
+  states[`switch.${prefix}_target_soc_mode`] = { state: 'off', attributes: {
+    source_entity: 'sensor.meter', status: 'disabled',
+  } };
+  card.hass.callService = () => Promise.reject(new Error('Invalid SOC bounds'));
+  card.render();
+  const toggle = templates.find(node => node.strings.join('').includes('class="control-row toggle-row"')
+    && node.values.includes('Target SOC Mode'));
+  const control = { checked: true };
+  binding(toggle, '@change')({ currentTarget: control });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(control.checked, false);
+  const rendered = card.render();
+  clearTimeout(card._serviceErrorBannerTimer);
+  assert.match(rendered, /role="alert"[\s\S]*Service call failed: Invalid SOC bounds/);
+});
+
+for (const [label, key, initial, submitted, latest] of [
+  ['Min SOC', 'min_soc', '20', '60', '25'],
+  ['Target SOC', 'target_soc', '50', '95', '50'],
+  ['Max SOC', 'max_soc', '90', '40', '85'],
+]) test(`A rejected ${label} edit restores the latest Home Assistant value`, async () => {
+  const { card, templates, states, prefix } = setup();
+  const entityId = `number.${prefix}_${key}`;
+  states[entityId] = { state: initial, attributes: {} };
+  card.hass.callService = () => Promise.reject(new Error('Invalid SOC bounds'));
+  card.setConfig({ ...card.config, view: 'settings' });
+  card.render();
+  const slider = templates.find(node => node.strings.join('').includes('class="control-row slider-row"')
+    && binding(node, 'aria-label') === label);
+  const input = {
+    value: submitted,
+    dataset: { lockedValue: initial },
+    parentElement: { querySelector: () => ({ style: {} }) },
+    classList: { remove() {} },
+  };
+  card._sliderUnlocked.add(input);
+  binding(slider, '@change')({ target: input });
+  states[entityId].state = latest;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(input.value, latest);
+  assert.equal(input.dataset.lockedValue, latest);
+  assert.equal(card._lastServiceError.message, 'Invalid SOC bounds');
+});
+
+test('Settings Target SOC uses live number limits and commits through the shared slider handler', async () => {
+  const { card, templates, calls, states, prefix } = setup();
+  const entityId = `number.${prefix}_target_soc_2`;
+  states[`switch.${prefix}_target_soc_mode`] = { state: 'on', attributes: {
+    source_entity: 'sensor.meter', status: 'stale',
+  } };
+  states[entityId] = { state: '50', attributes: { min: 21, max: 89, step: 1 } };
+  assert.doesNotMatch(card.render(), /aria-label=Target SOC min=/);
+  card.setConfig({ ...card.config, view: 'settings' });
+  const rendered = card.render();
+  assert.match(rendered, /Battery Limits[\s\S]*Help for Target SOC Mode[\s\S]*sending fresh readings[\s\S]*50%/);
+  const slider = templates.find(node => node.strings.join('').includes('class="control-row slider-row"')
+    && binding(node, 'aria-label') === 'Target SOC');
+  assert.deepEqual(['min', 'max', 'step', '.value', '.disabled'].map(name => binding(slider, name)),
+    [21, 89, 1, '50', false]);
+  const input = {
+    value: '55',
+    parentElement: { querySelector: () => ({ style: {} }) },
+    classList: { remove() {} },
+  };
+  card._sliderUnlocked.add(input);
+  binding(slider, '@change')({ target: input });
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['number', 'set_value', { entity_id: entityId, value: 55 }]]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(input.value, '55');
+  states[entityId].state = 'unavailable';
+  assert.doesNotMatch(card.render(), /aria-label=Target SOC min=/);
+});
+
 test('directional price labels show signed ct/kWh and unavailable rates', () => {
   const { card, states, prefix } = setup();
   const sensor = states[`sensor.${prefix}_current_price`];

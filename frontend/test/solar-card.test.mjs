@@ -249,7 +249,7 @@ for (const state of ['on', 'off']) test(`Grid Consumer ${state} uses the existin
   assert.match(toggle.rendered, /\.disabled=false/);
   assert.doesNotMatch(toggle.rendered, /tabindex=0|Configure a Grid consumer power sensor|switch is unavailable/);
   assert.match(toggle.rendered, new RegExp(`\\.checked=${state === 'on'}`));
-  handler(toggle, 'change')();
+  handler(toggle, 'change')({ currentTarget: { checked: state !== 'on' } });
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], 'switch');
   assert.equal(calls[0][1], state === 'on' ? 'turn_off' : 'turn_on');

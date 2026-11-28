@@ -28,6 +28,7 @@ from custom_components.victron_charge_control.const import (
     CONF_GRID_CONSUMPTION_ENTITY,
     CONF_GRID_CONSUMER_ENTITY,
     CONF_GRID_FEED_IN_ENERGY_ENTITY,
+    CONF_GRID_POWER_ENTITY,
     CONF_GRID_SETPOINT_ENTITY,
     CONF_IDLE_SETPOINT_LIMIT,
     CONF_IMPORT_PRICE_FORMULA,
@@ -445,6 +446,32 @@ class TestConfigFlow:
         errors = call_kwargs.kwargs.get("errors") or call_kwargs[1].get("errors", {})
         assert CONF_DC_COUPLED_PV_FEED_IN_ENTITY in errors
 
+    @pytest.mark.parametrize("unit, valid", [("W", True), ("kW", True), ("kWh", False)])
+    async def test_grid_power_selection(self, flow, unit, valid):
+        flow.hass.states.get.return_value = MockState(
+            "-2", {"device_class": "power", "unit_of_measurement": unit}
+        )
+        data = {**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: "sensor.site_grid"}
+        await flow.async_step_user(user_input=data)
+        if valid:
+            assert flow.async_create_entry.call_args.kwargs["data"] == data
+        else:
+            assert flow.async_show_form.call_args.kwargs["errors"] == {
+                CONF_GRID_POWER_ENTITY: "grid_power_required"
+            }
+
+    async def test_grid_import_cannot_be_selected_as_solar_surplus(self, flow):
+        flow.hass.states.get.return_value = MockState(
+            "2000", {"device_class": "power", "unit_of_measurement": "W"}
+        )
+        await flow.async_step_user({
+            **MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: "sensor.site_grid",
+            CONF_SOLAR_SURPLUS_ENTITY: "sensor.site_grid",
+        })
+        assert flow.async_show_form.call_args.kwargs["errors"] == {
+            CONF_GRID_POWER_ENTITY: "distinct_grid_and_solar_power"
+        }
+
 
 class TestOptionsFlow:
     """Tests for the options flow."""
@@ -540,6 +567,7 @@ class TestOptionsFlow:
             **MOCK_CONFIG_DATA_WITH_SOLAR,
             **MOCK_CONFIG_DATA_WITH_DC_FEED_IN,
             CONF_GRID_CONSUMER_ENTITY: "sensor.consumer",
+            CONF_GRID_POWER_ENTITY: "sensor.site_grid",
             "max_discharge_power_entity": "number.max_discharge_power",
             "battery_power_entity": "sensor.battery_power",
             "epex_export_entity": "sensor.epex_export",
