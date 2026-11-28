@@ -53,6 +53,7 @@ async def target_control(mock_hass, request, monkeypatch):
         "number.max_grid_feed_in": MockState("15000"),
     }
     entry = MockConfigEntry(data={**MOCK_CONFIG_DATA, **config.get("entities", {})})
+    entry.options.update(config.get("options", {}))
     if config.get("grid", True):
         entry.data["grid_power_entity"] = GRID
     mock_hass.states.get.side_effect = states.get

@@ -208,15 +208,17 @@ for (const [status, intervention, message] of [
   }
 });
 
-for (const [reason, detail] of [
+for (const [reason, detail, pairWindow] of [
   ['battery_missing', /Select a distinct signed Battery Power sensor/],
   ['battery_invalid', /reports numeric W or kW, positive for charging and negative for discharging/],
   ['battery_stale', /Battery Power sensor is sending fresh readings/],
   ['shared_source', /Select a distinct signed Battery Power sensor/],
   ['grid_delayed', /Waiting for a current Grid Power report after a delayed reading/],
-  ['unpaired_reports', /fresh Grid Power and Battery Power readings taken within one second of each other\. The previous safe command may briefly stay in effect while reports arrive or the command settles\./],
+  ['unpaired_reports', /fresh Grid Power and Battery Power readings taken within 1 second of each other/],
+  ['unpaired_reports', /fresh Grid Power and Battery Power readings taken within 1 second of each other/, 1],
+  ['unpaired_reports', /fresh Grid Power and Battery Power readings taken within 5 seconds of each other/, 5],
   ['allowance_unavailable', /Waiting for a quarter-hour import allowance/],
-]) test(`Target SOC Mode explains monitoring-only status for ${reason}`, () => {
+]) test(`Target SOC Mode explains monitoring-only status for ${reason}${pairWindow ? ` with a ${pairWindow}-second window` : ''}`, () => {
   const { card, states, prefix } = setup();
   card.setConfig({ ...card.config, view: 'settings' });
   const attrs = {
@@ -224,10 +226,14 @@ for (const [reason, detail] of [
     peak_control_status: 'monitoring_only', peak_control_reason: reason,
     peak_allowance_w: reason === 'allowance_unavailable' ? null : 0,
   };
+  if (pairWindow !== undefined) attrs.pair_window_seconds = pairWindow;
   states[`switch.${prefix}_target_soc_mode`] = { state: 'on', attributes: attrs };
   const rendered = card.render();
   assert.match(rendered, /Peak shaving is in monitoring-only mode/);
   assert.match(rendered, detail);
+  if (reason === 'unpaired_reports') {
+    assert.match(rendered, /The previous safe command may briefly stay in effect while reports arrive or the command settles\./);
+  }
   assert.doesNotMatch(rendered, /requested battery discharge/);
   assert.equal(rendered.includes('Current quarter import allowance: 0 W.'), attrs.peak_allowance_w === 0);
 });

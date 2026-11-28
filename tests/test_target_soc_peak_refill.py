@@ -35,6 +35,7 @@ DISCHARGE_LIMIT = "number.max_discharge_power"
 QUIET_INTERVALS = (17, 59, 97, 116, 33, 79, 106, 93)  # Ten minutes, all within meter freshness.
 SOLAR_CONFIG = {"soc": 32, "entities": {CONF_SOLAR_SURPLUS_ENTITY: SOLAR}}
 BATTERY_CONFIG = {"entities": {CONF_BATTERY_POWER_ENTITY: BATTERY}}
+FIVE_SECOND_CONFIG = {**BATTERY_CONFIG, "options": {"pair_window_seconds": 5}}
 
 
 async def start(control, *, limit=4000, action=ACTION_IDLE, mode=MODE_MANUAL):
@@ -112,8 +113,9 @@ def assert_allowance(control, watts):
 
 
 def assert_peak_status(control, status, reason=None):
-    assert control.coord.data.peak_control_status == status
-    assert control.coord.data.peak_control_reason == reason
+    attributes = control.switch.extra_state_attributes
+    assert attributes["peak_control_status"] == status
+    assert attributes["peak_control_reason"] == reason
 
 
 def report_import(control, kwh, *, source=IMPORT, last_reset=None):
@@ -205,7 +207,9 @@ async def test_conflicting_duplicate_battery_report_cannot_exceed_discharge_cap(
     assert ess_flow(control, 6000)[1] >= -3000
 
 
-@pytest.mark.parametrize("target_control", [{**BATTERY_CONFIG, "soc": 32}], indirect=True)
+@pytest.mark.parametrize(
+    "target_control", [{**config, "soc": 32} for config in (BATTERY_CONFIG, FIVE_SECOND_CONFIG)], indirect=True,
+)
 async def test_staggered_reports_during_slow_regulation_do_not_overdischarge(target_control):
     control = target_control
     control.coord.discharge_power = 500
@@ -264,17 +268,20 @@ async def test_grid_without_independent_battery_only_monitors_allowance(target_c
     assert_command(control, 0, ACTION_IDLE, "none")
 
 
-@pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
-@pytest.mark.parametrize("skew_ms", [1000, 1001], ids=["one-second", "over-one-second"])
-async def test_peak_pair_requires_acquisitions_within_one_second(target_control, skew_ms):
+@pytest.mark.parametrize(
+    ("target_control", "window"), [(BATTERY_CONFIG, 1), (FIVE_SECOND_CONFIG, 5)], indirect=["target_control"],
+)
+@pytest.mark.parametrize("earlier", [GRID, BATTERY])
+@pytest.mark.parametrize("extra_ms", [0, 1], ids=["at-limit", "over-limit"])
+async def test_peak_pair_at_configured_window(target_control, window, earlier, extra_ms):
     control = target_control
     await control.clock.advance(180)
-    control.report(6000)
-    control.report(0, source=BATTERY, notify=False)
-    control.states[BATTERY].last_reported -= timedelta(milliseconds=skew_ms)
+    first = dt_util.utcnow() - timedelta(seconds=window, milliseconds=extra_ms)
+    control.report(6000, notify=False, stamp=first if earlier == GRID else None)
+    control.report(0, source=BATTERY, notify=False, stamp=first if earlier == BATTERY else None)
     await start(control)
     assert_allowance(control, 4000)
-    if skew_ms == 1000:
+    if extra_ms == 0:
         assert_peak_status(control, "available")
         assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
     else:
@@ -282,7 +289,50 @@ async def test_peak_pair_requires_acquisitions_within_one_second(target_control,
         assert_command(control, 0, ACTION_IDLE, "none")
 
 
-@pytest.mark.parametrize("target_control", [BATTERY_CONFIG], indirect=True)
+@pytest.mark.parametrize("target_control", [FIVE_SECOND_CONFIG], indirect=True)
+async def test_staggered_pair_across_grid_command_holds_until_both_readings_advance(target_control):
+    control = target_control
+    control.coord.max_grid_setpoint = 10000
+    await control.clock.advance(180)
+    control.report(-2000, source=BATTERY, notify=False, stamp=dt_util.utcnow() - timedelta(seconds=4))
+    control.report(4000)
+    await start(control)
+    assert_peak_status(control, "available")
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+
+    # The newer battery report still predates the command. Using it with the
+    # new grid reading would incorrectly raise the setpoint to 5.3 kW.
+    await control.clock.advance(2)
+    control.report(-1800, source=BATTERY, notify=False, stamp=dt_util.utcnow() - timedelta(seconds=3))
+    await meter(control, 0, 6500)
+    assert_peak_status(control, "available")
+    assert_command(control, 4000)
+
+    # Both reports now follow the command. The next two staggered updates
+    # reflect 8.3 kW demand and a 3 kW discharge limit.
+    await control.clock.advance(2)
+    control.report(-1800, source=BATTERY)
+    await settle(control)
+    assert_peak_status(control, "available")
+    assert_command(control, 5300, ACTION_DISCHARGE, "peak_discharge")
+    await meter(control, 4, 5300)
+    await control.clock.advance(2)
+    control.report(-3000, source=BATTERY)
+    await meter(control, 3, 5300)
+    assert_peak_status(control, "available")
+    assert_command(control, 5300)
+
+    await meter(control, 2, 6500)
+    assert_command(control, 5300)
+    await meter(control, 12, 6500)
+    assert_peak_status(control, "monitoring_only", "unpaired_reports")
+    assert_command(control, 0, ACTION_IDLE, "none")
+    await sample_pair(control, 7, 6000, 0)
+    assert_peak_status(control, "available")
+    assert_command(control, control.switch.extra_state_attributes["peak_allowance_w"], ACTION_DISCHARGE, "peak_discharge")
+
+
+@pytest.mark.parametrize("target_control", [BATTERY_CONFIG, FIVE_SECOND_CONFIG], indirect=True)
 @pytest.mark.parametrize("problem", ["missing", "invalid", "stale", "unpaired", "out-of-order"])
 async def test_bad_battery_telemetry_suspends_peak_control_until_fresh_pair(target_control, problem):
     control = target_control
