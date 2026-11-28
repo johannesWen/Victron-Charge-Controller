@@ -213,7 +213,8 @@ for (const [reason, detail] of [
   ['battery_invalid', /reports numeric W or kW, positive for charging and negative for discharging/],
   ['battery_stale', /Battery Power sensor is sending fresh readings/],
   ['shared_source', /Select a distinct signed Battery Power sensor/],
-  ['unpaired_reports', /readings that align in time/],
+  ['grid_delayed', /Waiting for a current Grid Power report after a delayed reading/],
+  ['unpaired_reports', /Grid Power and Battery Power reports within five seconds of each other/],
   ['allowance_unavailable', /Waiting for a quarter-hour import allowance/],
 ]) test(`Target SOC Mode explains monitoring-only status for ${reason}`, () => {
   const { card, states, prefix } = setup();
