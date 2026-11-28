@@ -18,6 +18,7 @@ from custom_components.victron_charge_control.const import (
     ACTION_DISCHARGE,
     ACTION_IDLE,
     ACTION_PV_CHARGE,
+    CONF_BATTERY_POWER_ENTITY,
     CONF_SOLAR_SURPLUS_ENTITY,
     MODE_FORCE_CHARGE,
     MODE_FORCE_DISCHARGE,
@@ -31,10 +32,12 @@ from custom_components.victron_charge_control.switch import SWITCHES, VictronCCS
 
 from .conftest import MOCK_CONFIG_DATA, MockConfigEntry, MockState
 from .test_grid_consumer import Clock
+from .test_ram_setpoint import PERMANENT, writes
 
 BASE = datetime(2026, 11, 3, 12, tzinfo=UTC)
 GRID = "sensor.whole_site_grid_power"
 SOLAR = "sensor.solar_surplus"
+BATTERY = "sensor.battery_power"
 SOC = "sensor.battery_soc"
 RAM = "number.ac_grid_setpoint"
 
@@ -112,7 +115,9 @@ async def target_control(mock_hass, request, monkeypatch):
     mode = ControlModeSelect(coord, entry)
     numbers = {
         desc.key: VictronCCNumber(coord, entry, desc) for desc in NUMBERS
-        if desc.key in {"min_soc", "target_soc", "max_soc", "pv_charge_share"}
+        if desc.key in {
+            "min_soc", "target_soc", "max_soc", "pv_charge_share", "idle_setpoint", "setpoint_deadband",
+        }
     }
     switch = VictronCCSwitch(coord, entry, next(desc for desc in SWITCHES if desc.key == "target_soc_mode"))
     for entity in (switch, mode, *numbers.values()):
@@ -422,3 +427,144 @@ async def test_reconfiguring_grid_source_drops_old_sensor_reading(target_control
     await settle(control)
     assert_status(control, "ready", replacement)
     assert_control(control, ACTION_CHARGE, 3000)
+
+
+@pytest.mark.parametrize("idle", [-500, 500], ids=["reserve-off", "meter-loss-watchdog"])
+async def test_signed_idle_setpoint_holds_safe_ram_until_off(target_control, idle):
+    control = target_control
+    await control.numbers["idle_setpoint"].async_set_native_value(idle)
+    await control.numbers["setpoint_deadband"].async_set_native_value(1000)
+    await control.switch.async_turn_on()
+    await control.mode.async_select_option(MODE_MANUAL)
+    await settle(control)
+    assert_control(control, ACTION_IDLE, idle)
+    assert float(control.states[PERMANENT].state) == idle
+
+    await control.clock.advance(1)
+    calls = control.coord.hass.services.async_call
+    calls.reset_mock()
+    if idle < 0:
+        control.report(50, source=SOC, notify=False)
+        status = "ready"
+    else:
+        control.report(None, notify=False)
+        status = "missing"
+    await control.coord.async_refresh()
+    assert_status(control, status)
+    assert_control(control, ACTION_IDLE, 0)
+    assert writes(control.coord) == [0]
+    # Keep the neutral RAM override alive without rewriting the permanent fallback.
+    await control.clock.advance(4.99)
+    assert writes(control.coord) == [0]
+    await control.clock.advance(0.01)
+    assert writes(control.coord) == [0, 0]
+    assert not writes(control.coord, PERMANENT)
+
+    if idle < 0:
+        await control.mode.async_select_option(MODE_OFF)
+        await control.clock.advance(1)
+    else:
+        control.report("unavailable", source=SOC, notify=False)
+        await control.clock.advance(5)
+    assert control.mode.current_option == MODE_OFF
+    assert_control(control, ACTION_IDLE, idle)
+    assert writes(control.coord) == [0, 0, idle]
+    assert float(control.states[PERMANENT].state) == idle
+    await control.clock.advance(10)
+    assert writes(control.coord) == [0, 0, idle]
+    assert not writes(control.coord, PERMANENT)
+
+
+@pytest.mark.parametrize(
+    ("target_control", "mode"),
+    [({"restore": {"min_soc": "55", "target_soc_mode": "on", "control_mode": mode}}, mode)
+     for mode in (MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE)],
+    indirect=["target_control"], ids=["repair", "disable"],
+)
+async def test_invalid_restored_bounds_hold_intent_and_suppress_active_writes(target_control, mode):
+    control = target_control
+    assert control.numbers["min_soc"].native_value == 55
+    assert control.numbers["target_soc"].native_value == 50
+    assert control.switch.is_on
+    assert_status(control, "invalid_bounds")
+    await control.clock.advance(10)
+    assert control.mode.current_option == mode
+    assert_control(control, ACTION_IDLE, 0)
+    assert all(value == 0 for value in writes(control.coord))
+
+    if mode == MODE_FORCE_CHARGE:
+        await control.numbers["target_soc"].async_set_native_value(57)
+        await settle(control)
+        assert control.switch.is_on
+        assert_status(control, "ready")
+        assert_control(control, ACTION_CHARGE, 3000)
+    else:
+        await control.switch.async_turn_off()
+        await settle(control)
+        assert_status(control, "disabled")
+        assert_control(control, ACTION_DISCHARGE, -3000)
+
+
+@pytest.mark.parametrize("target_control", [{"soc": 40}], indirect=True)
+async def test_grid_import_cannot_be_used_as_solar_surplus_at_reserve(target_control):
+    control = target_control
+    await control.numbers["pv_charge_share"].async_set_native_value(25)
+    await control.switch.async_turn_on()
+    control.report(2000)
+    control.coord.update_entity_references({**control.entry.data, CONF_SOLAR_SURPLUS_ENTITY: GRID})
+    await control.mode.async_select_option(MODE_MANUAL)
+    control.coord.set_hour_action(BASE.hour, ACTION_PV_CHARGE, BASE.date().isoformat())
+    await settle(control)
+
+    assert control.coord.data.target_setpoint == 0
+    assert float(control.states[RAM].state) == 0
+    assert all(value == 0 for value in writes(control.coord))
+
+
+async def test_future_grid_report_cannot_authorize_charging(target_control):
+    control = target_control
+    control.states[GRID].last_reported = BASE + timedelta(seconds=30)
+    await control.switch.async_turn_on()
+    await control.mode.async_select_option(MODE_FORCE_CHARGE)
+    await settle(control)
+    assert control.switch.extra_state_attributes["status"] != "ready"
+    assert_control(control, ACTION_IDLE, 0)
+    assert all(value == 0 for value in writes(control.coord))
+
+    control.report(600)
+    await settle(control)
+    assert_status(control, "ready")
+    assert_control(control, ACTION_CHARGE, 3000)
+
+
+@pytest.mark.parametrize("target_control", [{
+    "entities": {CONF_BATTERY_POWER_ENTITY: BATTERY},
+}], indirect=True)
+async def test_discharge_feedback_can_continue_without_grid_meter_and_cannot_import(target_control):
+    control = target_control
+    feedback = VictronCCSwitch(control.coord, control.entry, next(
+        desc for desc in SWITCHES if desc.key == "battery_power_control_enabled"
+    ))
+    feedback.async_write_ha_state = MagicMock()
+    control.report(-2500, source=BATTERY)
+    await feedback.async_turn_on()
+    await control.switch.async_turn_on()
+    await control.mode.async_select_option(MODE_MANUAL)
+    control.coord.set_hour_action(BASE.hour, ACTION_DISCHARGE, BASE.date().isoformat())
+    await settle(control)
+    assert_control(control, ACTION_DISCHARGE, -3000)
+
+    await control.clock.advance(5)
+    control.report(None, notify=False)
+    control.report(-2, "kW", source=BATTERY, notify=False)
+    await control.clock.advance(5)
+    assert_status(control, "missing")
+    assert_control(control, ACTION_DISCHARGE, -4000)
+
+    await control.clock.advance(5)
+    control.report(-9, "kW", source=BATTERY, notify=False)
+    await control.clock.advance(5)
+    assert_status(control, "missing")
+    assert control.coord.data.target_setpoint <= 0
+    assert float(control.states[RAM].state) <= 0
+    assert all(value <= 0 for value in writes(control.coord))
