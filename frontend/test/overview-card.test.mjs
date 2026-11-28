@@ -187,17 +187,61 @@ test('Settings shows and saves the Peak Import Limit independently of Max Grid S
 });
 
 for (const [status, intervention, message] of [
-  ['ready', 'peak_trim', 'Reducing grid charging to shave an import peak.'],
-  ['ready', 'peak_discharge', 'Using the battery reserve to shave an import peak.'],
-  ['stale', 'solar_refill', 'Grid charging is paused. Check that sensor.meter is connected and sending fresh readings. Refilling the battery reserve with surplus solar.'],
+  ['ready', 'peak_trim', 'The controller requested less grid charging to shave an import peak.'],
+  ['ready', 'peak_discharge', 'The controller requested battery discharge to shave an import peak.'],
+  ['stale', 'solar_refill', 'Grid charging is paused. Check that sensor.meter is connected and sending fresh readings. The controller requested reserve refill from surplus solar.'],
 ]) test(`Target SOC Mode reports ${intervention} in Settings`, () => {
   const { card, templates, states, prefix } = setup();
   card.setConfig({ ...card.config, view: 'settings' });
   states[`switch.${prefix}_target_soc_mode`] = { state: 'on', attributes: {
     source_entity: 'sensor.meter', status, reserve_intervention: intervention,
+    peak_control_status: status === 'ready' ? 'available' : 'monitoring_only',
+    peak_control_reason: status === 'stale' ? 'grid_stale' : null,
+    peak_allowance_w: 2000,
   } };
-  card.render();
-  assert.ok(templates.some(node => node.strings.join('').includes('role="status"') && node.values.includes(message)));
+  const rendered = card.render();
+  assert.ok(templates.some(node => node.strings.join('').includes('role="status"')
+    && node.values.some(value => typeof value === 'string' && value.includes(message))));
+  if (status === 'stale') {
+    assert.match(rendered, /monitoring-only mode\. Peak shaving needs a fresh whole-site Grid Power reading/);
+    assert.doesNotMatch(rendered, /Current quarter import allowance/);
+  }
+});
+
+for (const [reason, detail] of [
+  ['battery_missing', /Select a distinct signed Battery Power sensor/],
+  ['battery_invalid', /reports numeric W or kW, positive for charging and negative for discharging/],
+  ['battery_stale', /Battery Power sensor is sending fresh readings/],
+  ['shared_source', /Select a distinct signed Battery Power sensor/],
+  ['unpaired_reports', /readings that align in time/],
+  ['allowance_unavailable', /Waiting for a quarter-hour import allowance/],
+]) test(`Target SOC Mode explains monitoring-only status for ${reason}`, () => {
+  const { card, states, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  const attrs = {
+    source_entity: 'sensor.meter', status: 'ready', reserve_intervention: 'peak_discharge',
+    peak_control_status: 'monitoring_only', peak_control_reason: reason,
+    peak_allowance_w: reason === 'allowance_unavailable' ? null : 0,
+  };
+  states[`switch.${prefix}_target_soc_mode`] = { state: 'on', attributes: attrs };
+  const rendered = card.render();
+  assert.match(rendered, /Peak shaving is in monitoring-only mode/);
+  assert.match(rendered, detail);
+  assert.doesNotMatch(rendered, /requested battery discharge/);
+  assert.equal(rendered.includes('Current quarter import allowance: 0 W.'), attrs.peak_allowance_w === 0);
+});
+
+test('Target SOC Mode reports eligibility separately from an intervention', () => {
+  const { card, states, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  states[`switch.${prefix}_target_soc_mode`] = { state: 'on', attributes: {
+    source_entity: 'sensor.meter', status: 'ready', reserve_intervention: 'none',
+    peak_control_status: 'available', peak_allowance_w: 900.25,
+  } };
+  const rendered = card.render();
+  assert.match(rendered, /Peak shaving is available/);
+  assert.match(rendered, /Current quarter import allowance: .* W\./);
+  assert.doesNotMatch(rendered, /monitoring-only|requested battery discharge|requested less grid charging/);
 });
 
 test('directional price labels show signed ct/kWh and unavailable rates', () => {

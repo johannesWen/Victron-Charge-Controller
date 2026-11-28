@@ -153,6 +153,8 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
                 "status": self.coordinator.target_soc_status,
                 "reserve_intervention": data.reserve_intervention if data else "none",
                 "peak_allowance_w": data.peak_allowance_w if data else None,
+                "peak_control_status": data.peak_control_status if data else "disabled",
+                "peak_control_reason": data.peak_control_reason if data else None,
                 "soc_settings": {
                     key: getattr(self.coordinator, key) for key in self.coordinator.confirmed_soc_settings
                 } if self.is_on else None,

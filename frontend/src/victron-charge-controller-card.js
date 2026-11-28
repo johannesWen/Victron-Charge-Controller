@@ -274,6 +274,7 @@ const SETTINGS_HELP = {
   ],
   peak_import_limit: [
     'Sets the best-effort average grid import limit for each fixed 15-minute interval in Target SOC Mode. Set 0 W to disable peak shaving.',
+    'Grid Power readings alone can track the import allowance. Active shaving also needs a distinct Battery Power sensor reporting fresh W or kW, with positive charging and negative discharging. The Battery Power Control switch can stay off.',
     'Example: 4000 W allows 1 kWh of grid import per quarter hour. If a peak would exceed that budget, the controller can reduce grid charging or use the battery reserve within its operating limits.',
   ],
   cheapest_hours_auto_charge: [
@@ -1214,7 +1215,8 @@ class VictronChargeControllerCard extends LitElement {
   _renderTargetSocMode() {
     const state = this._state('switch', 'target_soc_mode');
     if (!state) return nothing;
-    const { source_entity: source, status, reserve_intervention: intervention } = state.attributes ?? {};
+    const attrs = state.attributes ?? {};
+    const { source_entity: source, status, reserve_intervention: intervention } = attrs;
     const on = state.state === 'on';
     const available = on || state.state === 'off';
     const disabled = !available || (!on && !source);
@@ -1225,22 +1227,49 @@ class VictronChargeControllerCard extends LitElement {
       invalid: `Check that ${source} is available and reports a numeric power reading in W or kW.`,
       stale: `Check that ${source} is connected and sending fresh readings.`,
     })[status];
-    const active = on ? ({
-      solar_refill: 'Refilling the battery reserve with surplus solar.',
-      peak_trim: 'Reducing grid charging to shave an import peak.',
-      peak_discharge: 'Using the battery reserve to shave an import peak.',
+    const peakStatus = attrs.peak_control_status;
+    const peakAction = status === 'ready' && (peakStatus == null || peakStatus === 'available') ? ({
+      peak_trim: 'The controller requested less grid charging to shave an import peak.',
+      peak_discharge: 'The controller requested battery discharge to shave an import peak.',
     })[intervention] : '';
+    const solarAction = intervention === 'solar_refill' ? 'The controller requested reserve refill from surplus solar.' : '';
     const message = !available
       ? `Target SOC Mode switch is unavailable.${source ? '' : ` If setup is incomplete, select ${meterSelection}.`}`
       : on && status === 'invalid_bounds'
         ? 'Active control is paused. In Settings → Battery Limits, set Target SOC again to a value above Min SOC and below Max SOC, even if the displayed target already looks valid. Adjust Min SOC or Max SOC if needed, or turn off Target SOC Mode.'
-      : on && meterIssue ? `Grid charging is paused. ${meterIssue}${active ? ` ${active}` : ''}`
-      : on && status === 'ready' ? active || 'Grid power readings are available.'
+      : on && meterIssue ? `Grid charging is paused. ${meterIssue}`
+      : on && status === 'ready' ? 'Grid power readings are available.'
       : !on && !source ? configure : '';
+    const details = on && status !== 'invalid_bounds'
+      ? [message, solarAction, this._peakControlMessage(attrs, peakAction)].filter(Boolean).join(' ')
+      : message;
     return html`
       ${this._renderToggle('Target SOC Mode', 'target_soc_mode', disabled, disabled ? message : '')}
-      ${message ? html`<div class="forecast-status" role="status">${message}</div>` : nothing}
+      ${details ? html`<div class="forecast-status" role="status">${details}</div>` : nothing}
     `;
+  }
+
+  _peakControlMessage(attrs, action) {
+    const { status, peak_control_status: peakStatus, peak_control_reason: reason, peak_allowance_w: allowance } = attrs;
+    const batterySetup = 'Select a distinct signed Battery Power sensor in Victron Charge Control → Configure.';
+    const monitoringReason = {
+      grid_missing: 'Peak shaving needs a whole-site Grid Power reading.',
+      grid_invalid: 'Peak shaving needs a valid whole-site Grid Power reading.',
+      grid_stale: 'Peak shaving needs a fresh whole-site Grid Power reading.',
+      allowance_unavailable: 'Waiting for a quarter-hour import allowance.',
+      battery_missing: batterySetup,
+      battery_invalid: 'Check that the Battery Power sensor reports numeric W or kW, positive for charging and negative for discharging.',
+      battery_stale: 'Check that the Battery Power sensor is sending fresh readings.',
+      shared_source: batterySetup,
+      unpaired_reports: 'Waiting for recent Grid Power and Battery Power readings that align in time.',
+    }[reason];
+    const peakMessage = peakStatus === 'monitoring_only'
+      ? `Peak shaving is in monitoring-only mode. ${monitoringReason ?? 'Waiting for valid meter readings.'}`
+      : action || (peakStatus === 'available' && status === 'ready' ? 'Peak shaving is available.' : '');
+    const budget = status === 'ready' && peakStatus !== 'disabled' && Number.isFinite(allowance)
+      ? `Current quarter import allowance: ${allowance.toLocaleString(undefined, { maximumFractionDigits: 1 })} W.`
+      : '';
+    return [peakMessage, budget].filter(Boolean).join(' ');
   }
 
   _renderBatteryPowerControl(showDisableDischarge = true) {

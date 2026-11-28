@@ -698,10 +698,24 @@ class TestVictronCCSwitch:
         coordinator.data = None
         assert switch.extra_state_attributes["reserve_intervention"] == "none"
         assert switch.extra_state_attributes["peak_allowance_w"] is None
+        assert switch.extra_state_attributes["peak_control_status"] == "disabled"
+        assert switch.extra_state_attributes["peak_control_reason"] is None
 
-        coordinator.data = SimpleNamespace(reserve_intervention="peak_trim", peak_allowance_w=8000.0)
-        assert switch.extra_state_attributes["reserve_intervention"] == "peak_trim"
+        coordinator.data = SimpleNamespace(
+            reserve_intervention="none", peak_allowance_w=8000.0,
+            peak_control_status="monitoring_only", peak_control_reason="battery_missing",
+        )
+        assert switch.extra_state_attributes["reserve_intervention"] == "none"
         assert switch.extra_state_attributes["peak_allowance_w"] == 8000.0
+        assert switch.extra_state_attributes["peak_control_status"] == "monitoring_only"
+        assert switch.extra_state_attributes["peak_control_reason"] == "battery_missing"
+
+        coordinator.data.reserve_intervention = "peak_trim"
+        coordinator.data.peak_control_status = "available"
+        coordinator.data.peak_control_reason = None
+        assert switch.extra_state_attributes["reserve_intervention"] == "peak_trim"
+        assert switch.extra_state_attributes["peak_control_status"] == "available"
+        assert switch.extra_state_attributes["peak_control_reason"] is None
 
     def test_is_on(self, coordinator):
         entry = MockConfigEntry()
