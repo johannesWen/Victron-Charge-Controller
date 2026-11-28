@@ -56,6 +56,7 @@ for (const [state, status, source, disabled, message] of [
   ['on', 'missing', 'sensor.meter', false, 'Check that sensor.meter exists'],
   ['on', 'invalid', 'sensor.meter', false, 'reports a numeric power reading in W or kW'],
   ['on', 'stale', 'sensor.meter', false, 'sending fresh readings'],
+  ['on', 'invalid_bounds', undefined, false, 'Active control is paused. In Settings → Battery Limits, set Target SOC above Min SOC and below Max SOC, or turn off Target SOC Mode.'],
   ['unavailable', undefined, undefined, true, 'Target SOC Mode switch is unavailable. If setup is incomplete, select a whole-site Grid Power sensor in Victron Charge Control → Configure.'],
   ['unavailable', 'stale', 'sensor.meter', true, 'Target SOC Mode switch is unavailable'],
 ]) test(`Target SOC Mode handles ${state}/${status} with ${source ?? 'no meter'}`, () => {
@@ -74,15 +75,61 @@ for (const [state, status, source, disabled, message] of [
       && node.values.some(value => typeof value === 'string' && value.includes(message)));
     assert.ok(statusLine, message);
   }
-  assert.equal(rendered.includes('Grid charging is paused.'), state === 'on' && status !== 'ready');
+  assert.equal(rendered.includes('Grid charging is paused.'), state === 'on' && ['missing', 'invalid', 'stale'].includes(status));
   assert.equal(calls.length, 0);
-  binding(toggle, '@change')();
+  binding(toggle, '@change')({ currentTarget: { checked: state !== 'on' } });
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), disabled ? [] : [[
     'switch', state === 'on' ? 'turn_off' : 'turn_on', { entity_id: entityId },
   ]]);
 });
 
-test('Settings Target SOC uses live number limits and commits through the shared slider handler', () => {
+test('A rejected Target SOC Mode enable restores the unchecked switch and shows the service error', async () => {
+  const { card, templates, states, prefix } = setup();
+  states[`switch.${prefix}_target_soc_mode`] = { state: 'off', attributes: {
+    source_entity: 'sensor.meter', status: 'disabled',
+  } };
+  card.hass.callService = () => Promise.reject(new Error('Invalid SOC bounds'));
+  card.render();
+  const toggle = templates.find(node => node.strings.join('').includes('class="control-row toggle-row"')
+    && node.values.includes('Target SOC Mode'));
+  const control = { checked: true };
+  binding(toggle, '@change')({ currentTarget: control });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(control.checked, false);
+  const rendered = card.render();
+  clearTimeout(card._serviceErrorBannerTimer);
+  assert.match(rendered, /role="alert"[\s\S]*Service call failed: Invalid SOC bounds/);
+});
+
+for (const [label, key, initial, submitted, latest] of [
+  ['Min SOC', 'min_soc', '20', '60', '25'],
+  ['Target SOC', 'target_soc', '50', '95', '50'],
+  ['Max SOC', 'max_soc', '90', '40', '85'],
+]) test(`A rejected ${label} edit restores the latest Home Assistant value`, async () => {
+  const { card, templates, states, prefix } = setup();
+  const entityId = `number.${prefix}_${key}`;
+  states[entityId] = { state: initial, attributes: {} };
+  card.hass.callService = () => Promise.reject(new Error('Invalid SOC bounds'));
+  card.setConfig({ ...card.config, view: 'settings' });
+  card.render();
+  const slider = templates.find(node => node.strings.join('').includes('class="control-row slider-row"')
+    && binding(node, 'aria-label') === label);
+  const input = {
+    value: submitted,
+    dataset: { lockedValue: initial },
+    parentElement: { querySelector: () => ({ style: {} }) },
+    classList: { remove() {} },
+  };
+  card._sliderUnlocked.add(input);
+  binding(slider, '@change')({ target: input });
+  states[entityId].state = latest;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(input.value, latest);
+  assert.equal(input.dataset.lockedValue, latest);
+  assert.equal(card._lastServiceError.message, 'Invalid SOC bounds');
+});
+
+test('Settings Target SOC uses live number limits and commits through the shared slider handler', async () => {
   const { card, templates, calls, states, prefix } = setup();
   const entityId = `number.${prefix}_target_soc_2`;
   states[`switch.${prefix}_target_soc_mode`] = { state: 'on', attributes: {
@@ -105,6 +152,8 @@ test('Settings Target SOC uses live number limits and commits through the shared
   card._sliderUnlocked.add(input);
   binding(slider, '@change')({ target: input });
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['number', 'set_value', { entity_id: entityId, value: 55 }]]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(input.value, '55');
   states[entityId].state = 'unavailable';
   assert.doesNotMatch(card.render(), /aria-label=Target SOC min=/);
 });

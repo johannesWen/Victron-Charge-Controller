@@ -737,13 +737,13 @@ class VictronChargeControllerCard extends LitElement {
     }, onFail);
   }
 
-  _toggleSwitch(key) {
+  _toggleSwitch(key, onFail) {
     const state = this._val('switch', key);
     if (state !== 'on' && state !== 'off') return;
     const on = state === 'on';
     this._callService('switch', on ? 'turn_off' : 'turn_on', {
       entity_id: this._eid('switch', key),
-    });
+    }, onFail);
   }
 
   _selectMode(mode) {
@@ -1178,7 +1178,13 @@ class VictronChargeControllerCard extends LitElement {
             aria-label=${label}
             .checked=${on}
             .disabled=${disabled}
-            @change=${() => { if (!disabled) this._toggleSwitch(switchKey); }}
+            @change=${(event) => {
+              if (disabled) return;
+              const toggle = event.currentTarget;
+              this._toggleSwitch(switchKey, () => {
+                toggle.checked = this._val('switch', switchKey) === 'on';
+              });
+            }}
           ></ha-switch>
         </span>
       </div>`;
@@ -1217,6 +1223,8 @@ class VictronChargeControllerCard extends LitElement {
     })[status];
     const message = !available
       ? `Target SOC Mode switch is unavailable.${source ? '' : ` If setup is incomplete, select ${meterSelection}.`}`
+      : on && status === 'invalid_bounds'
+        ? 'Active control is paused. In Settings → Battery Limits, set Target SOC above Min SOC and below Max SOC, or turn off Target SOC Mode.'
       : on && meterIssue ? `Grid charging is paused. ${meterIssue}`
       : on && status === 'ready' ? 'Grid power readings are available.'
       : !on && !source ? configure : '';
@@ -1399,7 +1407,13 @@ class VictronChargeControllerCard extends LitElement {
     const disabled = input.disabled;
     // Commit if the slider was unlocked, then re-lock.
     if (this._sliderUnlocked.has(input)) {
-      if (!disabled) this._setNumber(numberKey, input.value);
+      const submitted = input.value;
+      if (!disabled) this._setNumber(numberKey, submitted, () => {
+        if (input.value === submitted && !this._sliderUnlocked.has(input)) {
+          input.value = this._val('number', numberKey);
+          input.dataset.lockedValue = input.value;
+        }
+      });
       this._sliderUnlocked.delete(input);
       input.classList.remove('unlocked');
     } else if (input.dataset.lockedValue !== undefined) {
