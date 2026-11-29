@@ -10,7 +10,7 @@ zero; unavailable, non-numeric, or nonfinite entity states are silently skipped.
 from __future__ import annotations
 
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from math import isfinite
 from typing import Any
 
@@ -30,7 +30,9 @@ def sample_solar_surplus(
     samples, or ``None`` if the deque is empty.
     """
     current_now = now if now is not None else _now()
-    cutoff = current_now - timedelta(minutes=SOLAR_WINDOW_MINUTES)
+    # Use elapsed minutes across local clock changes.
+    window_end = current_now.astimezone(UTC) if current_now.utcoffset() is not None else current_now
+    cutoff = window_end - timedelta(minutes=SOLAR_WINDOW_MINUTES)
     while samples and samples[0][0] < cutoff:
         samples.popleft()
 

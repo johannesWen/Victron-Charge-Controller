@@ -8,6 +8,7 @@ import asyncio
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -1333,6 +1334,24 @@ class TestSolarSurplus:
         just_after = now + timedelta(microseconds=1)
         assert sample_solar_surplus(mock_hass, entity_id, samples, just_after) is None
         assert not samples
+
+    @pytest.mark.parametrize(("sample_time", "now", "expected"), [
+        pytest.param(
+            datetime(2026, 10, 25, 2, 50), datetime(2026, 10, 25, 2, 10, fold=1),
+            None, id="fall-back-20-minutes",
+        ),
+        pytest.param(
+            datetime(2026, 3, 29, 1, 55), datetime(2026, 3, 29, 3, 5),
+            1200.0, id="spring-forward-10-minutes",
+        ),
+    ])
+    def test_window_uses_elapsed_time_across_dst(self, mock_hass, sample_time, now, expected):
+        zone = ZoneInfo("Europe/Berlin")
+        samples = deque([(sample_time.replace(tzinfo=zone), 1200.0)])
+        mock_hass.states.get.return_value = MockState("unavailable")
+
+        mean = sample_solar_surplus(mock_hass, "sensor.solar", samples, now.replace(tzinfo=zone))
+        assert mean == expected
 
     def test_negative_solar_clamped_to_zero(self, mock_hass):
         coord = VictronChargeControlCoordinator(
