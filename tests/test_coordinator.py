@@ -5,6 +5,7 @@ from __future__ import annotations
 from tests.slots import utc_slot, stored_slot
 
 import asyncio
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -40,6 +41,7 @@ from custom_components.victron_charge_control.coordinator import (
     VictronChargeControlCoordinator,
 )
 from custom_components.victron_charge_control.forecast import ForecastSnapshot
+from custom_components.victron_charge_control.solar import sample_solar_surplus
 
 from .conftest import (
     MOCK_CONFIG_DATA,
@@ -1308,6 +1310,29 @@ class TestSolarSurplus:
         coord.hass.states.get.return_value = MockState("not-a-number")
         coord._sample_solar_surplus()
         assert coord._solar_surplus_mean is None
+
+    @pytest.mark.parametrize(("entity_id", "reading"), [
+        (None, None),
+        ("sensor.solar", None),
+        ("sensor.solar", "unknown"),
+        ("sensor.solar", "unavailable"),
+        ("sensor.solar", "not-a-number"),
+        ("sensor.solar", "NaN"),
+        ("sensor.solar", "inf"),
+        ("sensor.solar", "-inf"),
+    ])
+    def test_invalid_readings_expire_only_old_samples(self, mock_hass, entity_id, reading):
+        now = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
+        cutoff = now - timedelta(minutes=15)
+        samples = deque([(cutoff - timedelta(microseconds=1), 600.0), (cutoff, 1200.0)])
+        mock_hass.states.get.return_value = MockState(reading) if reading is not None else None
+
+        assert sample_solar_surplus(mock_hass, entity_id, samples, now) == 1200.0
+        assert list(samples) == [(cutoff, 1200.0)]
+
+        just_after = now + timedelta(microseconds=1)
+        assert sample_solar_surplus(mock_hass, entity_id, samples, just_after) is None
+        assert not samples
 
     def test_negative_solar_clamped_to_zero(self, mock_hass):
         coord = VictronChargeControlCoordinator(
