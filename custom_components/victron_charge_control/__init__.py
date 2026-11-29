@@ -52,18 +52,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     return True
 
 
-async def _async_register_card(hass: HomeAssistant) -> None:
-    """Register and auto-load the bundled Lovelace card.
-
-    The card is built from ``frontend/`` at release time and shipped inside
-    the integration directory under ``static/``. HACS installs it together
-    with the Python code, so users do not need a separate Lovelace resource
-    entry. Registration is idempotent and only runs once per HA boot.
-    """
-    if hass.data[DOMAIN].get(CARD_REGISTERED_KEY):
-        return
-
-    card_path = Path(__file__).parent / "static" / CARD_FILE_NAME
+def _get_card_url(card_path: Path) -> str | None:
+    """Read the bundled card and derive its cache-busting URL in the executor."""
     if not card_path.is_file():
         _LOGGER.warning(
             "Bundled Lovelace card not found at %s; the card will not be "
@@ -71,7 +61,7 @@ async def _async_register_card(hass: HomeAssistant) -> None:
             "directory. The integration itself remains functional.",
             card_path,
         )
-        return
+        return None
 
     # Home Assistant serves static paths with a one-month ``Cache-Control:
     # public, max-age`` header and the card lives at a fixed, unversioned URL.
@@ -91,16 +81,33 @@ async def _async_register_card(hass: HomeAssistant) -> None:
     # the shipped file changes and keeps it stable otherwise. The static
     # path itself stays unversioned because aiohttp routes on the path
     # and ignores the query string.
-    card_url = CARD_URL_PATH
     try:
         digest = hashlib.sha256(card_path.read_bytes()).hexdigest()[:12]
-        card_url = f"{CARD_URL_PATH}?v={digest}"
+        return f"{CARD_URL_PATH}?v={digest}"
     except OSError:
         _LOGGER.debug(
             "Could not hash the bundled card for cache-busting; "
             "serving the card at its unversioned URL.",
             exc_info=True,
         )
+        return CARD_URL_PATH
+
+
+async def _async_register_card(hass: HomeAssistant) -> None:
+    """Register and auto-load the bundled Lovelace card.
+
+    The card is built from ``frontend/`` at release time and shipped inside
+    the integration directory under ``static/``. HACS installs it together
+    with the Python code, so users do not need a separate Lovelace resource
+    entry. Registration is idempotent and only runs once per HA boot.
+    """
+    if hass.data[DOMAIN].get(CARD_REGISTERED_KEY):
+        return
+
+    card_path = Path(__file__).parent / "static" / CARD_FILE_NAME
+    card_url = await hass.async_add_executor_job(_get_card_url, card_path)
+    if card_url is None:
+        return
 
     # The frontend integration populates the URL manager used by
     # ``add_extra_js_url``. If it is not loaded (e.g. a user disabled it),

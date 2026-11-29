@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
+import asyncio
+import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -38,9 +39,19 @@ def _patch_card_path(monkeypatch, *, is_file: bool, content: bytes = CARD_CONTEN
     so we wire the ``__truediv__`` chain to return a mock whose ``is_file()``
     behaves as requested and whose ``read_bytes()`` supplies hashable content.
     """
+    loop_thread = threading.get_ident()
+
+    def check_file():
+        assert threading.get_ident() != loop_thread
+        return is_file
+
+    def read_card():
+        assert threading.get_ident() != loop_thread
+        return content
+
     card_path = MagicMock()
-    card_path.is_file.return_value = is_file
-    card_path.read_bytes.return_value = content
+    card_path.is_file.side_effect = check_file
+    card_path.read_bytes.side_effect = read_card
 
     mock_path_cls = MagicMock()
     parent = mock_path_cls.return_value.parent
@@ -53,6 +64,10 @@ def _patch_card_path(monkeypatch, *, is_file: bool, content: bytes = CARD_CONTEN
 
 class TestAsyncRegisterCard:
     """Tests for ``_async_register_card``."""
+
+    @pytest.fixture(autouse=True)
+    def card_executor(self, mock_hass):
+        mock_hass.async_add_executor_job = asyncio.to_thread
 
     @pytest.mark.asyncio
     async def test_skips_when_already_registered(self, mock_hass, monkeypatch):
