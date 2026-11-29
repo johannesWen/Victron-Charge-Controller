@@ -22,7 +22,7 @@ from homeassistant.util import dt as dt_util
 from .const import DOMAIN
 from .coordinator import ChargeControlData, VictronChargeControlCoordinator
 from .forecast import SolcastForecastCoordinator
-from .epex import parse_epex_start_time
+from .epex import normalize_price_eur_per_kwh, parse_epex_start_time
 from .schedule import active_slot
 
 
@@ -484,7 +484,6 @@ class CurrentPriceSensor(VictronCCBaseSensor):
     """Sensor showing the current EPEX spot price."""
 
     _attr_translation_key = "current_price"
-    _attr_device_class = SensorDeviceClass.MONETARY
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_native_unit_of_measurement = "€/kWh"
     _attr_icon = "mdi:currency-eur"
@@ -501,12 +500,13 @@ class CurrentPriceSensor(VictronCCBaseSensor):
     def _handle_coordinator_update(self) -> None:
         data: ChargeControlData | None = self.coordinator.data
         if data is None:
-            self._attr_native_value = None
             self._attr_extra_state_attributes = {}
         else:
-            self._attr_native_value = data.current_price
             self._attr_extra_state_attributes = {
-                **data.epex_attributes,
+                **{
+                    key: value for key, value in data.epex_attributes.items()
+                    if key not in ("device_class", "state_class", "unit_of_measurement")
+                },
                 "import_price_eur_per_kwh": data.current_price_eur_per_kwh,
                 "export_price_eur_per_kwh": data.export_price_eur_per_kwh,
             }
@@ -515,7 +515,9 @@ class CurrentPriceSensor(VictronCCBaseSensor):
     @property
     def native_value(self) -> float | None:
         data = self.coordinator.data
-        return data.current_price if data else None
+        if data is None:
+            return None
+        return normalize_price_eur_per_kwh(data.current_price, data.epex_attributes)
 
 
 class ScheduleSensor(VictronCCBaseSensor):

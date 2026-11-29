@@ -147,6 +147,26 @@ def priced_actions(hass):
     return [p["action"] for p in hass.states.get(PLAN).attributes["plan"] if "price" in p]
 
 
+async def test_current_price_publishes_market_rate(start_hass, caplog):
+    async with start_hass(100, 20, "8") as (hass, coordinator):
+        assert not any(RATE in message and "state class" in message for message in caplog.messages)
+        rate = hass.states.get(RATE)
+        assert float(rate.state) == 0.08
+        assert rate.attributes["unit_of_measurement"] == "€/kWh"
+        assert rate.attributes["state_class"] == "measurement"
+        assert "device_class" not in rate.attributes
+
+        hass.states.async_set("sensor.epex_spot", "-0.02", {
+            "unit_of_measurement": "€/kWh", "device_class": "monetary", "state_class": "total",
+        })
+        await coordinator.async_refresh()
+        rate = hass.states.get(RATE)
+        assert float(rate.state) == -0.02
+        assert rate.attributes["unit_of_measurement"] == "€/kWh"
+        assert rate.attributes["state_class"] == "measurement"
+        assert "device_class" not in rate.attributes
+
+
 async def test_same_market_input_values_import_and_export_independently(start_hass):
     pricing = {"import_price_formula": "(price + 10 + 2) * 1.21"}
     async with start_hass(100, 20, "8", pricing=pricing) as (hass, coordinator):
