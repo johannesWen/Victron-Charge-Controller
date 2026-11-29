@@ -13,7 +13,7 @@ import math
 from typing import Any
 
 from homeassistant.exceptions import HomeAssistantError
-from .const import ACTION_IDLE, DEFAULT_DEADBAND, MODE_OFF
+from .const import ACTION_IDLE, MODE_OFF
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -189,12 +189,10 @@ async def apply_grid_feed_in(
     try:
         current_val = float(state.state)
     except (ValueError, TypeError):
-        current_val = 0.0
+        current_val = math.nan
 
-    if (
-        last_applied_feed_in is not None
-        and abs(target_feed_in - current_val) <= DEFAULT_DEADBAND
-    ):
+    # The GX limit is exact: -1 means unlimited, while 0 disables export.
+    if last_applied_feed_in is not None and current_val == target_feed_in:
         return is_reduced, target_feed_in, last_applied_feed_in
 
     await hass.services.async_call(
