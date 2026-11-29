@@ -160,6 +160,7 @@ _LOGGER = logging.getLogger(__name__)
 SOC_SETTINGS = ("min_soc", "target_soc", "max_soc")
 METER_MAX_AGE = timedelta(seconds=120)
 PAIR_HOLD = timedelta(seconds=2 * RAM_REFRESH_SECONDS)
+GRID_TARGET_TOLERANCE_W = 10
 
 type _TariffSaveRequest = tuple[Mapping[str, Any], dict[str, list[str]] | None]
 
@@ -315,7 +316,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._solar_revised_at: datetime | None = None
         self._net_demand: float | None = None
         self._ram_changed_at: datetime | None = None
-        self._ramp_grid: tuple[datetime, float] | None = None
+        self._ramp_grid: tuple[datetime, float, float | None] | None = None
+        self._zero_battery_reports: tuple[datetime, ...] = ()
         self._reserve_grid_target: float | None = None
         self._peak_control_status = "disabled"
         self._peak_control_reason: str | None = None
@@ -1087,6 +1089,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._pair_wait_since = None
             self._ram_changed_at = None
             self._ramp_grid = None
+            self._zero_battery_reports = ()
             if self._ac_grid_setpoint_entity != data[CONF_AC_GRID_SETPOINT_ENTITY]:
                 self._last_applied_setpoint = None
                 self._applied_intervention = "none"
@@ -2319,6 +2322,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     def _record_reserve_power(self, entity: str, state: Any) -> tuple[str, float | None]:
         status, watts = self._fresh_power(state)
+        if entity == self.battery_power_entity and watts != 0:
+            self._zero_battery_reports = ()
         previous = self._reserve_report_times.get(entity)
         invalid = self._reserve_invalid_times.get(entity)
         independent_solar = entity == self.solar_surplus_entity and entity not in (
@@ -2372,7 +2377,21 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._solar_report = state.last_reported, watts
         self._reserve_invalid_times.pop(entity, None)
         self._reserve_report_times[entity] = state.last_reported
+        if entity == self.battery_power_entity and watts == 0 and state.last_reported != previous:
+            self._zero_battery_reports = (*self._zero_battery_reports[-1:], state.last_reported)
         return "ready", watts
+
+    def _idle_battery_brackets_grid(self, grid_at: datetime) -> bool:
+        """At Min SOC the ESS can leave the grid above a zero Idle command."""
+        if len(self._zero_battery_reports) != 2 or self._last_applied_setpoint != 0:
+            return False
+        before, after = self._zero_battery_reports
+        soc = self._get_battery_soc()
+        return (
+            self._ram_changed_at is not None and self._ram_changed_at < before < grid_at < after
+            and (after - before).total_seconds() <= self.pair_window_seconds
+            and soc is not None and soc <= self.min_soc and self._reserve_window() == ACTION_IDLE
+        )
 
     def _paired_site_demand(self) -> tuple[str | None, float | None]:
         """Infer net site demand from simultaneous signed grid and battery powers."""
@@ -2396,13 +2415,24 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         )
         if self._ramp_grid and grid_at > self._ramp_grid[0]:
             # A staggered pair during an ESS ramp mixes two different battery flows.
-            prior_at, prior_w = self._ramp_grid
-            settled = (
-                self._ram_changed_at < prior_at <= min(times) and abs(grid_w - prior_w) <= 1
+            prior_at, prior_w, earlier_w = self._ramp_grid
+            target = self._last_applied_setpoint
+            recent = (
+                self._ram_changed_at < prior_at and (grid_at - prior_at).total_seconds() <= self.pair_window_seconds
             )
-            self._ramp_grid = None if settled else (grid_at, grid_w)
+            # Allow meter noise around the command once grid motion reverses.
+            # Two close readings alone can still belong to a slow one-way ramp.
+            noisy_plateau = (
+                recent and target is not None and earlier_w is not None
+                and (earlier_w < prior_w > grid_w or earlier_w > prior_w < grid_w)
+                and all(abs(w - target) <= GRID_TARGET_TOLERANCE_W for w in (earlier_w, prior_w, grid_w))
+            )
+            settled = (
+                self._ram_changed_at < prior_at <= min(times) and (abs(grid_w - prior_w) <= 1 or noisy_plateau)
+            )
+            self._ramp_grid = None if settled else (grid_at, grid_w, prior_w if recent else None)
         unresolved = grid_at != battery_at and (
-            self._ramp_grid is not None
+            self._ramp_grid is not None and not (grid_w > 0 and self._idle_battery_brackets_grid(grid_at))
             or self._ram_changed_at is not None and min(times) <= self._ram_changed_at < max(times)
         )
         if not fresh_pair or skew.total_seconds() > self.pair_window_seconds or unresolved:
@@ -2663,7 +2693,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 self._ram_changed_at = dt_util.utcnow()
                 _, measured = self._reserve_power(self.grid_power_entity)
                 self._ramp_grid = (
-                    (self._ram_changed_at, measured)
+                    (self._ram_changed_at, measured, None)
                     if measured is not None and abs(measured - target_setpoint) > 1 else None
                 )
             if battery_generation == self._battery_generation:

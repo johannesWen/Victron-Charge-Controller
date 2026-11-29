@@ -238,6 +238,87 @@ async def test_staggered_reports_during_slow_regulation_do_not_overdischarge(tar
     assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
 
 
+@pytest.mark.parametrize("target_control", [THIRTY_SECOND_CONFIG], indirect=True)
+@pytest.mark.parametrize("earlier", [BATTERY, GRID])
+async def test_staggered_noisy_grid_settles_at_peak_target(target_control, earlier):
+    control = target_control
+    await start_midquarter(control)
+    control.coord.hass.services.async_call.reset_mock()
+    for i in range(12):
+        grid = 4000 + (6 if i % 2 == 0 else -6)
+        if earlier == BATTERY:
+            await control.clock.advance(1)
+            control.report(grid - 6000, source=BATTERY)
+            await settle(control)
+            await meter(control, 2, grid)
+        else:
+            await meter(control, 1, grid)
+            await control.clock.advance(2)
+            control.report(grid - 6000, source=BATTERY)
+            await settle(control)
+        assert_peak_status(control, "available")
+        assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+    assert all(value == 4000 for value in writes(control.coord))
+
+
+@pytest.mark.parametrize("target_control", [THIRTY_SECOND_CONFIG], indirect=True)
+async def test_slow_one_way_ramp_through_target_tolerance_keeps_discharge_limit(target_control):
+    control = target_control
+    control.coord.discharge_power = 500
+    await control.clock.advance(180)
+    control.report(5500, notify=False)
+    control.report(500, source=BATTERY, notify=False)
+    await start(control)
+    assert_command(control, 4500)
+    control.coord.hass.services.async_call.reset_mock()
+
+    # Constant 5 kW demand. Even the three readings within 10 W of the command
+    # are still descending. Mixing them with the earlier battery flow would
+    # request more than 500 W of discharge.
+    for grid, battery in [(4700, 300), (4694, -302), (4508, -400), (4505, -493), (4502, -496)]:
+        await control.clock.advance(1)
+        control.report(battery, source=BATTERY)
+        await settle(control)
+        await meter(control, 1, grid)
+        assert_command(control, 4500, ACTION_DISCHARGE, "peak_discharge")
+    assert all(value >= 4500 for value in writes(control.coord))
+
+    await sample_pair(control, 1, 4500, -500)
+    assert_peak_status(control, "available")
+    assert_command(control, 4500, ACTION_DISCHARGE, "peak_discharge")
+
+
+@pytest.mark.parametrize("target_control", [{**THIRTY_SECOND_CONFIG, "soc": 20}], indirect=True)
+async def test_min_soc_recovers_when_idle_battery_brackets_noisy_import(target_control):
+    control = target_control
+    control.coord.max_grid_setpoint = 10000
+    await start_midquarter(control)
+    for grid in (6006, 5994, 6006, 5994, 6006):
+        await meter(control, 3, grid)
+    assert_peak_status(control, "monitoring_only", "unpaired_reports")
+    assert_command(control, 0, ACTION_IDLE, "none")
+
+    # At Min SOC discharging is blocked, so the grid cannot reach zero. A
+    # single fresh zero or a zero superseded by battery flow cannot recover.
+    for battery, grid in [(0, 5994), (100, 6006), (0, 5994)]:
+        await control.clock.advance(1)
+        control.report(battery, source=BATTERY)
+        await settle(control)
+        await meter(control, 2, grid)
+        assert_peak_status(control, "monitoring_only", "unpaired_reports")
+        assert_command(control, 0)
+
+    for grid in (6006, 5994, 6006, 5994, 6006):
+        bracketed_import = float(control.states[GRID].state)
+        await control.clock.advance(1)
+        control.report(0, source=BATTERY)
+        await settle(control)
+        assert_peak_status(control, "available")
+        assert_command(control, bracketed_import, ACTION_IDLE, "none")
+        await meter(control, 2, grid)
+        assert_peak_status(control, "available")
+
+
 @pytest.mark.parametrize("target_control", [{**BATTERY_CONFIG, "soc": 20}], indirect=True)
 async def test_staggered_reports_do_not_pulse_zero_ram_at_min_soc(target_control):
     control = target_control
