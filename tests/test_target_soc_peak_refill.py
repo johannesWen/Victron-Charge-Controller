@@ -239,13 +239,14 @@ async def test_staggered_reports_during_slow_regulation_do_not_overdischarge(tar
 
 
 @pytest.mark.parametrize("target_control", [THIRTY_SECOND_CONFIG], indirect=True)
-@pytest.mark.parametrize("earlier", [BATTERY, GRID])
-async def test_staggered_noisy_grid_settles_at_peak_target(target_control, earlier):
+@pytest.mark.parametrize(("earlier", "offset"), [(BATTERY, 0), (GRID, 0), (BATTERY, 5)])
+async def test_staggered_noisy_grid_settles_at_peak_target(target_control, earlier, offset):
     control = target_control
     await start_midquarter(control)
     control.coord.hass.services.async_call.reset_mock()
     for i in range(12):
-        grid = 4000 + (6 if i % 2 == 0 else -6)
+        noise = 6 if offset == 0 else 3
+        grid = 4000 + offset + (noise if i % 2 == 0 else -noise)
         if earlier == BATTERY:
             await control.clock.advance(1)
             control.report(grid - 6000, source=BATTERY)
@@ -259,6 +260,11 @@ async def test_staggered_noisy_grid_settles_at_peak_target(target_control, earli
         assert_peak_status(control, "available")
         assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
     assert all(value == 4000 for value in writes(control.coord))
+    # A cached noisy pair only authorized shaving. Raising the allowance
+    # above its demand interval requires a new pair before Idle can use it.
+    control.coord.peak_import_limit = 7000
+    await settle(control)
+    assert_peak_status(control, "monitoring_only", "unpaired_reports")
 
 
 @pytest.mark.parametrize("target_control", [THIRTY_SECOND_CONFIG], indirect=True)
@@ -286,6 +292,118 @@ async def test_slow_one_way_ramp_through_target_tolerance_keeps_discharge_limit(
     await sample_pair(control, 1, 4500, -500)
     assert_peak_status(control, "available")
     assert_command(control, 4500, ACTION_DISCHARGE, "peak_discharge")
+
+
+@pytest.mark.parametrize("target_control", [THIRTY_SECOND_CONFIG], indirect=True)
+@pytest.mark.parametrize("steady_at_limit", [False, True], ids=["varying-battery", "steady-at-cap"])
+async def test_noisy_peak_at_discharge_limit_keeps_each_command_safe(target_control, steady_at_limit):
+    control = target_control
+    control.coord.discharge_power = 500
+    await control.clock.advance(180)
+    initial_grid = 5500 if steady_at_limit else 4200
+    control.report(initial_grid, notify=False)
+    control.report(initial_grid - 5000, source=BATTERY, notify=False)
+    await start(control)
+    assert_command(control, 4500)
+    control.coord.hass.services.async_call.reset_mock()
+
+    previous_grid = 4490
+    offsets = ([-6, 6] if steady_at_limit else [4, 6, -6]) + [6, -6] * 9
+    for index, offset in enumerate(offsets):
+        # The battery reading precedes the next grid report. Both meters
+        # measure the same 5 kW load while ESS tracks its current command.
+        grid = ram(control) + offset
+        await control.clock.advance(1)
+        battery = -500 if steady_at_limit and index < 2 else previous_grid - 5000
+        control.report(battery, source=BATTERY)
+        await settle(control)
+        await meter(control, 1, grid)
+        assert_peak_status(control, "available")
+        assert 4500 <= ram(control) <= 4530
+        previous_grid = grid
+    assert all(4500 <= value <= 4530 for value in writes(control.coord))
+
+
+@pytest.mark.parametrize("target_control", [THIRTY_SECOND_CONFIG], indirect=True)
+@pytest.mark.parametrize("action", [ACTION_IDLE, ACTION_CHARGE])
+async def test_inconclusive_noisy_pair_preserves_previous_command_during_hold(target_control, action):
+    control = target_control
+    control.coord.charge_power = 6000
+    await control.clock.advance(180)
+    control.report(4500, notify=False)
+    control.report(550, source=BATTERY, notify=False)
+    await start(control, action=action)
+    target = 3950 if action == ACTION_IDLE else 4000
+    assert_command(control, target)
+    for noise in (6, -6, 6, -6, 6):
+        await control.clock.advance(1)
+        control.report(target + noise - 3950, source=BATTERY)
+        await settle(control)
+        await meter(control, 1, target + noise)
+        assert_peak_status(control, "available")
+        assert_command(control, target)
+    await control.clock.advance(1)
+    await settle(control)
+    assert_peak_status(control, "monitoring_only", "unpaired_reports")
+
+
+@pytest.mark.parametrize(
+    ("target_control", "discharge_limit", "interval", "skew"),
+    [({**THIRTY_SECOND_CONFIG, "soc": 20}, 0, 5, 1), (THIRTY_SECOND_CONFIG, 3000, 6, 4)],
+    indirect=["target_control"], ids=["minimum-soc", "saturated-inverter"],
+)
+async def test_silent_limited_battery_recovers_with_grid_leading_refresh(
+    target_control, discharge_limit, interval, skew,
+):
+    control = target_control
+    control.coord.max_grid_setpoint = 10000
+    await start_midquarter(control)
+    await meter(control, 2, ess_flow(control, 6000, discharge_limit=discharge_limit)[0] + 6)
+    for i in range(1, 15):
+        await control.clock.advance(interval - skew)
+        if i >= 3:
+            # Repeated equal-value reports update last_reported silently. The
+            # next grid event sees a newer grid sample than the latest battery.
+            _, battery = ess_flow(control, 6000, discharge_limit=discharge_limit)
+            control.report(battery, source=BATTERY, notify=False)
+        await control.clock.advance(skew)
+        grid, _ = ess_flow(control, 6000, discharge_limit=discharge_limit)
+        await meter(control, 0, grid + (-6 if i % 2 else 6))
+        if i == 2:
+            assert_peak_status(control, "monitoring_only", "unpaired_reports")
+        if i >= 6:
+            assert_peak_status(control, "available")
+            if discharge_limit == 0:
+                assert ram(control) == pytest.approx(6000, abs=12)
+            else:
+                assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+
+
+@pytest.mark.parametrize("target_control", [{**THIRTY_SECOND_CONFIG, "soc": 20}], indirect=True)
+@pytest.mark.parametrize("problem", ["grid-outage", "old-battery", "over-window"])
+async def test_min_soc_ignores_invalid_battery_bracket(target_control, problem):
+    control = target_control
+    control.coord.max_grid_setpoint = 10000
+    await start_midquarter(control)
+    for grid in (6006, 5994, 6006, 5994, 6006):
+        await meter(control, 3, grid)
+    assert_command(control, 0)
+
+    await control.clock.advance(1)
+    first_zero = dt_util.utcnow()
+    control.report(0, source=BATTERY, notify=False)
+    await meter(control, 2, 5994)
+    if problem == "grid-outage":
+        control.report("unavailable")
+        await settle(control)
+    await control.clock.advance(31 if problem == "over-window" else 1)
+    control.report(
+        0, source=BATTERY, notify=False,
+        stamp=first_zero - timedelta(milliseconds=1) if problem == "old-battery" else None,
+    )
+    await meter(control, 1, 6006)
+    assert_peak_status(control, "monitoring_only", "unpaired_reports")
+    assert_command(control, 0)
 
 
 @pytest.mark.parametrize("target_control", [{**THIRTY_SECOND_CONFIG, "soc": 20}], indirect=True)

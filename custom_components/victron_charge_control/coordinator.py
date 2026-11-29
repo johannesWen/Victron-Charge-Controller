@@ -317,7 +317,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._net_demand: float | None = None
         self._ram_changed_at: datetime | None = None
         self._ramp_grid: tuple[datetime, float, float | None] | None = None
-        self._zero_battery_reports: tuple[datetime, ...] = ()
+        self._steady_battery: tuple[float, datetime, datetime] | None = None
+        self._pair_min_demand: float | None = None
         self._reserve_grid_target: float | None = None
         self._peak_control_status = "disabled"
         self._peak_control_reason: str | None = None
@@ -1089,7 +1090,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._pair_wait_since = None
             self._ram_changed_at = None
             self._ramp_grid = None
-            self._zero_battery_reports = ()
+            self._steady_battery = None
+            self._pair_min_demand = None
             if self._ac_grid_setpoint_entity != data[CONF_AC_GRID_SETPOINT_ENTITY]:
                 self._last_applied_setpoint = None
                 self._applied_intervention = "none"
@@ -2322,9 +2324,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     def _record_reserve_power(self, entity: str, state: Any) -> tuple[str, float | None]:
         status, watts = self._fresh_power(state)
-        if entity == self.battery_power_entity and watts != 0:
-            self._zero_battery_reports = ()
         previous = self._reserve_report_times.get(entity)
+        if entity == self.battery_power_entity and self._steady_battery and (
+            watts != self._steady_battery[0] or previous is not None and state.last_reported < previous
+        ):
+            self._steady_battery = None
         invalid = self._reserve_invalid_times.get(entity)
         independent_solar = entity == self.solar_surplus_entity and entity not in (
             self.grid_power_entity, self.battery_power_entity, self.grid_consumer_entity
@@ -2332,6 +2336,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if watts is None:
             if entity in (self.grid_power_entity, self.battery_power_entity):
                 self._pair_demand = None
+            if entity == self.grid_power_entity and self._ramp_grid:
+                # A pre-outage grid sample cannot be recovered by a later battery bracket.
+                self._ramp_grid = (self._ram_changed_at, self._ramp_grid[1], None)
             if status != "stale" and (previous is not None or state is not None):
                 now = dt_util.utcnow()
                 stamp = getattr(state, "last_reported", None)
@@ -2377,20 +2384,34 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._solar_report = state.last_reported, watts
         self._reserve_invalid_times.pop(entity, None)
         self._reserve_report_times[entity] = state.last_reported
-        if entity == self.battery_power_entity and watts == 0 and state.last_reported != previous:
-            self._zero_battery_reports = (*self._zero_battery_reports[-1:], state.last_reported)
+        if entity == self.battery_power_entity and state.last_reported != previous:
+            before = self._steady_battery[2] if self._steady_battery else state.last_reported
+            self._steady_battery = watts, before, state.last_reported
         return "ready", watts
 
-    def _idle_battery_brackets_grid(self, grid_at: datetime) -> bool:
-        """At Min SOC the ESS can leave the grid above a zero Idle command."""
-        if len(self._zero_battery_reports) != 2 or self._last_applied_setpoint != 0:
+    def _limited_battery_brackets_grid(self, grid_at: datetime, grid_w: float) -> bool:
+        """At Min SOC or the discharge limit, the grid can stay above its command."""
+        if self._steady_battery is None or self._ram_changed_at is None:
             return False
-        before, after = self._zero_battery_reports
-        soc = self._get_battery_soc()
-        return (
-            self._ram_changed_at is not None and self._ram_changed_at < before < grid_at < after
+        watts, before, after = self._steady_battery
+        if not (
+            self._ram_changed_at < before < grid_at < after
             and (after - before).total_seconds() <= self.pair_window_seconds
-            and soc is not None and soc <= self.min_soc and self._reserve_window() == ACTION_IDLE
+        ):
+            return False
+        soc = self._get_battery_soc()
+        return self._reserve_window() == ACTION_IDLE and soc is not None and (
+            watts == 0 and soc <= self.min_soc
+            or watts < 0 and watts == -self._peak_discharge_power()
+            and self._last_applied_setpoint is not None
+            and grid_w > self._last_applied_setpoint + 2 * GRID_TARGET_TOLERANCE_W
+        )
+
+    def _can_shave_demand_range(self, minimum: float, maximum: float) -> bool:
+        """The target must avoid charging at the low end and excessive discharge at the high end."""
+        return (
+            self._peak_allowance is not None and self._reserve_window() is not None
+            and max(self._peak_allowance, maximum - self._peak_discharge_power()) <= minimum
         )
 
     def _paired_site_demand(self) -> tuple[str | None, float | None]:
@@ -2407,33 +2428,64 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             return "unpaired_reports" if battery_status == "out_of_order" else f"battery_{battery_status}", None
         grid_at = self.hass.states.get(grid).last_reported
         battery_at = self.hass.states.get(battery).last_reported
-        times = (grid_at, battery_at)
         now = dt_util.utcnow()
+        target = self._last_applied_setpoint
+        latest_grid_w = grid_w
+        noisy_plateau = False
+        limited_battery = False
+        if self._ramp_grid and grid_at > self._ramp_grid[0]:
+            # A staggered pair during an ESS ramp mixes two different battery flows.
+            prior_at, prior_w, earlier_w = self._ramp_grid
+            recent = (
+                self._ram_changed_at < prior_at and (grid_at - prior_at).total_seconds() <= self.pair_window_seconds
+            )
+            # Recognize oscillation around the command or a reversal close to
+            # it. Two readings approaching from the same side can still ramp.
+            noisy_plateau = (
+                recent and target is not None
+                and prior_at <= battery_at <= grid_at
+                and max(abs(prior_w - target), abs(grid_w - target)) <= GRID_TARGET_TOLERANCE_W
+                and (
+                    min(grid_w, prior_w) <= target <= max(grid_w, prior_w)
+                    or earlier_w is not None and abs(earlier_w - target) <= GRID_TARGET_TOLERANCE_W
+                    and (earlier_w < prior_w > grid_w or earlier_w > prior_w < grid_w)
+                )
+            )
+            settled = (
+                self._ram_changed_at < prior_at <= min(grid_at, battery_at) and abs(grid_w - prior_w) <= 1
+            )
+            self._ramp_grid = None if settled else (grid_at, grid_w, prior_w if recent else None)
+            # Equal battery reports can be silent in HA. By the next refresh a
+            # newer grid sample can already have replaced the bracketed one.
+            if (
+                self._ramp_grid and recent and battery_at < grid_at and min(grid_w, prior_w) > 0
+                and now - prior_at <= METER_MAX_AGE
+                and abs(grid_w - prior_w) <= 2 * GRID_TARGET_TOLERANCE_W
+                and self._limited_battery_brackets_grid(prior_at, min(grid_w, prior_w))
+            ):
+                limited_battery = True
+                grid_at, grid_w = prior_at, prior_w
+        if self._ramp_grid and not limited_battery and grid_w > 0 and grid_at < battery_at:
+            limited_battery = self._limited_battery_brackets_grid(grid_at, grid_w)
+        times = (grid_at, battery_at)
         skew = abs(grid_at - battery_at)
         fresh_pair = self._pair_times is None or all(
             new > old for new, old in zip(times, self._pair_times, strict=True)
         )
-        if self._ramp_grid and grid_at > self._ramp_grid[0]:
-            # A staggered pair during an ESS ramp mixes two different battery flows.
-            prior_at, prior_w, earlier_w = self._ramp_grid
-            target = self._last_applied_setpoint
-            recent = (
-                self._ram_changed_at < prior_at and (grid_at - prior_at).total_seconds() <= self.pair_window_seconds
-            )
-            # Allow meter noise around the command once grid motion reverses.
-            # Two close readings alone can still belong to a slow one-way ramp.
-            noisy_plateau = (
-                recent and target is not None and earlier_w is not None
-                and (earlier_w < prior_w > grid_w or earlier_w > prior_w < grid_w)
-                and all(abs(w - target) <= GRID_TARGET_TOLERANCE_W for w in (earlier_w, prior_w, grid_w))
-            )
-            settled = (
-                self._ram_changed_at < prior_at <= min(times) and (abs(grid_w - prior_w) <= 1 or noisy_plateau)
-            )
-            self._ramp_grid = None if settled else (grid_at, grid_w, prior_w if recent else None)
+        # A noisy grid bracket only bounds demand. Use its high end for the
+        # discharge floor and its low end to prevent charging from the grid.
+        demand = grid_w - battery_w
+        minimum_demand = None
+        if limited_battery and battery_w < 0:
+            demand = max(grid_w, latest_grid_w) + GRID_TARGET_TOLERANCE_W - battery_w
+            minimum_demand = min(grid_w, latest_grid_w) - GRID_TARGET_TOLERANCE_W - battery_w
+        elif self._ramp_grid is not None and noisy_plateau and grid_at != battery_at and not limited_battery:
+            demand = target + GRID_TARGET_TOLERANCE_W - battery_w
+            minimum_demand = target - GRID_TARGET_TOLERANCE_W - battery_w
         unresolved = grid_at != battery_at and (
-            self._ramp_grid is not None and not (grid_w > 0 and self._idle_battery_brackets_grid(grid_at))
+            self._ramp_grid is not None and not (noisy_plateau or limited_battery)
             or self._ram_changed_at is not None and min(times) <= self._ram_changed_at < max(times)
+            or minimum_demand is not None and not self._can_shave_demand_range(minimum_demand, demand)
         )
         if not fresh_pair or skew.total_seconds() > self.pair_window_seconds or unresolved:
             if self._pair_demand is None or not self._pair_times:
@@ -2457,7 +2509,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             ):
                 return None, self._pair_demand
             return "unpaired_reports", None
-        demand = grid_w - battery_w
         if not math.isfinite(demand):
             return "unpaired_reports", None
         at, surplus = max(times), max(0.0, -demand)
@@ -2468,6 +2519,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 return "unpaired_reports", None
         self._verified_site_surplus = at, surplus
         self._pair_times, self._pair_demand = times, demand
+        self._pair_min_demand = minimum_demand
         self._pair_watts = grid_w, battery_w
         self._pair_wait_since = None
         return None, demand
@@ -2481,7 +2533,16 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if not self.target_soc_mode or self._decision_mode == MODE_OFF:
             self._recover_grid_after = None
             return
+        if self.peak_import_limit > 0:
+            self._peak_allowance = self._peak_budget.allowance(dt_util.now(), self.peak_import_limit)
         reason, self._net_demand = self._paired_site_demand()
+        # Every demand in the bracket must allow the requested peak discharge
+        # without grid charging, including when SOC or discharge limits change.
+        if (
+            self._net_demand is not None and self._pair_min_demand is not None
+            and not self._can_shave_demand_range(self._pair_min_demand, self._net_demand)
+        ):
+            reason, self._net_demand = "unpaired_reports", None
         solar = self.solar_surplus_entity
         if (
             self._net_demand is not None and self._net_demand < 0 and self._pair_times
@@ -2503,7 +2564,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if self.peak_import_limit <= 0:
             self._recover_grid_after = None
             return
-        self._peak_allowance = self._peak_budget.allowance(dt_util.now(), self.peak_import_limit)
         if self.target_soc_status != "ready":
             meter = self._peak_reports.get(self.grid_consumption_entity)
             if meter is not None and meter[0] is not None and meter[1] is not None:
@@ -2569,6 +2629,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             if demand > self._peak_allowance:
                 safe_min -= self._peak_discharge_power()
             safe_max = demand + charge
+            if self._pair_min_demand is not None:
+                safe_max = min(safe_max, self._pair_min_demand)
             # In Idle an export surplus may stay on site under ordinary ESS control.
             if (
                 not charging and demand < 0 and not self._charge_blocked_by_soc
@@ -2694,7 +2756,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 _, measured = self._reserve_power(self.grid_power_entity)
                 self._ramp_grid = (
                     (self._ram_changed_at, measured, None)
-                    if measured is not None and abs(measured - target_setpoint) > 1 else None
+                    if measured is not None and (abs(measured - target_setpoint) > 1 or self._pair_min_demand is not None)
+                    else None
                 )
             if battery_generation == self._battery_generation:
                 if battery_write:
@@ -3159,13 +3222,13 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._sample_grid_consumer()
         self._reserve_intervention = "none"
         self._reserve_grid_target = None
-        self._update_peak_state()
         if self.target_soc_mode and self._decision_mode != MODE_OFF:
             soc = self._get_battery_soc()
             if soc <= self.min_soc:
                 self._peak_min_soc_blocked = True
             elif soc > self.min_soc + self.soc_hysteresis:
                 self._peak_min_soc_blocked = False
+        self._update_peak_state()
         current_price_ct = self._get_current_price_ct()
         is_reduced = self._is_reduced_feed_in_mode(current_price_ct)
         live_action = self._determine_action()
