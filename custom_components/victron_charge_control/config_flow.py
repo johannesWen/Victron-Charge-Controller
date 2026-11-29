@@ -42,6 +42,7 @@ from .const import (
     TARIFF_FORMULAS,
 )
 from .tariffs import validated_formula
+from .writable_entities import writable_entity_conflicts
 
 REQUIRED_ENTITY_KEYS = (
     CONF_AC_GRID_SETPOINT_ENTITY,
@@ -153,12 +154,6 @@ def _validate_entities(hass: Any, user_input: dict[str, Any]) -> dict[str, str]:
         if state is None:
             errors[key] = "entity_not_found"
 
-    ram_entity = user_input.get(CONF_AC_GRID_SETPOINT_ENTITY, "")
-    if not isinstance(ram_entity, str) or not ram_entity.startswith("number."):
-        errors[CONF_AC_GRID_SETPOINT_ENTITY] = "number_required"
-    elif ram_entity == user_input.get(CONF_GRID_SETPOINT_ENTITY):
-        errors[CONF_AC_GRID_SETPOINT_ENTITY] = "distinct_setpoints"
-
     for key in OPTIONAL_ENTITY_KEYS:
         entity_id = user_input.get(key)
         if not entity_id:
@@ -180,15 +175,16 @@ def _validate_entities(hass: Any, user_input: dict[str, Any]) -> dict[str, str]:
         ):
             errors[CONF_BATTERY_POWER_ENTITY] = "battery_power_required"
 
+    errors.update(writable_entity_conflicts(user_input))
+    ram_entity = user_input.get(CONF_AC_GRID_SETPOINT_ENTITY, "")
+    if not isinstance(ram_entity, str) or not ram_entity.startswith("number."):
+        errors[CONF_AC_GRID_SETPOINT_ENTITY] = "number_required"
+
     discharge_entity = user_input.get(CONF_MAX_DISCHARGE_POWER_ENTITY)
-    if discharge_entity:
-        if not isinstance(discharge_entity, str) or not discharge_entity.startswith("number."):
-            errors[CONF_MAX_DISCHARGE_POWER_ENTITY] = "number_required"
-        elif discharge_entity in (
-            ram_entity, user_input.get(CONF_GRID_SETPOINT_ENTITY),
-            user_input.get(CONF_MAX_GRID_FEED_IN_ENTITY),
-        ):
-            errors[CONF_MAX_DISCHARGE_POWER_ENTITY] = "distinct_discharge_limit"
+    if discharge_entity and (
+        not isinstance(discharge_entity, str) or not discharge_entity.startswith("number.")
+    ):
+        errors[CONF_MAX_DISCHARGE_POWER_ENTITY] = "number_required"
 
     return errors
 

@@ -82,6 +82,7 @@
       "entity_not_found": "Entity not found. Make sure it exists.",
       "number_required": "Select a number entity.",
       "distinct_setpoints": "Select different entities for the permanent AC power setpoint and RAM AC grid setpoint.",
+      "distinct_feed_in_limit": "Select a Max Grid Feed-in number different from both grid setpoints.",
       "distinct_discharge_limit": "Select a maximum discharge power entity distinct from both grid setpoints and the grid feed-in limit.",
       "battery_power_required": "Select a power sensor with W or kW units and positive charging / negative discharging readings.",
       "invalid_price_formula": "Use price, finite numbers, +, -, *, / and parentheses (up to 128 characters). Check for division by zero.",
@@ -144,6 +145,7 @@
       "entity_not_found": "Entity not found. Make sure it exists.",
       "number_required": "Select a number entity.",
       "distinct_setpoints": "Select different entities for the permanent AC power setpoint and RAM AC grid setpoint.",
+      "distinct_feed_in_limit": "Select a Max Grid Feed-in number different from both grid setpoints.",
       "distinct_discharge_limit": "Select a maximum discharge power entity distinct from both grid setpoints and the grid feed-in limit.",
       "battery_power_required": "Select a power sensor with W or kW units and positive charging / negative discharging readings.",
       "invalid_power_limit": "Enter a finite whole number of watts, at least 1.",
@@ -342,6 +344,9 @@
     }
   },
   "exceptions": {
+    "writable_entity_conflict": {
+      "message": "Reconfigure this integration and select a separate number entity for each grid setpoint, Max Grid Feed-in, and maximum discharge power (if selected)."
+    },
     "ram_setpoint_required": {
       "message": "Reconfigure this integration and select a distinct AC grid setpoint (RAM) number entity. The existing AC power setpoint remains the permanent idle fallback. Schedules and settings are preserved."
     },
