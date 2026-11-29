@@ -323,7 +323,7 @@ async def test_legacy_fixed_input_migrates_before_first_delta(start_hass, restar
         assert er.async_get(hass).async_get(renamed).unique_id == unique_id
         assert float(hass.states.get(renamed).state) == -12
         assert hass.states.get(SELL).state == "price - 1"
-        assert entry.minor_version == 2
+        assert entry.minor_version == 3
         assert CONF_REPLAN_TARIFFS not in entry.data
         assert entry.options == {"use_solcast_forecast": False, "other": 42}
         assert _history(hass) == pytest.approx((0.10, 0.21, 3, 2))

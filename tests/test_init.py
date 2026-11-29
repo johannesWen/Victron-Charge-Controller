@@ -38,7 +38,7 @@ async def test_legacy_invalid_and_zero_rates_migrate_independently(mock_hass, mo
     assert await async_migrate_entry(mock_hass, mock_entry)
     mock_hass.config_entries.async_update_entry.assert_called_once_with(
         mock_entry, data={**MOCK_CONFIG_DATA, "export_price_formula": "0", CONF_REPLAN_TARIFFS: True},
-        options={"custom": 123}, minor_version=2,
+        options={"custom": 123}, minor_version=3,
     )
 
 

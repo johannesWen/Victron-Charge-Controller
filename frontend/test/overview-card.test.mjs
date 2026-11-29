@@ -214,9 +214,10 @@ for (const [reason, detail, pairWindow] of [
   ['battery_stale', /Battery Power sensor is sending fresh readings/],
   ['shared_source', /Select a distinct signed Battery Power sensor/],
   ['grid_delayed', /Waiting for a current Grid Power report after a delayed reading/],
-  ['unpaired_reports', /fresh Grid Power and Battery Power readings taken within 1 second of each other/],
+  ['unpaired_reports', /fresh Grid Power and Battery Power readings taken within 10 seconds of each other/],
   ['unpaired_reports', /fresh Grid Power and Battery Power readings taken within 1 second of each other/, 1],
   ['unpaired_reports', /fresh Grid Power and Battery Power readings taken within 5 seconds of each other/, 5],
+  ['unpaired_reports', /fresh Grid Power and Battery Power readings taken within 30 seconds of each other/, 30],
   ['allowance_unavailable', /Waiting for a quarter-hour import allowance/],
 ]) test(`Target SOC Mode explains monitoring-only status for ${reason}${pairWindow ? ` with a ${pairWindow}-second window` : ''}`, () => {
   const { card, states, prefix } = setup();

@@ -18,6 +18,7 @@ from custom_components.victron_charge_control.const import (
     CONF_GRID_CONSUMER_ENTITY,
     CONF_GRID_CONSUMPTION_ENTITY,
     CONF_MAX_DISCHARGE_POWER_ENTITY,
+    CONF_PAIR_WINDOW_SECONDS,
     CONF_SOLAR_SURPLUS_ENTITY,
     MODE_FORCE_DISCHARGE,
     MODE_MANUAL,
@@ -35,7 +36,8 @@ DISCHARGE_LIMIT = "number.max_discharge_power"
 QUIET_INTERVALS = (17, 59, 97, 116, 33, 79, 106, 93)  # Ten minutes, all within meter freshness.
 SOLAR_CONFIG = {"soc": 32, "entities": {CONF_SOLAR_SURPLUS_ENTITY: SOLAR}}
 BATTERY_CONFIG = {"entities": {CONF_BATTERY_POWER_ENTITY: BATTERY}}
-FIVE_SECOND_CONFIG = {**BATTERY_CONFIG, "options": {"pair_window_seconds": 5}}
+FIVE_SECOND_CONFIG = {**BATTERY_CONFIG, "options": {CONF_PAIR_WINDOW_SECONDS: 5}}
+THIRTY_SECOND_CONFIG = {**BATTERY_CONFIG, "options": {CONF_PAIR_WINDOW_SECONDS: 30}}
 
 
 async def start(control, *, limit=4000, action=ACTION_IDLE, mode=MODE_MANUAL):
@@ -208,7 +210,9 @@ async def test_conflicting_duplicate_battery_report_cannot_exceed_discharge_cap(
 
 
 @pytest.mark.parametrize(
-    "target_control", [{**config, "soc": 32} for config in (BATTERY_CONFIG, FIVE_SECOND_CONFIG)], indirect=True,
+    "target_control",
+    [{**config, "soc": 32} for config in (FIVE_SECOND_CONFIG, BATTERY_CONFIG, THIRTY_SECOND_CONFIG)],
+    indirect=True,
 )
 async def test_staggered_reports_during_slow_regulation_do_not_overdischarge(target_control):
     control = target_control
@@ -269,7 +273,9 @@ async def test_grid_without_independent_battery_only_monitors_allowance(target_c
 
 
 @pytest.mark.parametrize(
-    ("target_control", "window"), [(BATTERY_CONFIG, 1), (FIVE_SECOND_CONFIG, 5)], indirect=["target_control"],
+    ("target_control", "window"),
+    [(FIVE_SECOND_CONFIG, 5), (BATTERY_CONFIG, 10), (THIRTY_SECOND_CONFIG, 30)],
+    indirect=["target_control"],
 )
 @pytest.mark.parametrize("earlier", [GRID, BATTERY])
 @pytest.mark.parametrize("extra_ms", [0, 1], ids=["at-limit", "over-limit"])
@@ -287,6 +293,27 @@ async def test_peak_pair_at_configured_window(target_control, window, earlier, e
     else:
         assert_peak_status(control, "monitoring_only", "unpaired_reports")
         assert_command(control, 0, ACTION_IDLE, "none")
+
+
+@pytest.mark.parametrize("target_control", [FIVE_SECOND_CONFIG, BATTERY_CONFIG, THIRTY_SECOND_CONFIG], indirect=True)
+async def test_peak_pair_hold_expires_after_ten_seconds(target_control):
+    control = target_control
+    await start_midquarter(control)
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+
+    await meter(control, 1, 6500)
+    assert_peak_status(control, "available")
+    assert_command(control, 4000)
+
+    await control.clock.advance(9.999)
+    await settle(control)
+    assert_peak_status(control, "available")
+    assert_command(control, 4000)
+
+    await control.clock.advance(0.001)
+    await settle(control)
+    assert_peak_status(control, "monitoring_only", "unpaired_reports")
+    assert_command(control, 0, ACTION_IDLE, "none")
 
 
 @pytest.mark.parametrize("target_control", [FIVE_SECOND_CONFIG], indirect=True)
@@ -332,7 +359,7 @@ async def test_staggered_pair_across_grid_command_holds_until_both_readings_adva
     assert_command(control, control.switch.extra_state_attributes["peak_allowance_w"], ACTION_DISCHARGE, "peak_discharge")
 
 
-@pytest.mark.parametrize("target_control", [BATTERY_CONFIG, FIVE_SECOND_CONFIG], indirect=True)
+@pytest.mark.parametrize("target_control", [FIVE_SECOND_CONFIG, BATTERY_CONFIG, THIRTY_SECOND_CONFIG], indirect=True)
 @pytest.mark.parametrize("problem", ["missing", "invalid", "stale", "unpaired", "out-of-order"])
 async def test_bad_battery_telemetry_suspends_peak_control_until_fresh_pair(target_control, problem):
     control = target_control
