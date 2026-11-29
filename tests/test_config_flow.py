@@ -31,6 +31,7 @@ from custom_components.victron_charge_control.const import (
     CONF_GRID_SETPOINT_ENTITY,
     CONF_IDLE_SETPOINT_LIMIT,
     CONF_IMPORT_PRICE_FORMULA,
+    CONF_MAX_DISCHARGE_POWER_ENTITY,
     CONF_MAX_GRID_FEED_IN_ENTITY,
     CONF_POWER_LIMIT,
     CONF_REPLAN_TARIFFS,
@@ -50,6 +51,16 @@ from .conftest import (
     MOCK_CONFIG_DATA_WITH_SOLAR,
     MockState,
 )
+
+
+WRITABLE_ENTITY_COLLISIONS = [
+    (CONF_AC_GRID_SETPOINT_ENTITY, CONF_GRID_SETPOINT_ENTITY, "distinct_setpoints"),
+    (CONF_MAX_GRID_FEED_IN_ENTITY, CONF_AC_GRID_SETPOINT_ENTITY, "distinct_feed_in_limit"),
+    (CONF_MAX_GRID_FEED_IN_ENTITY, CONF_GRID_SETPOINT_ENTITY, "distinct_feed_in_limit"),
+    (CONF_MAX_DISCHARGE_POWER_ENTITY, CONF_AC_GRID_SETPOINT_ENTITY, "distinct_discharge_limit"),
+    (CONF_MAX_DISCHARGE_POWER_ENTITY, CONF_GRID_SETPOINT_ENTITY, "distinct_discharge_limit"),
+    (CONF_MAX_DISCHARGE_POWER_ENTITY, CONF_MAX_GRID_FEED_IN_ENTITY, "distinct_discharge_limit"),
+]
 
 
 @pytest.fixture
@@ -84,6 +95,60 @@ async def flow_hass(tmp_path, monkeypatch):
         yield hass, coordinator
         await hass.async_block_till_done()
         await hass.async_stop()
+
+
+@pytest.mark.parametrize("field,other,error", WRITABLE_ENTITY_COLLISIONS)
+async def test_setup_rejects_duplicate_writable_entities(flow_hass, field, other, error):
+    hass, coordinator = flow_hass
+    manager = hass.config_entries.flow
+    form = await manager.async_init(DOMAIN, context={"source": "user"})
+    invalid = {**MOCK_CONFIG_DATA, field: MOCK_CONFIG_DATA[other]}
+
+    result = await manager.async_configure(form["flow_id"], invalid)
+
+    assert result["type"] == "form"
+    assert result["errors"] == {field: error}
+    assert not hass.config_entries.async_entries(DOMAIN)
+    coordinator.assert_not_called()
+
+
+@pytest.mark.parametrize("field,other,error", WRITABLE_ENTITY_COLLISIONS)
+async def test_conflicting_saved_entry_requires_reconfiguration(flow_hass, field, other, error):
+    hass, coordinator = flow_hass
+    # Both price directions may use the same read-only sensor.
+    valid = {**MOCK_CONFIG_DATA, CONF_EPEX_EXPORT_ENTITY: MOCK_CONFIG_DATA[CONF_EPEX_SPOT_ENTITY]}
+    data = {**valid, field: valid[other]}
+    entry = ConfigEntry(
+        domain=DOMAIN, title="Victron Charge Control", data=data, options={},
+        version=1, minor_version=2, source="user", unique_id=DOMAIN,
+        discovery_keys=MappingProxyType({}), subentries_data=None,
+    )
+    with patch.object(type(hass.services), "async_call") as service_call:
+        await hass.config_entries.async_add(entry)
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.error_reason_translation_key == (
+        "ram_setpoint_required" if error == "distinct_setpoints" else "writable_entity_conflict"
+    )
+    assert entry.data == data
+    coordinator.assert_not_called()
+    hass.config_entries.async_forward_entry_setups.assert_not_awaited()
+    service_call.assert_not_called()
+
+    if field == CONF_MAX_DISCHARGE_POWER_ENTITY:
+        valid[field] = "number.discharge_limit"
+        hass.states.async_set(valid[field], "unknown")
+    manager = hass.config_entries.flow
+    form = await manager.async_init(
+        DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id}
+    )
+    result = await manager.async_configure(form["flow_id"], valid)
+    await hass.async_block_till_done()
+
+    assert result["type"] == "abort"
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.data == valid
+    coordinator.assert_called_once()
 
 
 @pytest.mark.parametrize("route", ["options", "reconfigure"])
@@ -216,6 +281,23 @@ async def pricing_form(flow_hass, request):
         return await manager.async_init(DOMAIN, context={"source": route, "entry_id": entry.entry_id})
 
     return hass, entry, manager, open_form
+
+
+@pytest.mark.parametrize("field,other,error", WRITABLE_ENTITY_COLLISIONS)
+async def test_edit_rejects_duplicate_writable_entities(pricing_form, field, other, error):
+    hass, entry, manager, open_form = pricing_form
+    form = await open_form()
+    invalid = {**MOCK_CONFIG_DATA, field: MOCK_CONFIG_DATA[other]}
+
+    with patch.object(hass.config_entries, "async_reload") as reload:
+        result = await manager.async_configure(form["flow_id"], invalid)
+        await hass.async_block_till_done()
+
+    assert result["type"] == "form"
+    assert result["errors"] == {field: error}
+    assert entry.data == MOCK_CONFIG_DATA
+    assert entry.options == {}
+    reload.assert_not_called()
 
 
 async def test_edit_and_clear_epex_pricing(pricing_form):

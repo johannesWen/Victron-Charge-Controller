@@ -19,12 +19,13 @@ from homeassistant.helpers.typing import ConfigType
 
 from .const import (
     CARD_FILE_NAME, CARD_REGISTERED_KEY, CARD_URL_PATH, DOMAIN,
-    CONF_AC_GRID_SETPOINT_ENTITY, CONF_GRID_SETPOINT_ENTITY, CONF_REPLAN_TARIFFS, TARIFF_FORMULAS,
+    CONF_AC_GRID_SETPOINT_ENTITY, CONF_REPLAN_TARIFFS, TARIFF_FORMULAS,
 )
 from .coordinator import VictronChargeControlCoordinator
 from .services import async_setup_services, async_unload_services
 from .tariffs import legacy_fixed_formula
 from .websocket_api import async_register_commands
+from .writable_entities import writable_entity_conflicts
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -142,10 +143,11 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Victron Charge Control from a config entry."""
     ram_entity = entry.data.get(CONF_AC_GRID_SETPOINT_ENTITY)
+    conflicts = writable_entity_conflicts(entry.data)
     if (
         not isinstance(ram_entity, str)
         or not ram_entity.startswith("number.")
-        or ram_entity == entry.data.get(CONF_GRID_SETPOINT_ENTITY)
+        or CONF_AC_GRID_SETPOINT_ENTITY in conflicts
     ):
         raise ConfigEntryError(
             "Reconfigure this integration and select a distinct AC grid setpoint "
@@ -153,6 +155,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             "permanent idle fallback; schedules and settings are preserved.",
             translation_domain=DOMAIN,
             translation_key="ram_setpoint_required",
+        )
+    if conflicts:
+        raise ConfigEntryError(
+            "Reconfigure this integration and select a separate number entity for each "
+            "grid setpoint, Max Grid Feed-in, and maximum discharge power (if selected).",
+            translation_domain=DOMAIN,
+            translation_key="writable_entity_conflict",
         )
     coordinator = VictronChargeControlCoordinator(hass, entry)
 
