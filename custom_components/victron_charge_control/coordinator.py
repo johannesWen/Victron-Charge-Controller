@@ -308,6 +308,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._pair_watts: tuple[float, float] | None = None
         self._pair_demand: float | None = None
         self._pair_wait_since: datetime | None = None
+        self._held_exact_demand: tuple[float, datetime] | None = None
         self._reserve_report_times: dict[str, datetime] = {}
         self._reserve_invalid_times: dict[str, datetime] = {}
         self._solar_contradicted_at: datetime | None = None
@@ -315,6 +316,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._solar_report: tuple[datetime, float] | None = None
         self._solar_revised_at: datetime | None = None
         self._net_demand: float | None = None
+        self._net_min_demand: float | None = None
         self._ram_changed_at: datetime | None = None
         self._ramp_grid: tuple[datetime, float, float | None] | None = None
         self._steady_battery: tuple[float, datetime, datetime] | None = None
@@ -1088,6 +1090,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._pair_watts = None
             self._pair_demand = None
             self._pair_wait_since = None
+            self._held_exact_demand = None
             self._ram_changed_at = None
             self._ramp_grid = None
             self._steady_battery = None
@@ -2336,6 +2339,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if watts is None:
             if entity in (self.grid_power_entity, self.battery_power_entity):
                 self._pair_demand = None
+                self._held_exact_demand = None
             if entity == self.grid_power_entity and self._ramp_grid:
                 # A pre-outage grid sample cannot be recovered by a later battery bracket.
                 self._ramp_grid = (self._ram_changed_at, self._ramp_grid[1], None)
@@ -2428,6 +2432,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             return "unpaired_reports" if battery_status == "out_of_order" else f"battery_{battery_status}", None
         grid_at = self.hass.states.get(grid).last_reported
         battery_at = self.hass.states.get(battery).last_reported
+        within_hold_skew = abs(grid_at - battery_at) <= PAIR_HOLD
         now = dt_util.utcnow()
         target = self._last_applied_setpoint
         latest_grid_w = grid_w
@@ -2482,6 +2487,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         elif self._ramp_grid is not None and noisy_plateau and grid_at != battery_at and not limited_battery:
             demand = target + GRID_TARGET_TOLERANCE_W - battery_w
             minimum_demand = target - GRID_TARGET_TOLERANCE_W - battery_w
+        if self._held_exact_demand:
+            held, expires = self._held_exact_demand
+            if not within_hold_skew or now >= expires or (
+                fresh_pair and minimum_demand is not None and not minimum_demand <= held <= demand
+            ):
+                self._held_exact_demand = None
         unresolved = grid_at != battery_at and (
             self._ramp_grid is not None and not (noisy_plateau or limited_battery)
             or self._ram_changed_at is not None and min(times) <= self._ram_changed_at < max(times)
@@ -2518,6 +2529,16 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             if at < last_at or at == last_at and surplus > last_surplus:
                 return "unpaired_reports", None
         self._verified_site_surplus = at, surplus
+        # A range may authorize shaving under today's limits while the previous
+        # exact demand still protects a policy change during its original hold.
+        if minimum_demand is None:
+            self._held_exact_demand = None
+        elif (
+            within_hold_skew and self._pair_min_demand is None and self._pair_times is not None
+            and self._pair_demand is not None and minimum_demand <= self._pair_demand <= demand
+        ):
+            expires = min((self._pair_wait_since or now) + PAIR_HOLD, min(self._pair_times) + METER_MAX_AGE)
+            self._held_exact_demand = self._pair_demand, expires
         self._pair_times, self._pair_demand = times, demand
         self._pair_min_demand = minimum_demand
         self._pair_watts = grid_w, battery_w
@@ -2529,6 +2550,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._peak_control_reason = None
         self._peak_allowance = None
         self._net_demand = None
+        self._net_min_demand = None
         self._observe_peak_meters()
         if not self.target_soc_mode or self._decision_mode == MODE_OFF:
             self._recover_grid_after = None
@@ -2538,11 +2560,13 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         reason, self._net_demand = self._paired_site_demand()
         # Every demand in the bracket must allow the requested peak discharge
         # without grid charging, including when SOC or discharge limits change.
-        if (
-            self._net_demand is not None and self._pair_min_demand is not None
-            and not self._can_shave_demand_range(self._pair_min_demand, self._net_demand)
-        ):
-            reason, self._net_demand = "unpaired_reports", None
+        if self._net_demand is not None and self._pair_min_demand is not None:
+            if self._can_shave_demand_range(self._pair_min_demand, self._net_demand):
+                self._net_min_demand = self._pair_min_demand
+            elif self._held_exact_demand and dt_util.utcnow() < self._held_exact_demand[1]:
+                self._net_demand = self._held_exact_demand[0]
+            else:
+                reason, self._net_demand = "unpaired_reports", None
         solar = self.solar_surplus_entity
         if (
             self._net_demand is not None and self._net_demand < 0 and self._pair_times
@@ -2561,6 +2585,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if reason:
             self._pair_demand = None
             self._pair_wait_since = None
+            self._held_exact_demand = None
         if self.peak_import_limit <= 0:
             self._recover_grid_after = None
             return
@@ -2629,8 +2654,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             if demand > self._peak_allowance:
                 safe_min -= self._peak_discharge_power()
             safe_max = demand + charge
-            if self._pair_min_demand is not None:
-                safe_max = min(safe_max, self._pair_min_demand)
+            if self._net_min_demand is not None:
+                safe_max = min(safe_max, self._net_min_demand)
             # In Idle an export surplus may stay on site under ordinary ESS control.
             if (
                 not charging and demand < 0 and not self._charge_blocked_by_soc

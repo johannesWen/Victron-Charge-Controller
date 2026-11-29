@@ -347,6 +347,67 @@ async def test_inconclusive_noisy_pair_preserves_previous_command_during_hold(ta
     assert_peak_status(control, "monitoring_only", "unpaired_reports")
 
 
+@pytest.mark.parametrize("target_control", [{**THIRTY_SECOND_CONFIG, "soc": 32}], indirect=True)
+@pytest.mark.parametrize("change", ["minimum-soc", "discharge-disabled", "raised-allowance"])
+async def test_policy_change_after_noisy_pair_keeps_original_exact_hold(target_control, change):
+    control = target_control
+    control.coord.max_grid_setpoint = 10000
+    await start_midquarter(control)
+    for grid in (4006, 3994):
+        await control.clock.advance(1)
+        control.report(grid - 6000, source=BATTERY)
+        await settle(control)
+        await meter(control, 1, grid)
+    assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+
+    await control.clock.advance(1)
+    control.coord.hass.services.async_call.reset_mock()
+    if change == "minimum-soc":
+        control.report(20, source=SOC)
+    elif change == "discharge-disabled":
+        await switch_for(control, "discharge_allowed").async_turn_off()
+    else:
+        control.coord.peak_import_limit = 7000
+    await settle(control)
+    assert_command(control, 6000, ACTION_IDLE, "none")
+    assert_peak_status(control, "available")
+    assert all(value == 6000 for value in writes(control.coord))
+    assert ess_flow(control, 6000) == (6000, 0)
+
+    # The first unmatched report arrived at +1 s. Accepting a bounded pair
+    # at +4 s and changing policy at +5 s cannot extend that hold past +11 s.
+    await control.clock.advance(5.999)
+    await settle(control)
+    assert_command(control, 6000)
+    await control.clock.advance(0.001)
+    await settle(control)
+    assert_peak_status(control, "monitoring_only", "unpaired_reports")
+    assert_command(control, 0)
+
+
+@pytest.mark.parametrize("target_control", [THIRTY_SECOND_CONFIG], indirect=True)
+@pytest.mark.parametrize("change_with_load", [False, True], ids=["later-policy-change", "same-refresh"])
+async def test_noisy_update_that_excludes_old_demand_retires_its_hold(target_control, change_with_load):
+    control = target_control
+    await start_midquarter(control)
+    readings = [(4006, 6000), (3994, 6000), (4006, 6500)]
+    if not change_with_load:
+        # A later range including 6 kW cannot revalidate that old acquisition.
+        readings.append((3994, 6000))
+    for grid, demand in readings:
+        await control.clock.advance(1)
+        control.report(grid - demand, source=BATTERY)
+        await settle(control)
+        assert_command(control, 4000, ACTION_DISCHARGE, "peak_discharge")
+        if change_with_load and demand == 6500:
+            control.coord.peak_import_limit = 7000
+        await meter(control, 1, grid)
+    control.coord.peak_import_limit = 7000
+    await settle(control)
+    assert_peak_status(control, "monitoring_only", "unpaired_reports")
+    assert_command(control, 0)
+
+
 @pytest.mark.parametrize(
     ("target_control", "discharge_limit", "interval", "skew"),
     [({**THIRTY_SECOND_CONFIG, "soc": 20}, 0, 5, 1), (THIRTY_SECOND_CONFIG, 3000, 6, 4)],
