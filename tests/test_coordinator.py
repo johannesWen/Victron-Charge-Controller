@@ -2451,6 +2451,52 @@ class TestGridFeedInControl:
     """Tests for _apply_grid_feed_in."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "readback, should_write, expected_applied",
+        [
+            ("-1", True, 0.0),
+            ("100", True, 0.0),
+            ("invalid", True, 0.0),
+            ("0", False, 0.0),
+            ("unavailable", False, None),
+            ("unknown", False, None),
+            (None, False, None),
+        ],
+    )
+    async def test_reduce_after_default_write(
+        self, coordinator, readback, should_write, expected_applied
+    ):
+        coordinator.grid_feed_in_control_enabled = True
+        coordinator.grid_feed_in_price_threshold = 10.0
+        coordinator.default_max_grid_feed_in = 5000.0
+        coordinator.reduced_max_grid_feed_in = 0.0
+        service_call = coordinator.hass.services.async_call
+        coordinator.hass.states.get.return_value = MockState("5000")
+        await coordinator._apply_grid_feed_in(15.0)
+        service_call.assert_awaited_once_with(
+            "number", "set_value",
+            {"entity_id": "number.max_grid_feed_in", "value": 5000.0},
+            blocking=True,
+        )
+        service_call.reset_mock()
+
+        coordinator.hass.states.get.return_value = (
+            MockState(readback) if readback is not None else None
+        )
+        is_reduced, applied = await coordinator._apply_grid_feed_in(5.0)
+
+        assert is_reduced is True
+        assert applied == expected_applied
+        if should_write:
+            service_call.assert_awaited_once_with(
+                "number", "set_value",
+                {"entity_id": "number.max_grid_feed_in", "value": 0.0},
+                blocking=True,
+            )
+        else:
+            service_call.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_disabled_does_nothing(self, coordinator):
         coordinator.grid_feed_in_control_enabled = False
         is_reduced, applied = await coordinator._apply_grid_feed_in(10.0)
