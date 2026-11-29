@@ -84,6 +84,7 @@ from .const import (
     MODE_FORCE_DISCHARGE,
     MODE_MANUAL,
     MODE_OFF,
+    PAIR_WINDOW_CHOICES,
     STORAGE_KEY_PREFIX,
     STORAGE_VERSION,
     UPDATE_INTERVAL_SECONDS,
@@ -297,8 +298,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             entry.data.get(CONF_GRID_CONSUMER_ENTITY) or None
         )
         self.grid_power_entity: str | None = entry.data.get(CONF_GRID_POWER_ENTITY) or None
-        self.pair_window_seconds = (
-            5 if entry.options.get(CONF_PAIR_WINDOW_SECONDS) == 5 else DEFAULT_PAIR_WINDOW_SECONDS
+        self.pair_window_seconds = PAIR_WINDOW_CHOICES.get(
+            str(entry.options.get(CONF_PAIR_WINDOW_SECONDS)), DEFAULT_PAIR_WINDOW_SECONDS,
         )
         self._peak_budget = PeakBudget(max_sample_age=METER_MAX_AGE)
         self._peak_reports: dict[str, tuple[datetime | None, float | None, Any]] = {}

@@ -134,7 +134,7 @@ async def test_ram_recovery_reloads_once_after_saving(flow_hass, mock_store, rou
         if scenario == "loaded":
             submitted.update({CONF_POWER_LIMIT: 1200, CONF_IDLE_SETPOINT_LIMIT: 0})
         saved_options |= {
-            CONF_PAIR_WINDOW_SECONDS: 1,
+            CONF_PAIR_WINDOW_SECONDS: 10,
             CONF_POWER_LIMIT: submitted.get(CONF_POWER_LIMIT, saved_options.get(CONF_POWER_LIMIT, DEFAULT_POWER_LIMIT)),
             CONF_IDLE_SETPOINT_LIMIT: submitted.get(CONF_IDLE_SETPOINT_LIMIT, saved_options.get(CONF_IDLE_SETPOINT_LIMIT, DEFAULT_IDLE_SETPOINT_LIMIT)),
             CONF_USE_SOLCAST_FORECAST: True,
@@ -179,11 +179,13 @@ async def test_ram_recovery_reloads_once_after_saving(flow_hass, mock_store, rou
     assert not mock_store.save_calls
 
 
-async def test_pair_window_options_reload_and_reversal(flow_hass):
+@pytest.mark.parametrize(("stored", "initial"), [(None, 10), (1, 10), (5, 5), (30, 30)])
+async def test_pair_window_options_reload_and_reversal(flow_hass, stored, initial):
     hass, coordinator = flow_hass
     coordinator.side_effect = VictronChargeControlCoordinator
     entry = ConfigEntry(
-        domain=DOMAIN, title="Victron Charge Control", data=MOCK_CONFIG_DATA, options={},
+        domain=DOMAIN, title="Victron Charge Control", data=MOCK_CONFIG_DATA,
+        options={CONF_PAIR_WINDOW_SECONDS: stored} if stored is not None else {},
         version=1, minor_version=2, source="user", unique_id=DOMAIN,
         discovery_keys=MappingProxyType({}), subentries_data=None,
     )
@@ -198,27 +200,33 @@ async def test_pair_window_options_reload_and_reversal(flow_hass):
         patch.object(VictronChargeControlCoordinator, "async_shutdown", new_callable=AsyncMock),
     ):
         await hass.config_entries.async_add(entry)
-        assert switch_window() == 1
-        for current, selected in ((1, 5), (5, 1)):
+        assert switch_window() == initial
+        assert entry.options.get(CONF_PAIR_WINDOW_SECONDS) == (initial if stored is not None else None)
+        current = initial
+        for selected in (5, 30, 10):
             manager = hass.config_entries.options
             form = await manager.async_init(entry.entry_id)
-            assert form["data_schema"].schema[CONF_PAIR_WINDOW_SECONDS].config["options"] == ["1", "5"]
+            assert form["data_schema"].schema[CONF_PAIR_WINDOW_SECONDS].config["options"] == ["5", "10", "30"]
             assert form["data_schema"](MOCK_CONFIG_DATA)[CONF_PAIR_WINDOW_SECONDS] == str(current)
-            with pytest.raises(InvalidData):
-                await manager.async_configure(
-                    form["flow_id"], {**MOCK_CONFIG_DATA, CONF_PAIR_WINDOW_SECONDS: "6"},
-                )
+            for unsupported in ("1", "6"):
+                with pytest.raises(InvalidData):
+                    await manager.async_configure(
+                        form["flow_id"], {**MOCK_CONFIG_DATA, CONF_PAIR_WINDOW_SECONDS: unsupported},
+                    )
+            previous_coordinator = hass.data[DOMAIN][entry.entry_id]
             result = await manager.async_configure(
                 form["flow_id"], {**MOCK_CONFIG_DATA, CONF_PAIR_WINDOW_SECONDS: str(selected)},
             )
             assert result["type"] == "create_entry"
             await hass.async_block_till_done()
             assert entry.state is ConfigEntryState.LOADED
+            assert hass.data[DOMAIN][entry.entry_id] is not previous_coordinator
             assert entry.options[CONF_PAIR_WINDOW_SECONDS] == selected
             assert entry.data == MOCK_CONFIG_DATA
             effective = switch_window()
             assert type(effective) is int
             assert effective == selected
+            current = selected
 
 
 @pytest.mark.parametrize("key", [CONF_POWER_LIMIT, CONF_IDLE_SETPOINT_LIMIT])
@@ -648,7 +656,7 @@ class TestOptionsFlow:
         assert options_flow.async_create_entry.call_args.kwargs["data"] == {
             CONF_POWER_LIMIT: DEFAULT_POWER_LIMIT,
             CONF_IDLE_SETPOINT_LIMIT: DEFAULT_IDLE_SETPOINT_LIMIT,
-            CONF_PAIR_WINDOW_SECONDS: 1,
+            CONF_PAIR_WINDOW_SECONDS: 10,
             CONF_SAFETY_STARTUP_GRACE_SECONDS: 45,
             CONF_USE_SOLCAST_FORECAST: True,
         }
@@ -685,7 +693,7 @@ class TestOptionsFlow:
         assert options_flow.async_create_entry.call_args.kwargs["data"] == {
             CONF_POWER_LIMIT: DEFAULT_POWER_LIMIT,
             CONF_IDLE_SETPOINT_LIMIT: DEFAULT_IDLE_SETPOINT_LIMIT,
-            CONF_PAIR_WINDOW_SECONDS: 1,
+            CONF_PAIR_WINDOW_SECONDS: 10,
             CONF_SAFETY_STARTUP_GRACE_SECONDS: 45,
             CONF_USE_SOLCAST_FORECAST: enabled,
             "unrelated_option": "preserved",

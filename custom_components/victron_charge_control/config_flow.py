@@ -42,6 +42,7 @@ from .const import (
     DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
     DOMAIN,
     CONF_REPLAN_TARIFFS,
+    PAIR_WINDOW_CHOICES,
     TARIFF_FORMULAS,
 )
 from .tariffs import validated_formula
@@ -241,7 +242,7 @@ class VictronChargeControlConfigFlow(_TariffForm, ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Victron Charge Control."""
 
     VERSION = 1
-    MINOR_VERSION = 2
+    MINOR_VERSION = 3
 
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None,
@@ -318,7 +319,9 @@ class VictronChargeControlOptionsFlow(_TariffForm, OptionsFlow):
         errors = _validate_entities(self.hass, user_input) if user_input is not None else {}
         tariffs = self._merge_tariffs(self._config_entry, user_input, errors)
         current_options = {**self._config_entry.options, **(user_input or {})}
-        pair_window = current_options.get(CONF_PAIR_WINDOW_SECONDS, DEFAULT_PAIR_WINDOW_SECONDS)
+        pair_window = PAIR_WINDOW_CHOICES.get(
+            str(current_options.get(CONF_PAIR_WINDOW_SECONDS)), DEFAULT_PAIR_WINDOW_SECONDS,
+        )
 
         if user_input is not None:
             limits = {}
@@ -359,7 +362,7 @@ class VictronChargeControlOptionsFlow(_TariffForm, OptionsFlow):
                 options = {
                     **self._config_entry.options,
                     **limits,
-                    CONF_PAIR_WINDOW_SECONDS: int(pair_window),
+                    CONF_PAIR_WINDOW_SECONDS: pair_window,
                     CONF_USE_SOLCAST_FORECAST: user_input.get(
                         CONF_USE_SOLCAST_FORECAST,
                         self._config_entry.options.get(CONF_USE_SOLCAST_FORECAST, True),
@@ -447,7 +450,7 @@ class VictronChargeControlOptionsFlow(_TariffForm, OptionsFlow):
                 vol.Optional(
                     CONF_PAIR_WINDOW_SECONDS, default=str(pair_window),
                 ): selector.SelectSelector(
-                    selector.SelectSelectorConfig(options=["1", "5"]),
+                    selector.SelectSelectorConfig(options=list(PAIR_WINDOW_CHOICES)),
                 ),
                 vol.Optional(
                     CONF_GRID_CONSUMER_ENTITY,

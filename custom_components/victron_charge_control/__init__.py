@@ -19,7 +19,8 @@ from homeassistant.helpers.typing import ConfigType
 
 from .const import (
     CARD_FILE_NAME, CARD_REGISTERED_KEY, CARD_URL_PATH, DOMAIN,
-    CONF_AC_GRID_SETPOINT_ENTITY, CONF_GRID_SETPOINT_ENTITY, CONF_REPLAN_TARIFFS, TARIFF_FORMULAS,
+    CONF_AC_GRID_SETPOINT_ENTITY, CONF_GRID_SETPOINT_ENTITY, CONF_PAIR_WINDOW_SECONDS,
+    CONF_REPLAN_TARIFFS, DEFAULT_PAIR_WINDOW_SECONDS, TARIFF_FORMULAS,
 )
 from .coordinator import VictronChargeControlCoordinator
 from .services import async_setup_services, async_unload_services
@@ -121,11 +122,13 @@ async def _async_register_card(hass: HomeAssistant) -> None:
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Move fixed History tariffs into each direction's shared formula."""
+    """Update legacy History tariffs and the Target SOC pairing window."""
     if entry.version != 1:
         return False
+    if entry.minor_version >= 3:
+        return True
+    data, options = dict(entry.data), dict(entry.options)
     if entry.minor_version < 2:
-        data, options = dict(entry.data), dict(entry.options)
         for old_key, key in TARIFF_FORMULAS.items():
             fixed = legacy_fixed_formula(options.pop(old_key, None))
             if (data.get(key) or "").strip():
@@ -135,7 +138,9 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             else:
                 data[key] = fixed
                 data[CONF_REPLAN_TARIFFS] = True
-        hass.config_entries.async_update_entry(entry, data=data, options=options, minor_version=2)
+    if str(options.get(CONF_PAIR_WINDOW_SECONDS)) == "1":
+        options[CONF_PAIR_WINDOW_SECONDS] = DEFAULT_PAIR_WINDOW_SECONDS
+    hass.config_entries.async_update_entry(entry, data=data, options=options, minor_version=3)
     return True
 
 

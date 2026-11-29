@@ -1251,7 +1251,7 @@ class VictronChargeControllerCard extends LitElement {
 
   _peakControlMessage(attrs, action) {
     const { status, peak_control_status: peakStatus, peak_control_reason: reason, peak_allowance_w: allowance } = attrs;
-    const pairWindow = attrs.pair_window_seconds ?? 1;
+    const pairWindow = attrs.pair_window_seconds ?? 10;
     const batterySetup = 'Select a distinct signed Battery Power sensor in Victron Charge Control → Configure.';
     const monitoringReason = {
       grid_missing: 'Peak shaving needs a whole-site Grid Power reading.',

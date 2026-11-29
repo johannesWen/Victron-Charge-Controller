@@ -381,7 +381,7 @@ Set **Peak Import Limit** in watts to use the reserve for peak shaving during Id
 
 Grid Power alone lets you monitor the quarter and see the remaining import allowance in watts. For active peak shaving, select a separate **Battery Power** sensor. The **Battery Power Control** switch can stay off. If the battery reading is unavailable, the card shows monitoring only and the reason.
 
-Under **Settings → Devices & Services → Victron Charge Control → Configure**, choose the Grid Power and Battery Power pairing window. It sets the maximum gap between the two reports' timestamps in Home Assistant. Existing and new installations default to **1 second**. Choose **5 seconds** if the sensors report several seconds apart and the card reports a pairing problem. The wider window can make the demand estimate less accurate when power changes quickly. Sensors keep their own reporting or polling cadence.
+Under **Settings → Devices & Services → Victron Charge Control → Configure**, choose the Grid Power and Battery Power pairing window. It sets the maximum gap between the two reports' timestamps in Home Assistant. The default is **10 seconds**. Choose **5 seconds** for more closely matched readings or **30 seconds** for sensors that report further apart. On upgrade, the previous 1-second setting becomes 10 seconds and a saved 5-second setting is retained. The wider window can make the demand estimate less accurate when power changes quickly. Sensors keep their own reporting or polling cadence.
 
 The card shows the selected window when it is waiting for a pair. While the inverter responds to a command, the controller can briefly hold the previous protective target as it waits for valid readings after settling.
 
