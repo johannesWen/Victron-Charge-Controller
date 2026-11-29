@@ -217,6 +217,34 @@ def test_pending_discharge_cannot_survive_cutoff(discharge_controller):
     assert controller._pending_action is None
 
 
+@pytest.mark.asyncio
+async def test_solar_only_ram_request_expires_during_outage(discharge_controller):
+    controller, states = discharge_controller
+    set_soc(controller, states, 20)
+    start = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
+    service = controller.hass.services.async_call
+    with patch("custom_components.victron_charge_control.coordinator.dt_util.now") as now:
+        for elapsed, reading, expected in [
+            (timedelta(), "1200", -1200),
+            (timedelta(hours=2), "unavailable", 0),
+            (timedelta(hours=2, minutes=1), "450", -450),
+        ]:
+            now.return_value = start + elapsed
+            states["sensor.solar_surplus"] = MockState(reading)
+            service.reset_mock()
+
+            data = await controller._async_update_data()
+
+            assert data.desired_action == ACTION_DISCHARGE
+            assert data.discharge_solar_only
+            assert data.target_setpoint == expected
+            service.assert_any_await(
+                "number", "set_value",
+                {"entity_id": controller.ac_grid_setpoint_entity, "value": expected},
+                blocking=True,
+            )
+
+
 @pytest.mark.parametrize("surplus", [None, 0, 1500])
 @pytest.mark.parametrize("reduced", [False, True])
 def test_solar_only_setpoint_respects_surplus_and_limits(discharge_controller, surplus, reduced):

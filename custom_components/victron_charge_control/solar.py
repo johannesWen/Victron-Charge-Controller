@@ -10,7 +10,7 @@ zero; unavailable, non-numeric, or nonfinite entity states are silently skipped.
 from __future__ import annotations
 
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from math import isfinite
 from typing import Any
 
@@ -25,11 +25,17 @@ def sample_solar_surplus(
 ) -> float | None:
     """Append a solar surplus sample and recompute the sliding mean.
 
-    ``samples`` is mutated in place — the new reading is appended and
-    entries older than ``SOLAR_WINDOW_MINUTES`` are popped from the
-    left. The returned value is the mean of the kept samples, or
-    ``None`` if the deque is empty.
+    On every call, remove entries older than ``SOLAR_WINDOW_MINUTES``
+    and append the new reading if valid. Return the mean of the kept
+    samples, or ``None`` if the deque is empty.
     """
+    current_now = now if now is not None else _now()
+    # Use elapsed minutes across local clock changes.
+    window_end = current_now.astimezone(UTC) if current_now.utcoffset() is not None else current_now
+    cutoff = window_end - timedelta(minutes=SOLAR_WINDOW_MINUTES)
+    while samples and samples[0][0] < cutoff:
+        samples.popleft()
+
     if entity_id is None:
         return _recompute_mean(samples)
 
@@ -48,13 +54,7 @@ def sample_solar_surplus(
     if value < 0.0:
         value = 0.0
 
-    current_now = now if now is not None else _now()
     samples.append((current_now, value))
-
-    cutoff = current_now - timedelta(minutes=SOLAR_WINDOW_MINUTES)
-    while samples and samples[0][0] < cutoff:
-        samples.popleft()
-
     return _recompute_mean(samples)
 
 
