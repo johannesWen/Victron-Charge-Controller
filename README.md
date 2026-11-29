@@ -61,15 +61,12 @@ Restarting in Auto mode does not replace your saved schedule.
 
 ## Installation
 
+- **Home Assistant 2026.11 or later** — Open **Settings → Marketplace**, search for **Victron Charge Control**, and install it. On first install, the integration can load immediately. Restart Home Assistant if prompted.
+- **Earlier versions** — Search for **Victron Charge Control** in HACS, install it, then restart Home Assistant.
+
 [![Open the repository in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=johannesWen&repository=Victron-Charge-Controller&category=integration)
 
-To install with HACS:
-
-1. Search for Victron Charge Control in HACS and install it.
-2. Restart Home Assistant.
-3. Go to Settings → Devices & Services → Add Integration.
-4. Search for Victron Charge Control.
-5. Select the entities listed below.
+After installation, go to **Settings → Devices & Services → Add Integration** and select **Victron Charge Control**. Choose the entities listed under [Setup](#setup).
 
 ## Setup
 
