@@ -84,6 +84,12 @@ require an independent reviewer at the same or a stronger capability tier.
    delegation/model capabilities. Delegation does not authorize deployment,
    release publishing, live device changes, or destructive operations.
 
+## GitHub pull request labels
+
+When opening or updating a PR, read the current labels on every issue the PR
+addresses. Add any missing issue labels to the PR, preserve its existing labels,
+and verify on GitHub that the PR includes every inherited label.
+
 ## Repository context and validation
 
 - Home Assistant integration: `custom_components/victron_charge_control/`.
