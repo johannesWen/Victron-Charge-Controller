@@ -338,7 +338,7 @@ test('Settings sends formula text, uses the latest entity state, and preserves e
   assert.equal(calls.length, 4);
 });
 
-test('Formula text leaves the shared Price scale, missing spot data, and controls unchanged', () => {
+test('Combined Price keeps shared price-only axes and shows both cutoffs within their limits', () => {
   const { card, push, flush } = setup();
   const buy = 'text.garage_buy_price';
   const sell = 'text.garage_sell_price';
@@ -354,15 +354,31 @@ test('Formula text leaves the shared Price scale, missing spot data, and control
   };
   push(states);
   const rendered = flush();
-  const [todayChart, tomorrowChart] = priceCharts(rendered);
-  assert.deepEqual(axisValues(todayChart), axisValues(tomorrowChart));
-  assert.equal(Math.max(...axisValues(todayChart)), 5);
+  const axis = [-1, 0.2, 1.4, 2.6, 3.8, 5];
+  assert.deepEqual(priceCharts(rendered).map(axisValues), [axis, axis]);
   assert.doesNotMatch(rendered, /class="plan-tariff"/);
   assert.match(rendered, /class="threshold-line-group" data-type="charge"/);
   assert.match(rendered, /class="plan-bar-hit"/);
 
   push({ ...states, [buy]: { state: '0' }, [sell]: { state: 'price - 5' } });
   assert.equal(flush(), rendered);
+
+  for (const [charge, discharge, lines] of [
+    [-1, 5, [['charge', -1], ['discharge', 5]]],
+    [5, -1, [['charge', 5], ['discharge', -1]]],
+    [4.5, 0, [['charge', 4.5], ['discharge', 0]]],
+    [-2, 6, []],
+    [6, -2, []],
+  ]) {
+    push({
+      ...states,
+      'number.garage_charge_price_threshold': { state: String(charge) },
+      'number.garage_discharge_price_threshold': { state: String(discharge) },
+    });
+    const charts = priceCharts(flush());
+    assert.deepEqual(charts.map(axisValues), [axis, axis]);
+    assert.deepEqual(charts.map(thresholdLines), [lines, lines]);
+  }
 
   card._solarForecast = forecast.normalizeForecast({
     usable: true, time_zone: 'UTC',
@@ -400,6 +416,8 @@ function directionalPlan(date = '2026-10-15') {
 
 const priceCharts = rendered => [...rendered.matchAll(/<svg class="plan-chart".*?<\/svg>/gs)].map(match => match[0]);
 const axisValues = chart => [...chart.matchAll(/class="plan-axis-label">([^<]+)<\/text>/g)].map(match => Number(match[1]));
+const thresholdLines = chart => [...chart.matchAll(/class="threshold-line-group" data-type="([^"]+)"[\s\S]*?class="plan-threshold-label"[^>]*>([^<]+)/g)]
+  .map(([, type, cutoff]) => [type, Number(cutoff)]);
 const priceBars = chart => [...chart.matchAll(/class="plan-price-bar"\s+x="([^"]+)" y="([^"]+)" width="[^"]+" height="([^"]+)"\s+fill="([^"]+)"/g)]
   .map(([, x, y, height, fill]) => ({ x: Number(x), y: Number(y), height: Number(height), fill }));
 
@@ -468,56 +486,114 @@ test('Formula plots align times and share scales across days by direction, with 
   assert.equal(tooltip(priceCharts(flush())[1]), importDetails);
 
   const changes = [];
-  card._thresholdDrag = { scale: { ...card._priceChartData().plots[0].scale, direction: 'charge' } };
+  const beginImportDrag = () => {
+    const [chart] = priceCharts(flush());
+    const axis = axisValues(chart);
+    card._thresholdDrag = {
+      type: 'charge', context: { relative: true, min: -20, max: 17, value: '11' },
+      scale: { scaleMin: axis[0], scaleMax: axis.at(-1), direction: 'charge' },
+    };
+  };
   card._finishThresholdDrag = commit => { changes.push(commit); card._thresholdDrag = null; };
+  beginImportDrag();
   push({ ...states, 'text.garage_sell_price': { state: '200' } });
   assert.deepEqual(changes, [], 'export formula text preserves an import drag');
   push({ ...card.hass.states, 'text.garage_buy_price': { state: '200' } });
   assert.deepEqual(changes, [], 'import formula text preserves an import drag');
+  const planId = 'sensor.garage_charge_plan';
+  const updateTomorrowPrice = prices => push({ ...card.hass.states, [planId]: { state: 'ready', attributes: {
+    ...states[planId].attributes, plan: [...today, { ...tomorrow[0], ...prices }, ...tomorrow.slice(1)],
+  } } });
+  updateTomorrowPrice({ export_price: 40 });
+  assert.deepEqual(changes, [], 'an export scale change preserves an import drag');
+  updateTomorrowPrice({ export_price: 40, import_price: 30 });
+  assert.deepEqual(changes, [false], 'an import scale change cancels an import drag before render');
+
+  beginImportDrag();
+  push({ ...card.hass.states, 'number.garage_charge_price_threshold': { state: '12' } });
+  assert.deepEqual(changes, [false, false], 'an external charge delta edit cancels the drag before render');
 });
 
-test('Each directional scale includes its off-scale cutoff, and drags cancel when that scale changes', () => {
+test('Directional cutoffs use their own price-only scales across both days', () => {
   const { card, push, flush } = setup();
-  const plan = ['2026-10-15', '2026-10-16'].map(date => ({ date, hour: 1, price: 100,
-    import_price: 4, export_price: 100, action: 'discharge',
+  const plan = [
+    { date: '2026-10-15', hour: 1, price: 10, import_price: -10, export_price: 15, action: 'discharge' },
+    { date: '2026-10-16', hour: 1, price: 30, import_price: 20, export_price: 35, action: 'charge' },
+  ];
+  const states = {
+    ...card.hass.states,
+    'switch.garage_relative_auto_mode': { state: 'on' },
+  };
+  const publish = (chargeDelta, dischargeDelta, overrides) => push({
+    ...states,
+    'number.garage_charge_price_threshold': { state: String(chargeDelta) },
+    'number.garage_discharge_price_threshold': { state: String(dischargeDelta) },
+    'sensor.garage_charge_plan': { state: 'ready', attributes: {
+      plan, price_formula_configured: true, price_reference_min: 15, price_reference_max: 23, ...overrides,
+    } },
+  });
+  const importAxis = [-10, -1.7, 6.5, 14.8, 23];
+  const exportAxis = [-1, 8.5, 18, 27.5, 37];
+  for (const [chargeDelta, dischargeDelta, chargeCutoff, dischargeCutoff] of [
+    [34, 23, null, null],
+    [33, 22, -10, 37],
+    [1, 21, 22, 36],
+    [0, -16, 23, -1],
+    [34, 10, null, 25],
+    [1, 23, 22, null],
+    [-1, -17, null, null],
+  ]) {
+    publish(chargeDelta, dischargeDelta);
+    const charts = priceCharts(flush());
+    assert.deepEqual(charts.map(axisValues), [importAxis, exportAxis, importAxis, exportAxis]);
+    assert.deepEqual(charts.map(thresholdLines), [
+      chargeCutoff === null ? [] : [['charge', chargeCutoff]],
+      dischargeCutoff === null ? [] : [['discharge', dischargeCutoff]],
+      chargeCutoff === null ? [] : [['charge', chargeCutoff]],
+      dischargeCutoff === null ? [] : [['discharge', dischargeCutoff]],
+    ]);
+  }
+
+  publish(1, 21, { price_reference_min: null, price_reference_max: null });
+  assert.deepEqual(priceCharts(flush()).map(thresholdLines), [[], [], [], []]);
+});
+
+test('Relative cutoff lines pin to the shared endpoints despite floating-point roundoff', () => {
+  const { card, push, flush } = setup();
+  const plan = ['2026-10-15', '2026-10-16'].map(date => ({
+    date, hour: 1, price: 0, import_price: -1.14, export_price: -1.2, action: 'idle',
   }));
   const states = {
     ...card.hass.states,
-    'text.garage_sell_price': { state: '100' },
     'switch.garage_relative_auto_mode': { state: 'on' },
-    'number.garage_charge_price_threshold': { state: '10' },
-    'number.garage_discharge_price_threshold': { state: '10' },
   };
-  const publish = overrides => push({ ...states, 'sensor.garage_charge_plan': { state: 'ready', attributes: {
-    plan, price_formula_configured: true, price_reference_min: 100, price_reference_max: 4, ...overrides,
-  } } });
-  publish();
-  const charts = priceCharts(flush());
-  assert.equal(charts.length, 4);
-  for (const [index, chart] of charts.entries()) {
-    const expected = index % 2 === 0 ? ['charge', '-6'] : ['discharge', '110'];
-    assert.deepEqual(chart.match(/class="threshold-line-group" data-type="([^"]+)"[\s\S]*?class="plan-threshold-label"[^>]*>([^<]+)/)?.slice(1), expected);
+  const cutoffY = chart => Number(chart.match(/<line [^>]*y1="([^"]+)"[^>]*class="threshold-visible-line"/)?.[1]);
+  const axisY = chart => [...chart.matchAll(/<text [^>]*y="([^"]+)"[^>]*\s+class="plan-axis-label">/g)]
+    .map(([, y]) => Number(y) - 3.5);
+  const publish = (referenceMax, chargeDelta, dischargeDelta) => push({
+    ...states,
+    'number.garage_charge_price_threshold': { state: String(chargeDelta) },
+    'number.garage_discharge_price_threshold': { state: String(dischargeDelta) },
+    'sensor.garage_charge_plan': { state: 'ready', attributes: {
+      plan, price_formula_configured: true, price_reference_max: referenceMax, price_reference_min: -1.2,
+    } },
+  });
+
+  for (const [referenceMax, chargeDelta, dischargeDelta] of [
+    [0.36, 1.5, 2.2],
+    [50.03, 51.17, 2.2],
+    [0.36, 1.4999999999999998, 2.1999999999999997],
+  ]) {
+    publish(referenceMax, chargeDelta, dischargeDelta);
+    const charts = priceCharts(flush());
+    assert.deepEqual(charts.map(thresholdLines), [[['charge', -1.1]], [['discharge', 1]], [['charge', -1.1]], [['discharge', 1]]]);
+    for (const [index, chart] of charts.entries()) {
+      assert.equal(cutoffY(chart), axisY(chart).at(index % 2 === 0 ? 0 : -1));
+    }
   }
-  assert.deepEqual(axisValues(charts[0]), axisValues(charts[2]));
-  assert.deepEqual(axisValues(charts[1]), axisValues(charts[3]));
-  assert.equal(Math.min(...axisValues(charts[0])), -7);
-  assert.equal(Math.max(...axisValues(charts[1])), 111);
 
-  const changes = [];
-  card._thresholdDrag = { scale: { ...card._priceChartData().plots[1].scale, direction: 'discharge' } };
-  card._finishThresholdDrag = commit => { changes.push(commit); card._thresholdDrag = null; };
-  push({ ...card.hass.states, 'sensor.garage_current_price': { state: '4' } });
-  assert.deepEqual(changes, [], 'fresh HA data with matching cutoff and prices keeps the drag');
-  push({ ...card.hass.states, 'number.garage_discharge_price_threshold': { state: '20' } });
-  assert.deepEqual(changes, [false], 'the external delta expands the scale and cancels the active drag');
-
-  publish({ price_reference_min: null, price_reference_max: null });
-  const [, sellWithoutReference] = priceCharts(flush());
-  assert.equal(Math.max(...axisValues(sellWithoutReference)), 101);
-  assert.doesNotMatch(flush(), /class="threshold-line-group"/);
-  publish({ price_formula_configured: false });
-  assert.equal(priceCharts(flush()).length, 2);
-  assert.doesNotMatch(flush(), /class="threshold-line-group"/);
+  publish(50.03, 51.170001, 2.200001);
+  assert.deepEqual(priceCharts(flush()).map(thresholdLines), [[], [], [], []]);
 });
 
 test('Split Price pickers use both labeled prices for the same canonical interval', () => {
@@ -553,7 +629,10 @@ test('Split Price pickers use both labeled prices for the same canonical interva
 test('Price respects the explicit formula flag, missing sides or days even with formula text states', () => {
   const { card, push, flush } = setup();
   const entity = 'sensor.garage_charge_plan';
-  const states = { ...card.hass.states, 'text.garage_buy_price': { state: '0' }, 'text.garage_sell_price': { state: '0' } };
+  const states = {
+    ...card.hass.states, 'text.garage_buy_price': { state: '0' }, 'text.garage_sell_price': { state: '0' },
+    'number.garage_discharge_price_threshold': { state: '0' },
+  };
   const today = directionalPlan().map(({ export_price, ...entry }) => entry);
   const missing = { date: '2026-10-16', hour: 1, action: 'idle' };
   const publish = (attrs, plan = [...today, missing]) => push({ ...states, [entity]: { state: 'ready', attributes: { ...attrs, plan } } });
@@ -571,6 +650,8 @@ test('Price respects the explicit formula flag, missing sides or days even with 
   const rendered = flush();
   const [buy, sell] = priceCharts(rendered);
   assert.equal(axisValues(buy).length, 5);
+  assert.deepEqual(axisValues(sell), []);
+  assert.deepEqual(thresholdLines(sell), []);
   assert.equal(priceBars(sell).length, 0);
   assert.match(rendered, /Export prices unavailable/);
   assert.match(rendered, /Tomorrow — prices not yet available/);

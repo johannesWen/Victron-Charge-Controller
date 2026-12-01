@@ -681,21 +681,23 @@ function directionalThresholdSetup({ relative = 'on', type = 'charge', exportPri
   const result = relativeSetup(relative), { states, prefix } = result;
   const attrs = states[`sensor.${prefix}_charge_plan`].attributes;
   Object.assign(attrs, { price_formula_configured: true, price_reference_min: exportPrice, price_reference_max: 4 });
-  for (const entry of attrs.plan) Object.assign(entry, { price: exportPrice, import_price: 4, export_price: exportPrice, action: 'discharge' });
+  for (const [index, entry] of attrs.plan.entries()) {
+    Object.assign(entry, { price: exportPrice, import_price: index === 0 ? -10 : 4, export_price: exportPrice, action: 'discharge' });
+  }
   const entityId = `number.${prefix}_${type}_price_threshold`;
   states[entityId] = { state: String(current), attributes: { min: -50, max, step } };
   return { ...result, entityId };
 }
 
 for (const { name, relative, type, exportPrice, current, max, step, target, expected } of [
-  { name: 'moves a relative charge cutoff below the old lower edge', relative: 'on', type: 'charge',
+  { name: 'moves a relative charge cutoff within a negative import range', relative: 'on', type: 'charge',
     exportPrice: -20, current: 10, max: 100, step: .5, target: -7, expected: 11 },
   { name: 'moves a relative discharge cutoff up a full step with flat negative prices', relative: 'on', type: 'discharge',
-    exportPrice: -2, current: 2, max: 100, step: 4, target: 4, expected: 6 },
+    exportPrice: -2, current: 2, max: 100, step: 1, target: 1, expected: 3 },
   { name: 'skips a relative charge write when a drag clamps to the current limit', relative: 'on', type: 'charge',
     exportPrice: -20, current: 10, max: 10, step: .5, target: -7 },
   { name: 'skips an absolute charge write when a drag clamps to the current limit', relative: 'off', type: 'charge',
-    exportPrice: -20, current: 10, max: 10, step: .5, target: 11 },
+    exportPrice: -20, current: 4, max: 4, step: .5, target: 5 },
 ]) {
   test(`directional threshold drag ${name}`, t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -709,6 +711,29 @@ for (const { name, relative, type, exportPrice, current, max, step, target, expe
     assert.deepEqual(plain(calls), expected === undefined ? [] : [['number', 'set_value', { entity_id: entityId, value: expected }]]);
     assert.equal(card._pendingThresholds[type]?.value, expected);
     drag.assertRestored();
+  });
+}
+
+for (const { type, target, step, current, expected, label } of [
+  { type: 'charge', target: -1.2, step: 0.5, current: 5, expected: 5, label: '-0.9' },
+  { type: 'discharge', target: 1, step: 0.5, current: 1.5, expected: 2, label: '0.7' },
+  { type: 'charge', target: -1.2, step: 20, current: 5, expected: 5, label: '-0.9' },
+]) {
+  test(`directional ${type} drag stays within the plot at its ${target < 0 ? 'lower' : 'upper'} edge (step ${step})`, t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const result = directionalThresholdSetup({ type, current, step, exportPrice: -1.3 });
+    const { card, calls, states, prefix, entityId } = result;
+    const attrs = states[`sensor.${prefix}_charge_plan`].attributes;
+    attrs.price_reference_max = 4.1;
+    attrs.plan[0].import_price = -1.2;
+    attrs.plan[1].import_price = 4.1;
+
+    const drag = startThresholdDrag(result, type, t.mock.timers);
+    drag.move(target);
+    assert.equal(drag.text.nodeValue, label, 'preview stays on the plotted scale');
+    card._onThresholdPointerUp(drag.event);
+    assert.deepEqual(plain(calls), expected === current ? [] : [['number', 'set_value', { entity_id: entityId, value: expected }]]);
+    assert.deepEqual(chartCutoffs(result).filter(([kind]) => kind === type), [[type, Number(label)], [type, Number(label)]]);
   });
 }
 

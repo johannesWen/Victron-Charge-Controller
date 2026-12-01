@@ -250,9 +250,9 @@ Charge Duration and Discharge Duration limit Relative Auto Mode as well as Absol
 Permission switches, SOC protection, recurring blocks, PV Charge exclusions and fixed-plan overrides still apply.
 
 In the Price chart, both days show the same calculated absolute cutoffs using `sensor.<entity_prefix>_charge_plan` attributes `price_reference_min` and `price_reference_max`, in ct/kWh.
-Each formula plot includes its direction’s cutoff in the scale. The combined plot shows cutoffs within its price scale. A missing reference hides the corresponding relative cutoff.
+Prices from Today and Tomorrow set the padded scale for each plot. In the two-plot view, the charging cutoff uses the import scale and the discharging cutoff uses the export scale. In the combined view, both cutoffs use the same price scale. Cutoff lines appear within the scale, including at its limits. A missing reference hides the corresponding relative cutoff.
 Hold and drag a cutoff line to edit its delta; the delta is limited to the existing number entity's range and step before the displayed cutoff is calculated.
-Changing relative mode or its reference prices cancels an active drag without saving it.
+Changing relative mode, its reference prices, the plot’s price scale, or the threshold being dragged cancels an active drag without saving it.
 
 Reference prices and chart lines can refresh without recalculating the saved schedule: the lines show the current selection cutoffs.
 Recalculate, existing Auto-setting changes and configured Recalculation Hours update the schedule; this adds no new recalculation cadence.
