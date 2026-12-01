@@ -92,7 +92,7 @@ const e=globalThis,t=e.ShadowRoot&&(void 0===e.ShadyCSS||e.ShadyCSS.nativeShadow
           </div>
           <span class="slider-value">${s}${i}</span>
         </div>
-      </div>`}_onSliderPointerDown(e){const t=e.target;if(!t.disabled&&(t.dataset.lockedValue=t.value,!this._sliderUnlocked.has(t))){const e=t.parentElement.querySelector(".slider-hold-progress");e.classList.add("active"),this._sliderHoldTimers.set(t,setTimeout(()=>{t.disabled||(this._sliderUnlocked.add(t),t.classList.add("unlocked"),e.classList.remove("active"),e.classList.add("done"),t.parentElement.classList.add("slider-activated"),setTimeout(()=>t.parentElement.classList.remove("slider-activated"),200))},1e3))}}_onSliderPointerUp(e){const t=e.target,i=t.parentElement.querySelector(".slider-hold-progress"),r=this._sliderHoldTimers.get(t);r&&(clearTimeout(r),this._sliderHoldTimers.delete(t)),i.classList.remove("active","done"),this._sliderUnlocked.has(t)||void 0!==t.dataset.lockedValue&&(t.value=t.dataset.lockedValue)}_onSliderInput(e,t){const i=e.target;if(i.disabled||!this._sliderUnlocked.has(i))return void(void 0!==i.dataset.lockedValue&&(i.value=i.dataset.lockedValue));const r=i.parentElement.querySelector(".slider-tooltip"),a=i.value,s=parseFloat(i.min),o=(a-s)/(parseFloat(i.max)-s);r.textContent=`${a}${t}`,r.style.display="block",r.style.left=`calc(${100*o}% + ${16*(.5-o)}px)`}_onSliderChange(e,t){const i=e.target;i.parentElement.querySelector(".slider-tooltip").style.display="none";const r=i.disabled;this._sliderUnlocked.has(i)?(r||this._setNumber(t,i.value),this._sliderUnlocked.delete(i),i.classList.remove("unlocked")):void 0!==i.dataset.lockedValue&&(i.value=i.dataset.lockedValue),r&&(i.value=this._val("number",t))}_relativeAutoMode(){return"on"===this._val("switch","relative_auto_mode")}_priceThresholdLabel(e){return`${"charge"===e?"Charge":"Discharge"} Price ${this._relativeAutoMode()?"Delta":"Threshold"}`}_priceThresholdContext(){const e=this._state("sensor","charge_plan"),t=["unknown","unavailable"].includes(e?.state)?null:e?.attributes;return{relative:this._relativeAutoMode(),min:Number.isFinite(t?.price_reference_min)?t.price_reference_min:null,max:Number.isFinite(t?.price_reference_max)?t.price_reference_max:null}}_thresholdContextMatches(e,t){const i=this._priceThresholdContext();return e&&e.relative===i.relative&&e.min===i.min&&e.max===i.max&&e.value===this._val("number",`${t}_price_threshold`)}_syncThresholdContext(){const e=this._priceThresholdContext();return this._lastThresholdContext&&e.relative!==this._lastThresholdContext.relative&&(this._pendingThresholds={}),this._thresholdDrag&&!this._thresholdContextMatches(this._thresholdDrag.context,this._thresholdDrag.type)&&this._finishThresholdDrag(!1),this._lastThresholdContext=e,e}_thresholdCutoff(e,t,i){if(!Number.isFinite(t))return null;if(!i.relative)return t;const r="charge"===e?i.max:i.min;return null===r?null:"charge"===e?r-t:r+t}_priceCutoffs(e=this._priceThresholdContext(),t=!1){const i={},r=this._lastThresholdContext&&this._lastThresholdContext.relative!==e.relative?{}:this._pendingThresholds;for(const a of["charge","discharge"]){const s=parseFloat(this._val("number",`${a}_price_threshold`)),o=r[a]?.value,n=void 0!==o&&Math.abs(s-o)<.001;t&&n&&delete r[a],i[`${a}Threshold`]=this._thresholdCutoff(a,n?s:o??s,e)}return i}_svgYToPrice(e,t){const{scaleMin:i,scaleRange:r,padT:a,plotH:s}=t;return i+(a+s-Math.max(a,Math.min(a+s,e)))/s*r}_clientToSvgY(e,t){const i=t.createSVGPoint();i.x=0,i.y=e;return i.matrixTransform(t.getScreenCTM().inverse()).y}_addThresholdDragListeners(){const e={passive:!1,capture:!0};document.addEventListener("pointermove",this._onThresholdPointerMoveBound,e),document.addEventListener("pointerup",this._onThresholdPointerUpBound,e),document.addEventListener("pointercancel",this._onThresholdPointerUpBound,e),window.addEventListener("touchmove",this._onThresholdTouchMoveBound,e)}_removeThresholdDragListeners(){document.removeEventListener("pointermove",this._onThresholdPointerMoveBound,!0),document.removeEventListener("pointerup",this._onThresholdPointerUpBound,!0),document.removeEventListener("pointercancel",this._onThresholdPointerUpBound,!0),window.removeEventListener("touchmove",this._onThresholdTouchMoveBound,!0)}_finishThresholdDrag(e=!0){if(this._removeThresholdDragListeners(),this._thresholdHoldTimer&&(clearTimeout(this._thresholdHoldTimer),this._thresholdHoldTimer=null),!this._thresholdDrag)return;const{type:t,scale:i,unlocked:r,value:a,group:s,pointerId:o,context:n,restore:l}=this._thresholdDrag;if(this._thresholdDrag=null,s.classList.remove("threshold-holding","threshold-unlocked"),this.classList.remove("threshold-drag-active"),void 0!==o&&s.hasPointerCapture)try{s.hasPointerCapture(o)&&s.releasePointerCapture(o)}catch(e){}if(l?.(),e&&r&&null!=a&&this._thresholdContextMatches(n,t)){const e=n.relative||i.direction?a:Math.round(100*a)/100,r=this._pendingThresholds[t]?.value??parseFloat(n.value);if(!(i.direction&&Math.abs(e-r)<1e-10)){const i={value:e};this._pendingThresholds[t]=i,this._setNumber(`${t}_price_threshold`,e,()=>{this._pendingThresholds[t]===i&&(delete this._pendingThresholds[t],this._thresholdDrag?.type===t&&this._finishThresholdDrag(!1))}),this.requestUpdate()}}}_onThresholdPointerDown(e,t,i){e.preventDefault(),e.stopPropagation(),this._thresholdDrag&&this._finishThresholdDrag(!1);const r={...this._syncThresholdContext(),value:this._val("number",`${t}_price_threshold`)};if(r.relative&&null===("charge"===t?r.max:r.min))return;const a=e.currentTarget,s=a.closest("svg"),o=e.pointerId,n=Array.from(a.querySelectorAll("line"),e=>[e,e.getAttribute("y1"),e.getAttribute("y2")]),l=a.querySelector("text"),c=l?.getAttribute("y"),d=3===l?.lastChild?.nodeType?l.lastChild:null,h=d?.nodeValue;if(this._thresholdHoldTimer&&clearTimeout(this._thresholdHoldTimer),this._thresholdDrag={type:t,scale:i,group:a,svgEl:s,pointerId:o,context:r,restore:()=>{n.forEach(([e,t,i])=>{e.setAttribute("y1",t),e.setAttribute("y2",i)}),l&&l.setAttribute("y",c),d&&(d.nodeValue=h)},unlocked:!1,price:null,value:null},a.classList.add("threshold-holding"),this.classList.add("threshold-drag-active"),this._addThresholdDragListeners(),a.setPointerCapture&&void 0!==o)try{a.setPointerCapture(o)}catch(e){}this._thresholdHoldTimer=setTimeout(()=>{this._thresholdDrag&&(this._thresholdDrag.unlocked=!0,a.classList.remove("threshold-holding"),a.classList.add("threshold-unlocked"))},1e3)}_onThresholdPointerMove(e){if(this._syncThresholdContext(),!this._thresholdDrag)return;if(void 0!==this._thresholdDrag.pointerId&&e.pointerId!==this._thresholdDrag.pointerId)return;if(e.preventDefault(),e.stopPropagation(),!this._thresholdDrag.unlocked)return;const{type:t,context:i,scale:r,group:a,svgEl:s}=this._thresholdDrag,o=this._clientToSvgY(e.clientY,s);let n,l=this._svgYToPrice(o,r);if(i.relative||r.direction){const{min:e,max:r,step:a}=this._sliderLimits(`${t}_price_threshold`),s=i.relative?"charge"===t?i.max-l:l-i.min:l;n=Math.max(e,Math.min(r,e+Math.round((s-e)/a)*a)),n=Math.round(1e10*n)/1e10,l=this._thresholdCutoff(t,n,i)}else l=Math.round(l/r.step)*r.step,l=Math.max(r.scaleMin,Math.min(r.scaleMax,l)),n=l;this._thresholdDrag.price=l,this._thresholdDrag.value=n;const c=r.padT+r.plotH-(l-r.scaleMin)/r.scaleRange*r.plotH;a.querySelectorAll("line").forEach(e=>{e.setAttribute("y1",c),e.setAttribute("y2",c)});const d=a.querySelector("text");d&&(d.setAttribute("y",c+3.5),3===d.lastChild?.nodeType&&(d.lastChild.nodeValue=String(Math.round(10*l)/10)))}_onThresholdTouchMove(e){this._thresholdDrag&&(e.cancelable&&e.preventDefault(),e.stopPropagation())}_onThresholdPointerUp(e){this._thresholdDrag&&(void 0!==this._thresholdDrag.pointerId&&e.pointerId!==this._thresholdDrag.pointerId||(e.preventDefault(),e.stopPropagation(),this._finishThresholdDrag("pointercancel"!==e.type)))}_renderHourChips({key:e,selected:t,activeClass:i="blocked",onClick:r}){const a=t??this._parseHours(e?this._val("text",e):null),s=r??(t=>this._toggleHour(e,t));return L`
+      </div>`}_onSliderPointerDown(e){const t=e.target;if(!t.disabled&&(t.dataset.lockedValue=t.value,!this._sliderUnlocked.has(t))){const e=t.parentElement.querySelector(".slider-hold-progress");e.classList.add("active"),this._sliderHoldTimers.set(t,setTimeout(()=>{t.disabled||(this._sliderUnlocked.add(t),t.classList.add("unlocked"),e.classList.remove("active"),e.classList.add("done"),t.parentElement.classList.add("slider-activated"),setTimeout(()=>t.parentElement.classList.remove("slider-activated"),200))},1e3))}}_onSliderPointerUp(e){const t=e.target,i=t.parentElement.querySelector(".slider-hold-progress"),r=this._sliderHoldTimers.get(t);r&&(clearTimeout(r),this._sliderHoldTimers.delete(t)),i.classList.remove("active","done"),this._sliderUnlocked.has(t)||void 0!==t.dataset.lockedValue&&(t.value=t.dataset.lockedValue)}_onSliderInput(e,t){const i=e.target;if(i.disabled||!this._sliderUnlocked.has(i))return void(void 0!==i.dataset.lockedValue&&(i.value=i.dataset.lockedValue));const r=i.parentElement.querySelector(".slider-tooltip"),a=i.value,s=parseFloat(i.min),o=(a-s)/(parseFloat(i.max)-s);r.textContent=`${a}${t}`,r.style.display="block",r.style.left=`calc(${100*o}% + ${16*(.5-o)}px)`}_onSliderChange(e,t){const i=e.target;i.parentElement.querySelector(".slider-tooltip").style.display="none";const r=i.disabled;this._sliderUnlocked.has(i)?(r||this._setNumber(t,i.value),this._sliderUnlocked.delete(i),i.classList.remove("unlocked")):void 0!==i.dataset.lockedValue&&(i.value=i.dataset.lockedValue),r&&(i.value=this._val("number",t))}_relativeAutoMode(){return"on"===this._val("switch","relative_auto_mode")}_priceThresholdLabel(e){return`${"charge"===e?"Charge":"Discharge"} Price ${this._relativeAutoMode()?"Delta":"Threshold"}`}_priceThresholdContext(){const e=this._state("sensor","charge_plan"),t=["unknown","unavailable"].includes(e?.state)?null:e?.attributes;return{relative:this._relativeAutoMode(),min:Number.isFinite(t?.price_reference_min)?t.price_reference_min:null,max:Number.isFinite(t?.price_reference_max)?t.price_reference_max:null}}_thresholdContextMatches(e,t){const i=this._priceThresholdContext();return e&&e.relative===i.relative&&e.min===i.min&&e.max===i.max&&e.value===this._val("number",`${t}_price_threshold`)}_syncThresholdContext(){const e=this._priceThresholdContext();return this._lastThresholdContext&&e.relative!==this._lastThresholdContext.relative&&(this._pendingThresholds={}),this._thresholdDrag&&!this._thresholdContextMatches(this._thresholdDrag.context,this._thresholdDrag.type)&&this._finishThresholdDrag(!1),this._lastThresholdContext=e,e}_thresholdCutoff(e,t,i){if(!Number.isFinite(t))return null;if(!i.relative)return t;const r="charge"===e?i.max:i.min;return null===r?null:"charge"===e?r-t:r+t}_thresholdChartPrice(e,t,i,r){if(!r||!Number.isFinite(t))return null;const{scaleMin:a,scaleMax:s}=r,o=i?.relative?"charge"===e?i.max:i.min:0,n=e=>2*Number.EPSILON*Math.max(Math.abs(o),Math.abs(t),Math.abs(e)),l=t-a,c=s-t,d=n(a),h=n(s);return l<-d||c<-h?null:l<=d?a:c<=h?s:t}_priceCutoffs(e=this._priceThresholdContext(),t=!1){const i={},r=this._lastThresholdContext&&this._lastThresholdContext.relative!==e.relative?{}:this._pendingThresholds;for(const a of["charge","discharge"]){const s=parseFloat(this._val("number",`${a}_price_threshold`)),o=r[a]?.value,n=void 0!==o&&Math.abs(s-o)<.001;t&&n&&delete r[a],i[`${a}Threshold`]=this._thresholdCutoff(a,n?s:o??s,e)}return i}_svgYToPrice(e,t){const{scaleMin:i,scaleRange:r,padT:a,plotH:s}=t;return i+(a+s-Math.max(a,Math.min(a+s,e)))/s*r}_clientToSvgY(e,t){const i=t.createSVGPoint();i.x=0,i.y=e;return i.matrixTransform(t.getScreenCTM().inverse()).y}_addThresholdDragListeners(){const e={passive:!1,capture:!0};document.addEventListener("pointermove",this._onThresholdPointerMoveBound,e),document.addEventListener("pointerup",this._onThresholdPointerUpBound,e),document.addEventListener("pointercancel",this._onThresholdPointerUpBound,e),window.addEventListener("touchmove",this._onThresholdTouchMoveBound,e)}_removeThresholdDragListeners(){document.removeEventListener("pointermove",this._onThresholdPointerMoveBound,!0),document.removeEventListener("pointerup",this._onThresholdPointerUpBound,!0),document.removeEventListener("pointercancel",this._onThresholdPointerUpBound,!0),window.removeEventListener("touchmove",this._onThresholdTouchMoveBound,!0)}_finishThresholdDrag(e=!0){if(this._removeThresholdDragListeners(),this._thresholdHoldTimer&&(clearTimeout(this._thresholdHoldTimer),this._thresholdHoldTimer=null),!this._thresholdDrag)return;const{type:t,scale:i,unlocked:r,value:a,group:s,pointerId:o,context:n,restore:l}=this._thresholdDrag;if(this._thresholdDrag=null,s.classList.remove("threshold-holding","threshold-unlocked"),this.classList.remove("threshold-drag-active"),void 0!==o&&s.hasPointerCapture)try{s.hasPointerCapture(o)&&s.releasePointerCapture(o)}catch(e){}if(l?.(),e&&r&&null!=a&&this._thresholdContextMatches(n,t)){const e=n.relative||i.direction?a:Math.round(100*a)/100,r=this._pendingThresholds[t]?.value??parseFloat(n.value);if(!(i.direction&&Math.abs(e-r)<1e-10)){const i={value:e};this._pendingThresholds[t]=i,this._setNumber(`${t}_price_threshold`,e,()=>{this._pendingThresholds[t]===i&&(delete this._pendingThresholds[t],this._thresholdDrag?.type===t&&this._finishThresholdDrag(!1))}),this.requestUpdate()}}}_onThresholdPointerDown(e,t,i){e.preventDefault(),e.stopPropagation(),this._thresholdDrag&&this._finishThresholdDrag(!1);const r={...this._syncThresholdContext(),value:this._val("number",`${t}_price_threshold`)};if(r.relative&&null===("charge"===t?r.max:r.min))return;const a=e.currentTarget,s=a.closest("svg"),o=e.pointerId,n=Array.from(a.querySelectorAll("line"),e=>[e,e.getAttribute("y1"),e.getAttribute("y2")]),l=a.querySelector("text"),c=l?.getAttribute("y"),d=3===l?.lastChild?.nodeType?l.lastChild:null,h=d?.nodeValue;if(this._thresholdHoldTimer&&clearTimeout(this._thresholdHoldTimer),this._thresholdDrag={type:t,scale:i,group:a,svgEl:s,pointerId:o,context:r,restore:()=>{n.forEach(([e,t,i])=>{e.setAttribute("y1",t),e.setAttribute("y2",i)}),l&&l.setAttribute("y",c),d&&(d.nodeValue=h)},unlocked:!1,price:null,value:null},a.classList.add("threshold-holding"),this.classList.add("threshold-drag-active"),this._addThresholdDragListeners(),a.setPointerCapture&&void 0!==o)try{a.setPointerCapture(o)}catch(e){}this._thresholdHoldTimer=setTimeout(()=>{this._thresholdDrag&&(this._thresholdDrag.unlocked=!0,a.classList.remove("threshold-holding"),a.classList.add("threshold-unlocked"))},1e3)}_onThresholdPointerMove(e){if(this._syncThresholdContext(),!this._thresholdDrag)return;if(void 0!==this._thresholdDrag.pointerId&&e.pointerId!==this._thresholdDrag.pointerId)return;if(e.preventDefault(),e.stopPropagation(),!this._thresholdDrag.unlocked)return;const{type:t,context:i,scale:r,group:a,svgEl:s}=this._thresholdDrag,o=this._clientToSvgY(e.clientY,s);let n,l=this._svgYToPrice(o,r);if(i.relative||r.direction){const{min:e,max:a,step:s}=this._sliderLimits(`${t}_price_threshold`),o=i.relative?"charge"===t?i.max-l:l-i.min:l,c=Math.round((o-e)/s),d=t=>Math.round(1e10*Math.max(e,Math.min(a,e+t*s)))/1e10;n=d(c);const h=this._thresholdCutoff(t,n,i);if(l=this._thresholdChartPrice(t,h,i,r),null===l){if(n=d(c+(h<r.scaleMin!==(i.relative&&"charge"===t)?1:-1)),l=this._thresholdChartPrice(t,this._thresholdCutoff(t,n,i),i,r),null===l)return}}else l=Math.round(l/r.step)*r.step,l=Math.max(r.scaleMin,Math.min(r.scaleMax,l)),n=l;this._thresholdDrag.price=l,this._thresholdDrag.value=n;const c=r.padT+r.plotH-(l-r.scaleMin)/r.scaleRange*r.plotH;a.querySelectorAll("line").forEach(e=>{e.setAttribute("y1",c),e.setAttribute("y2",c)});const d=a.querySelector("text");d&&(d.setAttribute("y",c+3.5),3===d.lastChild?.nodeType&&(d.lastChild.nodeValue=String(Math.round(10*l)/10)))}_onThresholdTouchMove(e){this._thresholdDrag&&(e.cancelable&&e.preventDefault(),e.stopPropagation())}_onThresholdPointerUp(e){this._thresholdDrag&&(void 0!==this._thresholdDrag.pointerId&&e.pointerId!==this._thresholdDrag.pointerId||(e.preventDefault(),e.stopPropagation(),this._finishThresholdDrag("pointercancel"!==e.type)))}_renderHourChips({key:e,selected:t,activeClass:i="blocked",onClick:r}){const a=t??this._parseHours(e?this._val("text",e):null),s=r??(t=>this._toggleHour(e,t));return L`
       <div class="hour-grid">
         ${Ne.map(e=>L`
           <button
@@ -249,60 +249,60 @@ const e=globalThis,t=e.ShadowRoot&&(void 0===e.ShadyCSS||e.ShadyCSS.nativeShadow
           Clear Schedule
         </button>
         ${this._renderHelpIcon("Schedule actions","schedule_actions")}
-      </div>`}_renderPriceChart(e,{chargeThreshold:t=null,dischargeThreshold:i=null,scale:r=null,chartId:a="today",direction:s,priceKey:o="price"}={}){const n=(e=Ce(e)).map(e=>e[o]).filter(Number.isFinite);if(!s&&!n.length)return null;this._chartPeriods[a]=e;const l=this._planHourGroups(e),c=e=>this._hourPriceDetails(e,void 0!==s),d=s?`-${a}`:"";r??=this._priceChartScale(n);const{scaleMin:h=-1,scaleMax:p=1}=r??{},u=p-h||1,g=Date.now(),m=600,v=s?210:280,f=50,_=40,b=38,x=510,y=v-b-30,w=e.length,$=e[0].start,k=e.at(-1).end,P=Number.isFinite($)&&k>$,C=t=>f+(P?(e[t].start-$)/(k-$):t/w)*x,S=t=>P?(e[t].end-e[t].start)/(k-$)*x:x/w,A=e=>b+y-(e-h)/u*y,T=r&&h<=0&&p>=0,D=s?4:5,M=Array.from({length:r?D+1:0},(e,t)=>{const i=h+u*t/D;return{val:Math.round(10*i)/10,y:A(h+u*t/D)}});return V`
-      <svg class="plan-chart" viewBox="0 0 ${m} ${v}" preserveAspectRatio="xMidYMid meet">
-        ${this._renderPlanPatterns(d)}
+      </div>`}_renderPriceChart(e,{chargeThreshold:t=null,dischargeThreshold:i=null,thresholdContext:r,scale:a=null,chartId:s="today",direction:o,priceKey:n="price"}={}){const l=(e=Ce(e)).map(e=>e[n]).filter(Number.isFinite);if(!o&&!l.length)return null;this._chartPeriods[s]=e;const c=this._planHourGroups(e),d=e=>this._hourPriceDetails(e,void 0!==o),h=o?`-${s}`:"";a??=this._priceChartScale(l);const{scaleMin:p=-1,scaleMax:u=1}=a??{},g=u-p||1,m=Date.now(),v=600,f=o?210:280,_=50,b=40,x=38,y=510,w=f-x-30,$=e.length,k=e[0].start,P=e.at(-1).end,C=Number.isFinite(k)&&P>k,S=t=>_+(C?(e[t].start-k)/(P-k):t/$)*y,A=t=>C?(e[t].end-e[t].start)/(P-k)*y:y/$,T=e=>x+w-(e-p)/g*w,D=a&&p<=0&&u>=0,M=this._thresholdChartPrice("charge",t,r,a),E=this._thresholdChartPrice("discharge",i,r,a),F=o?4:5,H=Array.from({length:a?F+1:0},(e,t)=>{const i=p+g*t/F;return{val:Math.round(10*i)/10,y:T(p+g*t/F)}});return V`
+      <svg class="plan-chart" viewBox="0 0 ${v} ${f}" preserveAspectRatio="xMidYMid meet">
+        ${this._renderPlanPatterns(h)}
 
         <!-- Grid lines -->
-        ${M.map(e=>V`
-          <line x1="${f}" y1="${e.y}" x2="${560}" y2="${e.y}"
+        ${H.map(e=>V`
+          <line x1="${_}" y1="${e.y}" x2="${560}" y2="${e.y}"
             stroke="var(--vcc-border, #e0e0e0)" stroke-width="0.5"
             stroke-dasharray="${0===e.val?"none":"4,3"}" />
         `)}
 
         <!-- Zero line (bold) -->
-        ${T?V`
-          <line x1="${f}" y1="${A(0)}" x2="${560}" y2="${A(0)}"
+        ${D?V`
+          <line x1="${_}" y1="${T(0)}" x2="${560}" y2="${T(0)}"
             stroke="var(--vcc-text2, #757575)" stroke-width="1" />
         `:j}
 
         <!-- Bars -->
-        ${e.map((e,t)=>{const i=e[o];if(!Number.isFinite(i))return j;const r=C(t),a=S(t),{x:n,w:l}=this._planBarGeometry(e,r,a),c=A(i),h=T?A(0):b+y,p=Math.abs(c-h)||(s?2:1),u=s&&0===i?h-p:Math.min(c,h),m=Number.isFinite(e.end)&&e.end<=g,v=e.start<=g&&g<e.end;return V`
+        ${e.map((e,t)=>{const i=e[n];if(!Number.isFinite(i))return j;const r=S(t),a=A(t),{x:s,w:l}=this._planBarGeometry(e,r,a),c=T(i),d=D?T(0):x+w,p=Math.abs(c-d)||(o?2:1),u=o&&0===i?d-p:Math.min(c,d),g=Number.isFinite(e.end)&&e.end<=m,v=e.start<=m&&m<e.end;return V`
             <g pointer-events="none">
-              ${this._renderPlanBar(e,{x:n,w:l,colX:r,colW:a,padT:b,plotH:y,barY:u,barH:p,isPast:m,isCurrent:v,price:i,direction:s,patternSuffix:d})}
+              ${this._renderPlanBar(e,{x:s,w:l,colX:r,colW:a,padT:x,plotH:w,barY:u,barH:p,isPast:g,isCurrent:v,price:i,direction:o,patternSuffix:h})}
             </g>
           `})}
 
-        ${l.map(e=>this._renderHourTarget(e,a,{x:P?f+(e.start-$)/(k-$)*x:C(e.index),width:P?36e5/(k-$)*x:S(e.index),top:b,height:y},c(e),!s))}
+        ${c.map(e=>this._renderHourTarget(e,s,{x:C?_+(e.start-k)/(P-k)*y:S(e.index),width:C?36e5/(P-k)*y:A(e.index),top:x,height:w},d(e),!o))}
 
         <!-- Y-axis labels -->
-        ${M.map(e=>V`
+        ${H.map(e=>V`
           <text x="${44}" y="${e.y+3.5}" text-anchor="end"
             class="plan-axis-label">${e.val}</text>
         `)}
 
         <!-- Charge threshold line (interactive) -->
-        ${r&&"discharge"!==s&&null!==t&&t>=h&&t<=p?(()=>{const e=this._state("number","charge_price_threshold")?.attributes?.step??.01,i={scaleMin:h,scaleMax:p,scaleRange:u,padT:b,plotH:y,padL:f,padR:_,chartW:m,step:e,direction:s};return V`
+        ${"discharge"!==o&&null!==M?(()=>{const e=this._state("number","charge_price_threshold")?.attributes?.step??.01,t={scaleMin:p,scaleMax:u,scaleRange:g,padT:x,plotH:w,padL:_,padR:b,chartW:v,step:e,direction:o};return V`
           <g class="threshold-line-group" data-type="charge"
-            @pointerdown=${e=>this._onThresholdPointerDown(e,"charge",i)}>
-            <line x1="${f}" y1="${A(t)}" x2="${560}" y2="${A(t)}"
+            @pointerdown=${e=>this._onThresholdPointerDown(e,"charge",t)}>
+            <line x1="${_}" y1="${T(M)}" x2="${560}" y2="${T(M)}"
               stroke="transparent" stroke-width="22" class="threshold-hit-area" />
-            <line x1="${f}" y1="${A(t)}" x2="${560}" y2="${A(t)}"
+            <line x1="${_}" y1="${T(M)}" x2="${560}" y2="${T(M)}"
               stroke="var(--vcc-success, #4caf50)" stroke-width="1.5" stroke-dasharray="6,4" class="threshold-visible-line" />
-            <text x="${564}" y="${A(t)+3.5}" text-anchor="start"
-              class="plan-threshold-label" fill="var(--vcc-success, #4caf50)">${Math.round(10*t)/10}</text>
+            <text x="${564}" y="${T(M)+3.5}" text-anchor="start"
+              class="plan-threshold-label" fill="var(--vcc-success, #4caf50)">${Math.round(10*M)/10}</text>
           </g>`})():j}
 
         <!-- Discharge threshold line (interactive) -->
-        ${r&&"charge"!==s&&null!==i&&i>=h&&i<=p?(()=>{const e=this._state("number","discharge_price_threshold")?.attributes?.step??.01,t={scaleMin:h,scaleMax:p,scaleRange:u,padT:b,plotH:y,padL:f,padR:_,chartW:m,step:e,direction:s};return V`
+        ${"charge"!==o&&null!==E?(()=>{const e=this._state("number","discharge_price_threshold")?.attributes?.step??.01,t={scaleMin:p,scaleMax:u,scaleRange:g,padT:x,plotH:w,padL:_,padR:b,chartW:v,step:e,direction:o};return V`
           <g class="threshold-line-group" data-type="discharge"
             @pointerdown=${e=>this._onThresholdPointerDown(e,"discharge",t)}>
-            <line x1="${f}" y1="${A(i)}" x2="${560}" y2="${A(i)}"
+            <line x1="${_}" y1="${T(E)}" x2="${560}" y2="${T(E)}"
               stroke="transparent" stroke-width="22" class="threshold-hit-area" />
-            <line x1="${f}" y1="${A(i)}" x2="${560}" y2="${A(i)}"
+            <line x1="${_}" y1="${T(E)}" x2="${560}" y2="${T(E)}"
               stroke="#ff6600" stroke-width="1.5" stroke-dasharray="6,4" class="threshold-visible-line" />
-            <text x="${564}" y="${A(i)+3.5}" text-anchor="start"
-              class="plan-threshold-label" fill="var(--vcc-warning, #ff6600)">${Math.round(10*i)/10}</text>
+            <text x="${564}" y="${T(E)+3.5}" text-anchor="start"
+              class="plan-threshold-label" fill="var(--vcc-warning, #ff6600)">${Math.round(10*E)/10}</text>
           </g>`})():j}
 
         <!-- Y-axis unit -->
@@ -310,13 +310,13 @@ const e=globalThis,t=e.ShadowRoot&&(void 0===e.ShadyCSS||e.ShadyCSS.nativeShadow
           class="plan-axis-unit">ct/kWh</text>
 
         <!-- X-axis labels (every 2 hours) -->
-        ${l.map(e=>{const t=e.start<=g&&g<e.end;if(!t&&e.hour%2!=0)return j;const i=P?f+((e.start+e.end)/2-$)/(k-$)*x:C(e.index)+S(e.index)/2;return V`
-            <text x="${i}" y="${v-6}" text-anchor="middle"
+        ${c.map(e=>{const t=e.start<=m&&m<e.end;if(!t&&e.hour%2!=0)return j;const i=C?_+((e.start+e.end)/2-k)/(P-k)*y:S(e.index)+A(e.index)/2;return V`
+            <text x="${i}" y="${f-6}" text-anchor="middle"
               class="plan-axis-label ${t?"plan-current-hour":""}"
             >${String(e.hour).padStart(2,"0")}</text>
           `})}
 
-        ${this._renderHourTooltip(a,l,c,s)}
+        ${this._renderHourTooltip(s,c,d,o)}
       </svg>
     `}_renderPlanActionLegend(){return L`
       <div class="plan-legend-item">
@@ -771,7 +771,7 @@ const e=globalThis,t=e.ShadowRoot&&(void 0===e.ShadyCSS||e.ShadyCSS.nativeShadow
         <div class="warning">
           <ha-icon icon="mdi:alert-outline"></ha-icon>
           <span>No charge plan data available.</span>
-        </div>`;const{todayDate:r,tomorrowDate:a,today:s,tomorrow:o,directional:n}=i,l=this._currentPricesLabel(),c=this._enrichPlanDisplayState(s),d=this._enrichPlanDisplayState(o),{chargeThreshold:h,dischargeThreshold:p}=t,u=this._renderPriceDay(c,"today",i,t),g=this._renderPriceDay(d,"tomorrow",i,t);return u||g?L`
+        </div>`;const{todayDate:r,tomorrowDate:a,today:s,tomorrow:o,directional:n}=i,l=this._currentPricesLabel(),c=this._enrichPlanDisplayState(s),d=this._enrichPlanDisplayState(o),{chargeThreshold:h,dischargeThreshold:p}=t,u={...t,thresholdContext:e},g=this._renderPriceDay(c,"today",i,u),m=this._renderPriceDay(d,"tomorrow",i,u);return g||m?L`
       <div class="plan-chart-container">
         <div class="plan-toolbar">
           <div class="plan-toolbar-left">
@@ -792,14 +792,14 @@ const e=globalThis,t=e.ShadowRoot&&(void 0===e.ShadyCSS||e.ShadyCSS.nativeShadow
           </div>
         </div>
 
-        ${u?L`
+        ${g?L`
           <div class="plan-chart-label">Today <span class="plan-chart-date">${r}</span></div>
-          ${u}
+          ${g}
         `:n?L`<div class="plan-chart-label plan-chart-label-muted">Today — prices unavailable</div>`:j}
 
-        ${g?L`
+        ${m?L`
           <div class="plan-chart-label">Tomorrow <span class="plan-chart-date">${a}</span></div>
-          ${g}
+          ${m}
         `:L`
           <div class="plan-chart-label plan-chart-label-muted">Tomorrow — prices not yet available</div>
         `}

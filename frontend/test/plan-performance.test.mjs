@@ -558,6 +558,44 @@ test('Directional cutoffs use their own price-only scales across both days', () 
   assert.deepEqual(priceCharts(flush()).map(thresholdLines), [[], [], [], []]);
 });
 
+test('Relative cutoff lines pin to the shared endpoints despite floating-point roundoff', () => {
+  const { card, push, flush } = setup();
+  const plan = ['2026-10-15', '2026-10-16'].map(date => ({
+    date, hour: 1, price: 0, import_price: -1.14, export_price: -1.2, action: 'idle',
+  }));
+  const states = {
+    ...card.hass.states,
+    'switch.garage_relative_auto_mode': { state: 'on' },
+  };
+  const cutoffY = chart => Number(chart.match(/<line [^>]*y1="([^"]+)"[^>]*class="threshold-visible-line"/)?.[1]);
+  const axisY = chart => [...chart.matchAll(/<text [^>]*y="([^"]+)"[^>]*\s+class="plan-axis-label">/g)]
+    .map(([, y]) => Number(y) - 3.5);
+  const publish = (referenceMax, chargeDelta, dischargeDelta) => push({
+    ...states,
+    'number.garage_charge_price_threshold': { state: String(chargeDelta) },
+    'number.garage_discharge_price_threshold': { state: String(dischargeDelta) },
+    'sensor.garage_charge_plan': { state: 'ready', attributes: {
+      plan, price_formula_configured: true, price_reference_max: referenceMax, price_reference_min: -1.2,
+    } },
+  });
+
+  for (const [referenceMax, chargeDelta, dischargeDelta] of [
+    [0.36, 1.5, 2.2],
+    [50.03, 51.17, 2.2],
+    [0.36, 1.4999999999999998, 2.1999999999999997],
+  ]) {
+    publish(referenceMax, chargeDelta, dischargeDelta);
+    const charts = priceCharts(flush());
+    assert.deepEqual(charts.map(thresholdLines), [[['charge', -1.1]], [['discharge', 1]], [['charge', -1.1]], [['discharge', 1]]]);
+    for (const [index, chart] of charts.entries()) {
+      assert.equal(cutoffY(chart), axisY(chart).at(index % 2 === 0 ? 0 : -1));
+    }
+  }
+
+  publish(50.03, 51.170001, 2.200001);
+  assert.deepEqual(priceCharts(flush()).map(thresholdLines), [[], [], [], []]);
+});
+
 test('Split Price pickers use both labeled prices for the same canonical interval', () => {
   const { card, push, flush } = setup();
   const entity = 'sensor.garage_charge_plan';
