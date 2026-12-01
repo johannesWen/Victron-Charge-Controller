@@ -714,6 +714,29 @@ for (const { name, relative, type, exportPrice, current, max, step, target, expe
   });
 }
 
+for (const { type, target, step, current, expected, label } of [
+  { type: 'charge', target: -1.2, step: 0.5, current: 5, expected: 5, label: '-0.9' },
+  { type: 'discharge', target: 1, step: 0.5, current: 1.5, expected: 2, label: '0.7' },
+  { type: 'charge', target: -1.2, step: 20, current: 5, expected: 5, label: '-0.9' },
+]) {
+  test(`directional ${type} drag stays within the plot at its ${target < 0 ? 'lower' : 'upper'} edge (step ${step})`, t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const result = directionalThresholdSetup({ type, current, step, exportPrice: -1.3 });
+    const { card, calls, states, prefix, entityId } = result;
+    const attrs = states[`sensor.${prefix}_charge_plan`].attributes;
+    attrs.price_reference_max = 4.1;
+    attrs.plan[0].import_price = -1.2;
+    attrs.plan[1].import_price = 4.1;
+
+    const drag = startThresholdDrag(result, type, t.mock.timers);
+    drag.move(target);
+    assert.equal(drag.text.nodeValue, label, 'preview stays on the plotted scale');
+    card._onThresholdPointerUp(drag.event);
+    assert.deepEqual(plain(calls), expected === current ? [] : [['number', 'set_value', { entity_id: entityId, value: expected }]]);
+    assert.deepEqual(chartCutoffs(result).filter(([kind]) => kind === type), [[type, Number(label)], [type, Number(label)]]);
+  });
+}
+
 for (const synchronous of [false, true]) {
   test(`directional threshold retries after a ${synchronous ? 'synchronous throw' : 'rejected service promise'}`, async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });

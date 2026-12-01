@@ -1418,6 +1418,22 @@ class VictronChargeControllerCard extends LitElement {
     return type === 'charge' ? reference - value : reference + value;
   }
 
+  _thresholdChartPrice(type, price, context, scale) {
+    if (!scale || !Number.isFinite(price)) return null;
+    const { scaleMin, scaleMax } = scale;
+    const reference = context?.relative ? (type === 'charge' ? context.max : context.min) : 0;
+    // The reference and delta can be much larger than their resulting cutoff.
+    const tolerance = bound => 2 * Number.EPSILON * Math.max(Math.abs(reference), Math.abs(price), Math.abs(bound));
+    const fromMin = price - scaleMin;
+    const fromMax = scaleMax - price;
+    const minTolerance = tolerance(scaleMin);
+    const maxTolerance = tolerance(scaleMax);
+    if (fromMin < -minTolerance || fromMax < -maxTolerance) return null;
+    if (fromMin <= minTolerance) return scaleMin;
+    if (fromMax <= maxTolerance) return scaleMax;
+    return price;
+  }
+
   _priceCutoffs(context = this._priceThresholdContext(), acknowledge = false) {
     const cutoffs = {};
     const pending = !this._lastThresholdContext || this._lastThresholdContext.relative === context.relative
@@ -1562,9 +1578,19 @@ class VictronChargeControllerCard extends LitElement {
     if (context.relative || scale.direction) {
       const { min, max, step } = this._sliderLimits(`${type}_price_threshold`);
       const requested = context.relative ? (type === 'charge' ? context.max - price : price - context.min) : price;
-      value = Math.max(min, Math.min(max, min + Math.round((requested - min) / step) * step));
-      value = Math.round(value * 1e10) / 1e10;
-      price = this._thresholdCutoff(type, value, context);
+      const index = Math.round((requested - min) / step);
+      const valueAt = index => Math.round(Math.max(min, Math.min(max, min + index * step)) * 1e10) / 1e10;
+      value = valueAt(index);
+      const cutoff = this._thresholdCutoff(type, value, context);
+      price = this._thresholdChartPrice(type, cutoff, context, scale);
+      if (price === null) {
+        // If snapping crossed a plot bound, try the step on the other side of the pointer.
+        const belowPlot = cutoff < scale.scaleMin;
+        const reversed = context.relative && type === 'charge';
+        value = valueAt(index + (belowPlot !== reversed ? 1 : -1));
+        price = this._thresholdChartPrice(type, this._thresholdCutoff(type, value, context), context, scale);
+        if (price === null) return;
+      }
     } else {
       price = Math.round(price / scale.step) * scale.step;
       price = Math.max(scale.scaleMin, Math.min(scale.scaleMax, price));
@@ -1835,7 +1861,7 @@ class VictronChargeControllerCard extends LitElement {
   // ── Shared chart renderer ────────────────────────────────
 
   _renderPriceChart(enrichedPlan, { chargeThreshold = null, dischargeThreshold = null,
-    scale = null, chartId = 'today', direction, priceKey = 'price' } = {}) {
+    thresholdContext, scale = null, chartId = 'today', direction, priceKey = 'price' } = {}) {
     enrichedPlan = normalizePlan(enrichedPlan);
     const prices = enrichedPlan.map(entry => entry[priceKey]).filter(Number.isFinite);
     if (!direction && !prices.length) return null;
@@ -1867,6 +1893,8 @@ class VictronChargeControllerCard extends LitElement {
 
     const yPos = (price) => padT + plotH - ((price - scaleMin) / scaleRange) * plotH;
     const zeroInRange = scale && scaleMin <= 0 && scaleMax >= 0;
+    const chargePrice = this._thresholdChartPrice('charge', chargeThreshold, thresholdContext, scale);
+    const dischargePrice = this._thresholdChartPrice('discharge', dischargeThreshold, thresholdContext, scale);
 
     const tickCount = direction ? 4 : 5;
     const yTicks = Array.from({ length: scale ? tickCount + 1 : 0 }, (_, i) => {
@@ -1925,34 +1953,34 @@ class VictronChargeControllerCard extends LitElement {
         `)}
 
         <!-- Charge threshold line (interactive) -->
-        ${scale && direction !== 'discharge' && chargeThreshold !== null && chargeThreshold >= scaleMin && chargeThreshold <= scaleMax ? (() => {
+        ${direction !== 'discharge' && chargePrice !== null ? (() => {
           const chargeStep = this._state('number', 'charge_price_threshold')?.attributes?.step ?? 0.01;
           const chargeScale = { scaleMin, scaleMax, scaleRange, padT, plotH, padL, padR, chartW, step: chargeStep, direction };
           return svg`
           <g class="threshold-line-group" data-type="charge"
             @pointerdown=${(e) => this._onThresholdPointerDown(e, 'charge', chargeScale)}>
-            <line x1="${padL}" y1="${yPos(chargeThreshold)}" x2="${chartW - padR}" y2="${yPos(chargeThreshold)}"
+            <line x1="${padL}" y1="${yPos(chargePrice)}" x2="${chartW - padR}" y2="${yPos(chargePrice)}"
               stroke="transparent" stroke-width="22" class="threshold-hit-area" />
-            <line x1="${padL}" y1="${yPos(chargeThreshold)}" x2="${chartW - padR}" y2="${yPos(chargeThreshold)}"
+            <line x1="${padL}" y1="${yPos(chargePrice)}" x2="${chartW - padR}" y2="${yPos(chargePrice)}"
               stroke="var(--vcc-success, #4caf50)" stroke-width="1.5" stroke-dasharray="6,4" class="threshold-visible-line" />
-            <text x="${chartW - padR + 4}" y="${yPos(chargeThreshold) + 3.5}" text-anchor="start"
-              class="plan-threshold-label" fill="var(--vcc-success, #4caf50)">${Math.round(chargeThreshold * 10) / 10}</text>
+            <text x="${chartW - padR + 4}" y="${yPos(chargePrice) + 3.5}" text-anchor="start"
+              class="plan-threshold-label" fill="var(--vcc-success, #4caf50)">${Math.round(chargePrice * 10) / 10}</text>
           </g>`;
         })() : nothing}
 
         <!-- Discharge threshold line (interactive) -->
-        ${scale && direction !== 'charge' && dischargeThreshold !== null && dischargeThreshold >= scaleMin && dischargeThreshold <= scaleMax ? (() => {
+        ${direction !== 'charge' && dischargePrice !== null ? (() => {
           const dischargeStep = this._state('number', 'discharge_price_threshold')?.attributes?.step ?? 0.01;
           const dischargeScale = { scaleMin, scaleMax, scaleRange, padT, plotH, padL, padR, chartW, step: dischargeStep, direction };
           return svg`
           <g class="threshold-line-group" data-type="discharge"
             @pointerdown=${(e) => this._onThresholdPointerDown(e, 'discharge', dischargeScale)}>
-            <line x1="${padL}" y1="${yPos(dischargeThreshold)}" x2="${chartW - padR}" y2="${yPos(dischargeThreshold)}"
+            <line x1="${padL}" y1="${yPos(dischargePrice)}" x2="${chartW - padR}" y2="${yPos(dischargePrice)}"
               stroke="transparent" stroke-width="22" class="threshold-hit-area" />
-            <line x1="${padL}" y1="${yPos(dischargeThreshold)}" x2="${chartW - padR}" y2="${yPos(dischargeThreshold)}"
+            <line x1="${padL}" y1="${yPos(dischargePrice)}" x2="${chartW - padR}" y2="${yPos(dischargePrice)}"
               stroke="#ff6600" stroke-width="1.5" stroke-dasharray="6,4" class="threshold-visible-line" />
-            <text x="${chartW - padR + 4}" y="${yPos(dischargeThreshold) + 3.5}" text-anchor="start"
-              class="plan-threshold-label" fill="var(--vcc-warning, #ff6600)">${Math.round(dischargeThreshold * 10) / 10}</text>
+            <text x="${chartW - padR + 4}" y="${yPos(dischargePrice) + 3.5}" text-anchor="start"
+              class="plan-threshold-label" fill="var(--vcc-warning, #ff6600)">${Math.round(dischargePrice * 10) / 10}</text>
           </g>`;
         })() : nothing}
 
@@ -3270,15 +3298,15 @@ class VictronChargeControllerCard extends LitElement {
     return { scaleMin, scaleMax };
   }
 
-  _renderPriceDay(plan, chartId, { plots, directional }, cutoffs) {
+  _renderPriceDay(plan, chartId, { plots, directional }, thresholds) {
     const available = plots.map(plot => plan.some(entry => Number.isFinite(entry[plot.priceKey])));
     if (!available.some(Boolean)) return null;
-    if (!directional) return this._renderPriceChart(plan, { ...plots[0], ...cutoffs, chartId });
+    if (!directional) return this._renderPriceChart(plan, { ...plots[0], ...thresholds, chartId });
     return html`<div class="plan-price-plots">
       ${plots.map((plot, index) => html`<div role="group" aria-label=${plot.label}>
         <div class="plan-price-plot-title">${plot.label}</div>
         ${available[index] ? nothing : html`<div class="forecast-status">${plot.unavailable}</div>`}
-        ${this._renderPriceChart(plan, { ...plot, ...cutoffs, chartId: `${chartId}-${plot.direction}` })}
+        ${this._renderPriceChart(plan, { ...plot, ...thresholds, chartId: `${chartId}-${plot.direction}` })}
       </div>`)}
     </div>`;
   }
@@ -3302,8 +3330,9 @@ class VictronChargeControllerCard extends LitElement {
     const tomorrowPlan = this._enrichPlanDisplayState(tomorrow);
 
     const { chargeThreshold: ctCharge, dischargeThreshold: ctDischarge } = cutoffs;
-    const todayChart = this._renderPriceDay(todayPlan, 'today', chart, cutoffs);
-    const tomorrowChart = this._renderPriceDay(tomorrowPlan, 'tomorrow', chart, cutoffs);
+    const thresholds = { ...cutoffs, thresholdContext };
+    const todayChart = this._renderPriceDay(todayPlan, 'today', chart, thresholds);
+    const tomorrowChart = this._renderPriceDay(tomorrowPlan, 'tomorrow', chart, thresholds);
 
     if (!todayChart && !tomorrowChart) {
       return html`
