@@ -77,7 +77,7 @@ const HELP_TEXT = {
       ] },
     { heading: 'Price cutoffs', items: [
       'With Relative Auto Mode off (the default), lines show the absolute price thresholds. With it on, Charge cutoff = maximum reference price minus Charge Price Delta; Discharge cutoff = minimum reference price plus Discharge Price Delta. Deltas are signed ct/kWh. Charge and Discharge Durations limit the selected periods; charging wins overlaps. Permissions and SOC protection still apply.',
-      'Both days use the same current/future reference prices from Charge Plan, including tomorrow or later and prices excluded by blocks or PV Charge. A line shows the cutoff when it falls within the scale. Each directional scale includes its cutoff when prices and the cutoff are available. Hold a cutoff line to drag it. In relative mode this edits the corresponding delta.',
+      'Both days use the same current/future reference prices from Charge Plan, including tomorrow or later and prices excluded by blocks or PV Charge. Prices set the padded scale for each plot across both days. A cutoff line appears anywhere within those limits, including at the endpoints. Hold a cutoff line to drag it. In relative mode this edits the corresponding delta.',
       'Lines reflect current selection cutoffs. Reference prices can refresh without changing the saved schedule; Recalculate and the existing Auto-setting and Recalculation Hours triggers apply the new selection. Switching Relative Auto Mode recalculates only in Auto; restoring it after restart preserves schedules.',
     ] },
     { heading: 'PV forecast requirements',
@@ -467,9 +467,10 @@ class VictronChargeControllerCard extends LitElement {
       this._entityAliases = {};
       if (this._thresholdDrag) {
         // Pointer-up can arrive before the queued render.
-        const { scaleMin, scaleMax, direction } = this._thresholdDrag.scale;
+        const { context: dragContext, type, scale: { scaleMin, scaleMax, direction } } = this._thresholdDrag;
         const plot = this._priceChartData()?.plots.find(plot => plot.direction === direction);
-        if (plot?.scale?.scaleMin !== scaleMin || plot?.scale?.scaleMax !== scaleMax) this._finishThresholdDrag(false);
+        if (plot?.scale?.scaleMin !== scaleMin || plot?.scale?.scaleMax !== scaleMax
+          || !this._thresholdContextMatches(dragContext, type)) this._finishThresholdDrag(false);
       }
     }
     this._hassContext = context;
@@ -3239,7 +3240,7 @@ class VictronChargeControllerCard extends LitElement {
     `;
   }
 
-  _priceChartData(cutoffs = this._priceCutoffs()) {
+  _priceChartData() {
     const { plan, price_formula_configured } = this._state('sensor', 'charge_plan')?.attributes ?? {};
     if (!Array.isArray(plan) || plan.length === 0) return null;
     const [todayDate, tomorrowDate] = [...new Set(plan.map(p => p.date))].sort();
@@ -3255,25 +3256,18 @@ class VictronChargeControllerCard extends LitElement {
     const periods = [...today, ...tomorrow];
     return { todayDate, tomorrowDate, today, tomorrow, directional, plots: plots.map(plot => {
       const prices = periods.map(entry => entry[plot.priceKey]).filter(Number.isFinite);
-      const cutoff = directional ? cutoffs[`${plot.direction}Threshold`] : null;
-      const step = Number.isFinite(cutoff) ? this._sliderLimits(`${plot.direction}_price_threshold`).step : null;
-      const scale = this._priceChartScale(prices, cutoff, step);
-      return { ...plot, scale };
+      return { ...plot, scale: this._priceChartScale(prices) };
     }) };
   }
 
-  _priceChartScale(prices, cutoff = null, step = null) {
+  _priceChartScale(prices) {
     if (!prices.length) return null;
-    const hasCutoff = Number.isFinite(cutoff);
-    const min = hasCutoff ? Math.min(cutoff, ...prices) : Math.min(...prices);
-    const max = hasCutoff ? Math.max(cutoff, ...prices) : Math.max(...prices);
+    const min = Math.min(...prices);
+    const max = Math.max(...prices);
     const range = max - min || 1;
     const scaleMin = Math.min(-1, min);
     const scaleMax = Math.max(1, Math.ceil(max + range * 0.1));
-    if (!hasCutoff) return { scaleMin, scaleMax };
-    // Keep at least one valid threshold step reachable on either side of the line.
-    const padding = Number.isFinite(step) ? Math.max(1, step) : 1;
-    return { scaleMin: Math.min(scaleMin, cutoff - padding), scaleMax: Math.max(scaleMax, cutoff + padding) };
+    return { scaleMin, scaleMax };
   }
 
   _renderPriceDay(plan, chartId, { plots, directional }, cutoffs) {
@@ -3292,7 +3286,7 @@ class VictronChargeControllerCard extends LitElement {
   _renderAutoPlanContent() {
     const thresholdContext = this._syncThresholdContext();
     const cutoffs = this._priceCutoffs(thresholdContext, true);
-    const chart = this._priceChartData(cutoffs);
+    const chart = this._priceChartData();
 
     if (!chart) {
       return html`
