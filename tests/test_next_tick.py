@@ -22,6 +22,7 @@ from custom_components.victron_charge_control.switch import SWITCHES, VictronCCS
 from .conftest import MockState, make_epex_data
 from .test_grid_consumer import consumer, native_consumer, solar_consumer  # noqa: F401
 from .test_ram_setpoint import PERMANENT, RAM, writes
+from .test_tariffs import select_mode, start_hass  # noqa: F401
 
 
 def mode_select(coord):
@@ -100,6 +101,50 @@ async def test_permission_edit_during_force_governs_return_to_schedule(
         await mode.async_select_option(scheduled_mode)
         assert switch.is_on
         assert coord.data.desired_action == action
+
+
+@pytest.mark.parametrize("new_state", ["off", "on"])
+@pytest.mark.parametrize(
+    ("force_mode", "permission", "watts"),
+    [(MODE_FORCE_CHARGE, "charge_allowed", 2000), (MODE_FORCE_DISCHARGE, "discharge_allowed", -2000)],
+)
+async def test_permission_published_while_force_ram_write_is_pending(
+    start_hass, force_mode, permission, watts, new_state,
+):
+    async with start_hass(100, 20, "5") as (hass, coord):
+        switch = f"switch.victron_charge_control_{permission}"
+        await select_mode(hass, force_mode)
+        if new_state == "on":
+            await hass.services.async_call("switch", "turn_off", {"entity_id": switch}, blocking=True)
+        # Settle the initial setpoint and its state-change events so the switch's
+        # next refresh runs immediately and waits for the simulated RAM device.
+        await coord.async_refresh()
+        await hass.async_block_till_done()
+        await coord.async_refresh()
+        assert hass.states.get(switch).state == ("on" if new_state == "off" else "off")
+
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_ram_write(call):
+            entity_id, value = call.data["entity_id"], call.data["value"]
+            if entity_id == RAM and value == watts:
+                started.set()
+                await release.wait()
+            hass.states.async_set(entity_id, str(value))
+
+        hass.services.async_register("number", "set_value", hold_ram_write)
+        coord.charge_power = coord.discharge_power = 2000
+        edit = asyncio.create_task(hass.services.async_call(
+            "switch", f"turn_{new_state}", {"entity_id": switch}, blocking=True,
+        ))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            assert not edit.done()
+            assert hass.states.get(switch).state == new_state
+        finally:
+            release.set()
+            await edit
+        assert float(hass.states.get(RAM).state) == watts
 
 
 async def test_small_power_edit_writes_once_despite_lagged_readback(consumer):
