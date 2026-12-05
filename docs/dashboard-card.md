@@ -19,7 +19,7 @@ Choose a view in the card editor or with the `view` field:
 
 | View | Purpose |
 | --- | --- |
-| `overview` | Select the control mode, allow charging or discharging, and see the grid target calculation. |
+| `overview` | Select the control mode, set permissions for scheduled Charge and Discharge, and see the grid target calculation. |
 | `settings` | Adjust power limits, price limits, and other controls. This is the default view. |
 | `plan` | View prices, edit the schedule for today and tomorrow, and manage fixed plans. |
 | `history` | View grid cost, revenue, import, and export by day, week, month, or year. |
@@ -27,6 +27,8 @@ Choose a view in the card editor or with the `view` field:
 ## Overview
 
 ![Overview card with mode controls and a grid target breakdown](assets/screenshots/overview_card.png)
+
+Charge Allowed and Discharge Allowed apply to scheduled Charge and Discharge in Auto and Manual. You can change them during either Force mode, and the latest settings apply when you return to Auto or Manual.
 
 Overview shows how mode power, solar power, Grid Consumer, and signed battery feedback contribute to the grid target.
 Zero battery feedback is hidden; older controller calculations without that term remain supported.

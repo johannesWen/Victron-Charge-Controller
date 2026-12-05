@@ -39,7 +39,7 @@ const HELP_TEXT = {
   overview: [
     { heading: 'Mode and permissions', items: [
       'Select Off, Auto, Manual, Force Charge or Force Discharge. The question mark beside Mode explains each mode.',
-      'Charge Allowed and Discharge Allowed control permission for grid charging and battery discharge. PV charging operates independently of Charge Allowed. Click a switch name for details.',
+      'Charge Allowed and Discharge Allowed govern scheduled grid charging and discharging in Auto and Manual. You can change either switch during a Force mode, and its latest value applies when you return to Auto or Manual. Click a switch name for details.',
       'Use Settings to adjust powers, battery limits, price thresholds and schedules.',
     ] },
     { heading: 'Grid setpoint calculation', items: [
@@ -56,7 +56,7 @@ const HELP_TEXT = {
       'Press and hold a slider knob to unlock it, then move it to the value you want. Its help dialog shows the smallest value, largest value and step size.',
       'Example: Charge Duration moves in 0.25-hour steps. A value of 1.5 h means 1 hour and 30 minutes.',
       'Set Buy price for grid imports and Sell price for grid exports in ct/kWh. Press Enter or leave the field to save. Clear either field to use the EPEX spot price with that direction’s formula.',
-      'Choose a mode to decide when the controller runs. Auto chooses times by price; Manual follows your choices in the Plan card. Battery level limits and permission switches still apply.',
+      'Choose a mode to decide when the controller runs. Auto chooses times by price and Manual follows your choices in the Plan card. Both use the permission switches for scheduled Charge and Discharge. Battery level limits apply in every active mode.',
     ] },
     { heading: 'Understand the numbers', items: [
       'SOC means battery level: 50% is half full. PV means solar power. W and kW measure power; 1000 W is 1 kW. Prices are in cents per kilowatt-hour, written ct/kWh.',
@@ -162,8 +162,8 @@ const SETTINGS_HELP = {
     { heading: 'Off', items: ['Uses Idle Setpoint as the grid power target. It does not turn off your Victron system or stop battery use controlled by Victron.', 'Example: with Idle Setpoint at 0 W, the controller asks for no net grid import or export. This is a target, not a guarantee.'] },
     { heading: 'Auto', items: ['Chooses charging and discharging times from the available electricity prices. Absolute mode uses fixed price limits; Relative mode uses price differences. Both use Charge and Discharge Durations.', 'Example: set Charge Price Threshold to 10 ct/kWh and Charge Duration to 2 h. Auto chooses up to 2 hours of the cheapest available times at 10 ct/kWh or less.', 'Blocked hours are skipped. Your fixed plan or changes in the Plan card can replace the automatic choices. Charge Allowed, Discharge Allowed and battery level limits still apply.'] },
     { heading: 'Manual', items: ['Uses the times you choose in the Plan card and any active fixed plan. It does not choose times by price. Outside those times, it uses Idle Setpoint.', 'Example: choose Charge from 01:00 to 02:00 in the Plan card. Manual follows that choice if charging is allowed and the battery is below its limit.', 'Recalculation Hours clear your manual Charge and Discharge times and apply the active fixed plan again. Battery level limits and permission switches still apply.'] },
-    { heading: 'Force Charge', items: ['Requests charging now at Charge Power, without waiting for the schedule or a low price.', 'Example: use this when you want to charge before a trip, even if the current hour is blocked for automatic charging.', 'Charge Allowed must be on. Max SOC, the restart buffer and grid power limits still apply. Force Charge stays selected until you change the mode.'] },
-    { heading: 'Force Discharge', items: ['Requests discharging now, without waiting for the schedule or a high price.', 'Example: use this to request discharge during an hour that Auto did not select.', 'Discharge Allowed must be on. Battery level limits, the restart buffer and export limits still apply. At Min SOC, only spare solar power may be exported if a solar surplus sensor is configured. Force Discharge stays selected until you change the mode.'] },
+    { heading: 'Force Charge', items: ['Requests charging now at Charge Power, even with Charge Allowed off.', 'Example: use this when you want to charge before a trip, even if the current hour is blocked for automatic charging.', 'Max SOC, SOC Hysteresis and grid power limits still apply. Force Charge stays selected until you change the mode.'] },
+    { heading: 'Force Discharge', items: ['Requests discharging now, even with Discharge Allowed off.', 'Example: use this to request discharge during an hour that Auto did not select.', 'Min SOC, SOC Hysteresis and export limits still apply. At Min SOC, only spare solar power may be exported if a solar surplus sensor is configured. Force Discharge stays selected until you change the mode.'] },
   ],
   absolute_auto_mode: [
     'Absolute is the default Auto setting, with the switch to the left. You set fixed price limits and how much time Auto may choose for charging and discharging.',
@@ -200,14 +200,14 @@ const SETTINGS_HELP = {
     'Use a sensor that updates promptly. A sensor that repeatedly sends an old measurement can look fresh. Delayed readings can make the requested power rise and fall repeatedly. You can turn the switch off during a sensor outage. Battery level limits, grid limits and reduced feed-in limits still apply; the battery may not reach the requested power.',
   ],
   charge_allowed: [
-    'Allows the controller to request grid charging, both in the schedule and in Force Charge. Turning it off keeps the schedule but stops those charging requests.',
-    'Example: a Charge period is planned for 02:00. With Charge Allowed off, the controller uses Idle instead. Turn it on again to allow planned charging.',
+    'Allows scheduled grid charging in Auto and Manual. You can change it in any mode, and Force Charge works with it off.',
+    'Example: turn Charge Allowed off while Force Charge is running. Forced charging continues as long as battery limits allow it. If you switch back to Manual during a planned 02:00 Charge period, the controller skips that period while Charge Allowed is off.',
     'PV Charge can still use spare solar power, and Grid Consumer can still request grid import during Idle or PV Charge. Max SOC still limits both grid charging and PV Charge.',
   ],
   discharge_allowed: [
-    'Allows scheduled discharge and Force Discharge. Turning it off keeps the schedule but makes those requests use Idle instead.',
-    'Example: a Discharge period is planned for 18:00. Turn this off to stop the controller from requesting that discharge without deleting the plan.',
-    'It also stops the solar-only part of discharge near Min SOC. It does not stop export during PV Charge or battery use controlled separately by Victron.',
+    'Allows scheduled discharge in Auto and Manual, including solar-only export near Min SOC during a Discharge period. You can change it in any mode, and Force Discharge works with it off.',
+    'Example: turn Discharge Allowed off while Force Discharge is running. Forced discharge continues as long as battery limits allow it. If you switch back to Auto during a planned 18:00 Discharge period, the controller skips that period while Discharge Allowed is off.',
+    'Export during PV Charge and battery use controlled separately by Victron operate independently of this switch.',
   ],
   disable_discharge: [
     'Stops battery discharge through the linked Maximum discharge power setting during regular Charge periods and Force Charge. The controller writes a limit of 0 W every 5 seconds. PV Charge is not included.',
@@ -219,7 +219,7 @@ const SETTINGS_HELP = {
   charge_power: [
     'Sets the grid import target during Charge, in watts. With Battery Power Control active, it sets the desired battery charging power instead. 1000 W is 1 kW.',
     'Example: without Battery Power Control or Grid Consumer, a 3000 W setting requests 3000 W from the grid. If your home uses 1000 W and there is no solar power, about 2000 W may be left for the battery.',
-    'With Battery Power Control, a 3000 W setting asks for 3000 W into the battery and adjusts the grid request to try to reach it. If battery readings fail, normal grid control returns. Max Grid Setpoint and device limits can reduce power. Charge Allowed and battery level limits must allow charging.',
+    'With Battery Power Control, a 3000 W setting asks for 3000 W into the battery and adjusts the grid request to try to reach it. If battery readings fail, normal grid control returns. Max Grid Setpoint and device limits can reduce power. Battery level limits apply to all charging requests, and scheduled grid charging requires Charge Allowed.',
   ],
   discharge_power: [
     'Sets the battery part of the discharge request, in watts. Normally, the controller adds spare solar power, averaged over 15 minutes, to work out the requested grid export.',
@@ -248,7 +248,7 @@ const SETTINGS_HELP = {
     'Example: Max SOC is 90% and the buffer is 2. Charging stops at 90% and can restart only below 88%. With Min SOC at 20%, full discharge changes to solar-only export at 20% and can restart only above 22%.',
     'With a solar surplus sensor, solar-only export stops at Min SOC minus the buffer, never below 0%. It can restart at Min SOC. In the example, it stops at 18% and restarts at 20%. Without that sensor, discharge stops at 20% and waits until the level is above 22%.',
     'After a restart, discharge starts stopped below Min SOC. With a solar surplus sensor, it starts in solar-only mode from Min SOC through Min SOC plus the buffer, including the upper value. Full discharge starts only above that upper value. Without the sensor, it stays stopped until above the upper value.',
-    'With a buffer of 0, discharge stops at or below Min SOC and can run fully above it. Charging stops at Max SOC and can restart below Max SOC. These rules still need the relevant permission switch and a planned or forced action.',
+    'With a buffer of 0, discharge stops at or below Min SOC and can run fully above it. Charging stops at Max SOC and can restart below Max SOC. These SOC rules apply to both scheduled and forced actions.',
   ],
   idle_setpoint: [
     'Sets the grid power target when the controller is Idle: for example, outside planned times, at a battery level limit, or in Off mode. Positive watts mean grid import; negative watts mean export. Zero aims for no net grid flow.',
@@ -283,7 +283,7 @@ const SETTINGS_HELP = {
   discharge_price_threshold: [
     'In Absolute mode, sets the lowest export price Auto may choose for discharge, in cents per kWh (ct/kWh). A price exactly at the limit is included.',
     'Example: at 20 ct/kWh, prices of 20 and 25 can be selected; 18 cannot. Auto picks the highest matching prices, up to Discharge Duration. Raising this limit makes fewer periods match.',
-    'Changing it in Auto rebuilds the schedule. Force Discharge and times you choose manually or through a fixed plan do not use this price test. Discharge Allowed and battery level limits still apply.',
+    'Changing it in Auto rebuilds the schedule. This threshold applies when Auto chooses discharge periods by price. Scheduled discharge requires Discharge Allowed, and battery level limits apply in all modes.',
   ],
   grid_feed_in_control: [
     'Changes the linked Victron export limit based on the current EPEX export price. Below Price Threshold it uses Reduced Max Feed-in. At the threshold or above, it uses Default Max Feed-in.',
@@ -314,12 +314,12 @@ const SETTINGS_HELP = {
   blocked_charging_hours: [
     'Choose hours that Auto should skip when selecting grid charging times. A selected hour is blocked every day, using the Home Assistant time zone. Click it again to remove the block.',
     'Example: select 18 to stop Auto from choosing grid charging between 18:00 and 19:00 each day.',
-    'A time you choose yourself in the Plan card or an active fixed plan can still use that hour. Force Charge ignores these blocks, and PV Charge is not blocked by them. Charge Allowed and battery level limits still apply.',
+    'A time you choose yourself in the Plan card or an active fixed plan can still use that hour. Force Charge and PV Charge can use blocked hours. Scheduled grid charging requires Charge Allowed, and battery level limits apply in all modes.',
   ],
   blocked_discharging_hours: [
     'Choose hours that Auto should skip when selecting discharge times. A selected hour is blocked every day, using the Home Assistant time zone. Click it again to remove the block.',
     'Example: select 07 and 08 to stop Auto from choosing discharge between 07:00 and 09:00 each day.',
-    'A time you choose yourself in the Plan card or an active fixed plan can still use those hours. Force Discharge ignores these blocks. Discharge Allowed and battery level limits still apply.',
+    'A time you choose yourself in the Plan card or an active fixed plan can still use those hours. Force Discharge can use blocked hours. Scheduled discharge requires Discharge Allowed, and battery level limits apply in all modes.',
   ],
   replan_hours: [
     'Choose when the schedule is refreshed each day, using the Home Assistant time zone. The update runs at the start of each selected hour.',
