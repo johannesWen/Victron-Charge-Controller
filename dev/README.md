@@ -138,17 +138,27 @@ at `http://homeassistant:8123`, for example:
 HA_TOKEN="your-long-lived-token" ./dev/backfill_cost_statistics.py --url http://homeassistant:8123 --days 30
 ```
 
-## Running the dev stack
+## Build the bundled card
 
-The card is built from `frontend/` and shipped inside the integration under
-`custom_components/victron_charge_control/static/`. Build it first, then start
-the dev container:
+The card uses Lit and Rollup. Its source is in [`frontend/`](../frontend/).
+From the repository root, install the frontend dependencies and build the card:
 
 ```bash
 cd frontend
 npm install
-npm run build     # writes custom_components/victron_charge_control/static/victron-charge-controller-card.js
-cd ..
+npm run build     # writes ../custom_components/victron_charge_control/static/victron-charge-controller-card.js
+```
+
+Run `npm run watch` from `frontend/` to rebuild on source changes. Git ignores
+the generated `static/` directory. The release build includes the bundled
+card in `victron_charge_control.zip`.
+
+## Running the dev stack
+
+After [building the card](#build-the-bundled-card), start the standalone
+Home Assistant container from the repository root:
+
+```bash
 docker compose up -d
 ```
 
@@ -160,6 +170,25 @@ Lovelace `resources:` entry is required. Stop the stack with:
 ```bash
 docker compose down
 ```
+
+## Preview the documentation site
+
+From the repository root, install the documentation dependencies in a Python
+virtual environment and start the Zensical preview server:
+
+```bash
+python3 -m venv ~/.venvs/victron-docs
+source ~/.venvs/victron-docs/bin/activate
+python -m pip install -r requirements-docs.txt
+zensical serve
+```
+
+To check the production build locally, run `zensical build --clean --strict`
+from the repository root with the same environment activated.
+
+Before the first publication, set the repository’s **Settings → Pages → Build
+and deployment → Source** to **GitHub Actions**. The Pages workflow builds and
+publishes the documentation from the repository.
 
 ## Backfill Cost Statistics
 
