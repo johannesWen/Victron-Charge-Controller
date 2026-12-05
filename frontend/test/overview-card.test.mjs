@@ -383,8 +383,9 @@ test('Battery Power Control help explains configuration, sampling, coexistence a
   binding(label, '@click')({ currentTarget: {} });
   const rendered = card._renderHelpDialog('settings', 'Settings');
   for (const text of ['W or kW', 'positive when charging', 'negative when discharging', 'starts off',
-    'keeps your choice after a restart', 'PV Charge', 'solar-only discharge', 'each new reading once', '5 seconds',
-    '120 seconds', 'changing the grid target before adjusting again', 'solar surplus and Grid Consumer adjustments',
+    'keeps your choice after a restart', 'report timestamps must be at most 12 seconds apart', 'PV Charge',
+    'solar-only discharge', 'each new reading once', '5 seconds after changing the grid target before adjusting again',
+    '120 seconds', 'solar surplus and Grid Consumer adjustments',
     'Battery level limits', 'battery may not reach the requested power', 'new target 4000 W']) {
     assert.ok(rendered.includes(text), text);
   }
