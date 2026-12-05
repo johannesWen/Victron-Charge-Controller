@@ -415,6 +415,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._last_setpoint_settings: SetpointSettings | None = None
         self._setpoint_write_pending = False
         self._ram_report_at_write: datetime | None = None
+        self._ram_write_uncertain = False
         self._last_ram_write: float | None = None
         self._last_applied_permanent: float | None = None
         self._last_permanent_write: float | None = None
@@ -2011,8 +2012,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             allow_unknown=True,
         )
         self._setpoint_write_pending = applied is False
-        if applied:
+        if applied is not None:
+            # Even a timed-out command may have reached the device. Only feedback
+            # reported after its completion can resolve that uncertainty.
             self._ram_report_at_write = self._last_reported(battery_entity)
+            self._ram_write_uncertain = not applied
+        if applied:
             if battery_generation == self._battery_generation and battery_entity == self._ac_grid_setpoint_entity:
                 if battery_write:
                     if target_setpoint != self._battery_baseline:
@@ -2540,22 +2545,25 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         # this target, including after an in-flight edit.
         current = self._get_entity_float(self._ac_grid_setpoint_entity)
         stale = self._last_reported(self._ac_grid_setpoint_entity) == self._ram_report_at_write
-        last_matches = self._last_applied_setpoint == setpoint
-        confirmed = current == setpoint and (last_matches or not stale)
+        last_matches = not self._ram_write_uncertain and self._last_applied_setpoint == setpoint
         if active:
             self._idle_correction_pending = True
             due = self._ram_refresh_due or self._last_ram_write is None or (
                 self.hass.loop.time() - self._last_ram_write >= RAM_REFRESH_SECONDS
             )
             # Idle with a consumer/limit adjustment is still active control.
+            confirmed = current == setpoint and (last_matches or not stale)
             edited = self._setpoint_write_pending and not confirmed
             await self._apply_setpoint(
                 setpoint, action=None if action == ACTION_IDLE else action, force=due or edited,
             )
         else:
+            # Until the device reports again, the completed idle command is the
+            # best evidence available. A fresh divergent value needs correction.
+            idle_applied = last_matches if stale or current is None else current == setpoint
             needs_idle = (
                 self._idle_correction_pending
-                or (not confirmed and (current is not None or not last_matches))
+                or not idle_applied
                 or self._grid_consumer_clear_pending
                 or self._battery_clear_pending
             )

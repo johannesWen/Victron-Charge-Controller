@@ -117,7 +117,7 @@ async def apply_setpoint(
             {"entity_id": entity_id, "value": target_setpoint},
             blocking=True,
         )
-    except HomeAssistantError:
+    except (HomeAssistantError, TimeoutError):
         _LOGGER.warning("Failed to write grid setpoint %s", entity_id, exc_info=True)
         return False
     if on_log is not None:

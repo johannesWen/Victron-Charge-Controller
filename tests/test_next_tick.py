@@ -419,3 +419,69 @@ async def test_same_ram_state_reported_again_after_write_can_confirm_new_target(
 
     assert coord.data.target_setpoint == 2000
     assert writes(coord) == []
+
+
+@pytest.mark.parametrize(
+    ("report_timing", "error"),
+    [("cached", TimeoutError), ("during_timeout", HomeAssistantError), ("after_timeout", TimeoutError)],
+)
+async def test_grid_limit_supersedes_ram_command_with_uncertain_outcome(consumer, report_timing, error):
+    coord, _, _, _, states = consumer
+    power = number(coord, "charge_power")
+    limit = number(coord, "max_grid_setpoint")
+    await power.async_set_native_value(2000)
+    service = coord.hass.services.async_call
+    service.reset_mock()
+    device_watts = 2000
+
+    async def device_write(domain, name, data, **kwargs):
+        nonlocal device_watts
+        assert data["entity_id"] == RAM
+        device_watts = data["value"]
+        if device_watts == 5000:
+            if report_timing == "during_timeout":
+                states[RAM] = MockState("2000")  # An earlier command's delayed echo.
+            raise error("response timed out")
+
+    service.side_effect = device_write
+    await power.async_set_native_value(5000)
+    assert device_watts == 5000
+    assert coord.data.desired_action == ACTION_CHARGE
+    if report_timing == "after_timeout":
+        device_watts = 2000  # Device was independently returned to the new limit.
+        states[RAM] = MockState("2000")
+
+    await limit.async_set_native_value(2000)
+
+    assert coord.data.target_setpoint == device_watts == 2000
+    assert writes(coord) == ([5000] if report_timing == "after_timeout" else [5000, 2000])
+
+
+async def test_settled_idle_edit_retries_only_after_failure_or_fresh_divergence(consumer):
+    coord, _, _, _, states = consumer
+    await mode_select(coord).async_select_option(MODE_MANUAL)
+    service = coord.hass.services.async_call
+    service.reset_mock()
+    device_write = service.side_effect
+    fail_once = True
+
+    async def lagged_ram(domain, name, data, **kwargs):
+        nonlocal fail_once
+        if data["entity_id"] != RAM:
+            await device_write(domain, name, data, **kwargs)
+        elif fail_once:
+            fail_once = False
+            raise HomeAssistantError("RAM write rejected")
+        # Otherwise the RAM write succeeded while the reported value remains zero.
+
+    service.side_effect = lagged_ram
+    await number(coord, "idle_setpoint").async_set_native_value(100)
+    await coord.async_request_refresh()  # Retry the rejected idle edit.
+    await coord.async_request_refresh()  # The successful retry still has the old echo.
+
+    assert writes(coord) == [100, 100]
+    states[RAM] = MockState("0")  # A newer device report diverges from idle.
+    await coord.async_request_refresh()
+    await coord.async_request_refresh()
+    assert coord.data.target_setpoint == 100
+    assert writes(coord) == [100, 100, 100]
