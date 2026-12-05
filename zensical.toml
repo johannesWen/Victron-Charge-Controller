@@ -35,3 +35,15 @@ nav = [
 [project.theme]
 language = "en"
 features = ["navigation.sections", "navigation.footer", "content.code.copy"]
+
+[[project.theme.palette]]
+scheme = "slate"
+primary = "light blue"
+accent = "orange"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to light mode"
+
+[[project.theme.palette]]
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
