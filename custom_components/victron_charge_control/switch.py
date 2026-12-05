@@ -141,6 +141,9 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
             return {
                 "source_entity": self.coordinator.battery_power_entity,
                 "power_w": self.coordinator.battery_power,
+                "grid_source_entity": self.coordinator.grid_power_entity,
+                "grid_power_w": self.coordinator.grid_power,
+                "feedback_source": self.coordinator.feedback_source,
                 "feedback_status": self.coordinator.battery_feedback_status,
             }
         if self.entity_description.key == "grid_consumer_enabled":

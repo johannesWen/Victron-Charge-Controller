@@ -223,8 +223,8 @@ def compute_setpoint(
     ``is_reduced`` is True when the reduced grid feed-in mode is active.
     PV-Charge, Discharge, and feedback-controlled Charge are clamped
     to the reduced export limit when ``is_reduced`` is true.
-    ``battery_feedback`` contains the successful applied grid watts and
-    measured battery watts; it replaces surplus and consumer compensation.
+    ``battery_feedback`` contains grid watts (measured or last successfully
+    written) and measured battery watts. It replaces surplus and consumer compensation.
     If supplied, ``calculation`` receives the signed additive terms.
     """
     setting = idle_setpoint
@@ -258,8 +258,8 @@ def compute_setpoint(
         action == ACTION_CHARGE
         or (action == ACTION_DISCHARGE and not discharge_solar_only)
     ):
-        applied, measured = battery_feedback
-        feedback = applied - measured
+        grid, battery = battery_feedback
+        feedback = grid - battery
         pv_charge = surplus_contribution = grid_consumer_offset = 0.0
         raw = setting + feedback
 

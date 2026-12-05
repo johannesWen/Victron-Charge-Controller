@@ -35,6 +35,7 @@ from .const import (
     ACTION_PV_CHARGE,
     CONF_AC_GRID_SETPOINT_ENTITY,
     CONF_BATTERY_POWER_ENTITY,
+    CONF_GRID_POWER_ENTITY,
     CONF_BATTERY_SOC_ENTITY,
     CONF_DC_COUPLED_PV_FEED_IN_ENTITY,
     CONF_EPEX_SPOT_ENTITY,
@@ -150,7 +151,19 @@ from .forecast import SolcastForecastCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
+_MAX_POWER_REPORT_AGE = timedelta(seconds=120)
+_MAX_GRID_BATTERY_SKEW = timedelta(seconds=5)
+
 type _TariffSaveRequest = tuple[Mapping[str, Any], dict[str, list[str]] | None]
+
+
+@dataclass(frozen=True)
+class PowerReport:
+    watts: float
+    reported: datetime
+
+    def newer_than(self, consumed: datetime | None) -> bool:
+        return consumed is None or self.reported > consumed
 
 
 def _configured_tariffs(data: Mapping[str, Any]) -> dict[str, list[str]]:
@@ -312,6 +325,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._grid_consumer_clear_pending = False
         self._grid_consumer_may_be_applied = False
         self._battery_power_entity: str | None = entry.data.get(CONF_BATTERY_POWER_ENTITY) or None
+        self._grid_power_entity: str | None = entry.data.get(CONF_GRID_POWER_ENTITY) or None
         self._battery_power_control_enabled = False
         self._battery_feedback_status = "disabled"
         self._battery_feedback: tuple[float, float] | None = None
@@ -319,6 +333,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._battery_baseline: float | None = None
         self._battery_report_after: datetime | None = None
         self._battery_last_report: datetime | None = None
+        self._grid_last_report: datetime | None = None
         self._battery_next_sample: datetime | None = None
         self._battery_target: float | None = None
         self._battery_generation = 0
@@ -508,6 +523,10 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         return self._battery_power_entity
 
     @property
+    def grid_power_entity(self) -> str | None:
+        return self._grid_power_entity
+
+    @property
     def battery_power_control_enabled(self) -> bool:
         return self._battery_power_control_enabled
 
@@ -519,13 +538,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._reset_battery_feedback()
         self._battery_feedback_status = "waiting" if enabled else "disabled"
 
-    @property
-    def battery_power(self) -> float | None:
-        """Read fresh, signed battery watts; reports, not value changes, define age."""
-        state = self.hass.states.get(self._battery_power_entity) if self._battery_power_entity else None
+    def _power_report(self, entity: str | None) -> PowerReport | None:
+        """Read signed watts and the timestamp of this report, including repeats."""
+        state = self.hass.states.get(entity) if entity else None
         if state is None or state.attributes.get("unit_of_measurement") not in ("W", "kW"):
             return None
-        if (dt_util.utcnow() - state.last_reported).total_seconds() > 120:
+        if not timedelta(0) <= dt_util.utcnow() - state.last_reported <= _MAX_POWER_REPORT_AGE:
             return None
         try:
             power = float(state.state)
@@ -533,7 +551,28 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             return None
         if state.attributes["unit_of_measurement"] == "kW":
             power *= 1000
-        return power if math.isfinite(power) else None
+        return PowerReport(power, state.last_reported) if math.isfinite(power) else None
+
+    @property
+    def battery_power(self) -> float | None:
+        report = self._power_report(self._battery_power_entity)
+        return report.watts if report else None
+
+    @property
+    def grid_power(self) -> float | None:
+        report = self._power_report(self._grid_power_entity)
+        return report.watts if report else None
+
+    @property
+    def feedback_source(self) -> str | None:
+        if self._battery_action is None:
+            return None
+        if self._grid_power_entity and (
+            (self.control_mode == MODE_FORCE_CHARGE and self._battery_action == ACTION_CHARGE)
+            or (self.control_mode == MODE_FORCE_DISCHARGE and self._battery_action == ACTION_DISCHARGE)
+        ):
+            return "grid_and_battery"
+        return "battery_only"
 
     @property
     def battery_feedback_status(self) -> str:
@@ -549,6 +588,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._battery_baseline = None
         self._battery_report_after = None
         self._battery_last_report = None
+        self._grid_last_report = None
         self._battery_next_sample = None
         self._battery_target = None
 
@@ -564,31 +604,63 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if not eligible:
             self._battery_feedback_status = "inactive" if self.battery_power_control_enabled else "disabled"
             return
-        power = self.battery_power
-        if power is None:
-            if self._battery_feedback_status != "fallback":
-                self._reset_battery_feedback()
-                self._battery_action = context
-            self._battery_feedback_status = "fallback"
+        battery = self._power_report(self._battery_power_entity)
+        paired = self.feedback_source == "grid_and_battery"
+        grid = self._power_report(self._grid_power_entity) if paired else None
+        if battery is None or (paired and (
+            grid is None or self._grid_power_entity == self._battery_power_entity
+            or abs(grid.reported - battery.reported) > _MAX_GRID_BATTERY_SKEW
+        )):
+            self._fall_back_battery_feedback()
             return
         self._battery_feedback_status = "active" if self._battery_feedback is not None else "waiting"
-        if self._battery_baseline is None:
-            return
-        # Retry an unconfirmed target before accepting a newer measurement.
-        if self._battery_target is not None and self._battery_target != self._battery_baseline:
+        if self._battery_baseline is None or self._battery_clear_pending:
             return
         now = dt_util.utcnow()
-        reported = self.hass.states.get(self._battery_power_entity).last_reported
+        new_reports = battery.newer_than(self._battery_last_report) and (
+            grid is None or grid.newer_than(self._grid_last_report)
+        )
+        earliest = min(battery.reported, grid.reported) if grid else battery.reported
+        settled = self._battery_report_after is None or earliest >= self._battery_report_after
         if (
-            (self._battery_last_report is not None and reported <= self._battery_last_report)
-            or (self._battery_report_after is not None and reported < self._battery_report_after)
+            grid and new_reports and self._battery_report_after is not None
+            and earliest < self._battery_report_after <= max(battery.reported, grid.reported)
+        ):
+            # Only one of the two new reports reflects the settled command.
+            self._fall_back_battery_feedback()
+            return
+        if (
+            self._battery_target not in (None, self._battery_baseline)
+            or not new_reports or not settled
             or (self._battery_next_sample is not None and now < self._battery_next_sample)
         ):
+            # A failed write may pin an older correction while both sensors keep reporting.
+            if self._grid_last_report is not None and self._battery_last_report is not None:
+                oldest = min(self._grid_last_report, self._battery_last_report)
+                if now - oldest > _MAX_POWER_REPORT_AGE:
+                    self._fall_back_battery_feedback()
             return
-        self._battery_feedback = (self._battery_baseline, power)
-        self._battery_last_report = reported
+        self._battery_feedback = (grid.watts if grid else self._battery_baseline, battery.watts)
+        self._battery_last_report = battery.reported
+        self._grid_last_report = grid.reported if grid else None
         self._battery_next_sample = now + timedelta(seconds=RAM_REFRESH_SECONDS)
         self._battery_feedback_status = "active"
+
+    def _fall_back_battery_feedback(self) -> None:
+        if self._battery_feedback_status == "fallback":
+            return
+        if self.feedback_source == "grid_and_battery":
+            # Keep the last write's settling deadline and the consumed timestamps.
+            # A staggered report can complete a pair while open-loop power is unchanged.
+            self._battery_clear_pending |= self._battery_feedback is not None
+            self._battery_generation += 1
+            self._battery_feedback = None
+            self._battery_target = None
+        else:
+            action = self._battery_action
+            self._reset_battery_feedback()
+            self._battery_action = action
+        self._battery_feedback_status = "fallback"
 
     @callback
     def _listen_battery_power(self) -> None:
@@ -601,14 +673,18 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         @callback
         def _changed(_event: Any) -> None:
             # Valid reports are sampled by the existing five-second control loop.
-            if self.battery_power_control_enabled and self.battery_power is None:
-                self._reset_battery_feedback()
+            if self.battery_power_control_enabled and (
+                self.battery_power is None
+                or (self.feedback_source == "grid_and_battery" and self.grid_power is None)
+            ):
+                self._fall_back_battery_feedback()
                 self.hass.async_create_task(self.async_request_refresh())
             self.async_update_listeners()
 
-        self._battery_unsub = async_track_state_change_event(
-            self.hass, [self._battery_power_entity], _changed
-        )
+        entities = [self._battery_power_entity]
+        if self._grid_power_entity:
+            entities.append(self._grid_power_entity)
+        self._battery_unsub = async_track_state_change_event(self.hass, entities, _changed)
 
     @property
     def max_discharge_power_entity(self) -> str | None:
@@ -830,13 +906,17 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def update_entity_references(self, data: dict[str, Any]) -> None:
         """Update entity references from config entry data."""
         battery_entity = data.get(CONF_BATTERY_POWER_ENTITY) or None
+        grid_entity = data.get(CONF_GRID_POWER_ENTITY) or None
         battery_changed = (
             battery_entity != self._battery_power_entity
+            or grid_entity != self._grid_power_entity
             or data[CONF_AC_GRID_SETPOINT_ENTITY] != self._ac_grid_setpoint_entity
+            or data[CONF_GRID_SETPOINT_ENTITY] != self._grid_setpoint_entity
         )
         if battery_changed:
             self._reset_battery_feedback()
             self._battery_power_entity = battery_entity
+            self._grid_power_entity = grid_entity
             if battery_entity is None:
                 self._battery_power_control_enabled = False
             self._listen_battery_power()
@@ -1997,6 +2077,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         battery_clearing = self._battery_clear_pending
         battery_write = self.battery_power_control_enabled and self._battery_action == action and (
             self._battery_feedback_status in ("waiting", "active")
+            or self.feedback_source == "grid_and_battery"
+        )
+        needs_settling = (
+            self._ram_write_uncertain or target_setpoint != self._battery_baseline
+            or target_setpoint != self._last_applied_setpoint
         )
         applied = await actuation_apply_setpoint(
             self.hass,
@@ -2007,7 +2092,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             setpoint_deadband=self.setpoint_deadband,
             enforce_export_limit=action == ACTION_DISCHARGE and self._discharge_solar_only,
             force=force or clearing or battery_clearing or (
-                battery_write and target_setpoint != self._battery_baseline
+                battery_write and self._battery_feedback_status != "fallback"
+                and target_setpoint != self._battery_baseline
             ),
             allow_unknown=True,
         )
@@ -2020,7 +2106,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if applied:
             if battery_generation == self._battery_generation and battery_entity == self._ac_grid_setpoint_entity:
                 if battery_write:
-                    if target_setpoint != self._battery_baseline:
+                    if needs_settling:
                         self._battery_report_after = dt_util.utcnow() + timedelta(seconds=RAM_REFRESH_SECONDS)
                     self._battery_baseline = target_setpoint
                 if battery_clearing:
@@ -2375,7 +2461,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         )
         sensors = (
             soc, self._grid_consumer_generation, self._battery_generation,
-            self.battery_power if self.battery_power_control_enabled else None,
+            self._power_report(self._battery_power_entity) if self.battery_power_control_enabled else None,
+            self._power_report(self._grid_power_entity) if self.feedback_source == "grid_and_battery" else None,
         )
         return required, sensors
 

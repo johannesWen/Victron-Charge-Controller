@@ -331,6 +331,18 @@ for (const [status, message] of [
   assert.ok(!card._renderBatteryPowerControl().includes(message));
 });
 
+for (const [status, message] of [
+  ['waiting', 'Waiting for settled grid and battery reports'],
+  ['active', 'Measured grid and battery power'],
+  ['fallback', 'Grid and battery reports cannot be paired'],
+]) test(`Battery Power Control explains ${status} paired feedback`, () => {
+  const { card, states, prefix } = setup();
+  states[`switch.${prefix}_battery_power_control`] = { state: 'on', attributes: {
+    source_entity: 'sensor.battery', feedback_status: status, feedback_source: 'grid_and_battery',
+  } };
+  assert.ok(card._renderBatteryPowerControl().includes(message));
+});
+
 for (const sign of [1, -1]) test(`Overview includes signed battery feedback and clamps (${sign})`, () => {
   const { card, states, prefix } = setup();
   const sensor = states[`sensor.${prefix}_target_setpoint`];

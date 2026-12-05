@@ -194,6 +194,7 @@ const SETTINGS_HELP = {
     'Uses the measured battery power to adjust the grid target. Charge Power becomes the power you want going into the battery. Discharge Power becomes the power you want coming out of it. It also works in Force modes.',
     'Example: Charge Power is 3000 W, the grid target is 3000 W, but only 2000 W reaches the battery. The controller asks for 1000 W more from the grid, making the new target 4000 W. Grid and device limits can reduce that request.',
     'Choose Battery power sensor during integration setup, Configure or Reconfigure. It must report W or kW: positive when charging and negative when discharging. 1000 W is 1 kW. The switch starts off and keeps your choice after a restart.',
+    'For Force Charge and full Force Discharge, you can also select a Grid power sensor measuring net active power at the controlled grid connection and across the same phases. Import is positive and export is negative. With this meter the grid target is measured grid power plus desired battery power minus measured battery power. Both readings must arrive within five seconds of each other.',
     'Household loads and solar power are already included in the measured result. While this control is active, it replaces the separate solar surplus and Grid Consumer adjustments. PV Charge, solar-only discharge near Min SOC, Idle and Off keep their usual behavior.',
     'At startup, the controller uses the normal grid target until battery readings are ready. It uses each new reading once and waits 5 seconds after changing the grid target before adjusting again. If a reading is invalid, unavailable or older than 120 seconds, it returns to normal grid control, including the usual solar and Grid Consumer adjustments.',
     'Use a sensor that updates promptly. A sensor that repeatedly sends an old measurement can look fresh. Delayed readings can make the requested power rise and fall repeatedly. You can turn the switch off during a sensor outage. Battery level limits, grid limits and reduced feed-in limits still apply; the battery may not reach the requested power.',
@@ -1196,6 +1197,7 @@ class VictronChargeControllerCard extends LitElement {
 
   _renderBatteryPowerControl(showDisableDischarge = true) {
     const state = this._state('switch', 'battery_power_control');
+    const paired = state?.attributes?.feedback_source === 'grid_and_battery';
     const configured = Boolean(state?.attributes?.source_entity);
     const disabled = !configured || !['on', 'off'].includes(state?.state);
     const message = !configured
@@ -1204,9 +1206,12 @@ class VictronChargeControllerCard extends LitElement {
         ? 'Battery Power Control switch is unavailable.'
         : state.state === 'on' ? ({
           inactive: 'Battery feedback is inactive for the current action; grid-only control is active.',
-          waiting: 'Waiting for a baseline or settled battery reading before the next feedback adjustment.',
-          active: 'Battery feedback is active; Charge / Discharge Power targets battery watts.',
-          fallback: 'Battery power is invalid, unavailable or stale; grid-only control is active with the existing offsets. Feedback resumes when ready.',
+          waiting: paired ? 'Waiting for settled grid and battery reports before the next feedback adjustment.'
+            : 'Waiting for a baseline or settled battery reading before the next feedback adjustment.',
+          active: paired ? 'Measured grid and battery power are controlling the grid target.'
+            : 'Battery feedback is active; Charge / Discharge Power targets battery watts.',
+          fallback: paired ? 'Grid and battery reports cannot be paired. The controller uses the normal grid target until fresh, matching readings arrive.'
+            : 'Battery power is invalid, unavailable or stale; grid-only control is active with the existing offsets. Feedback resumes when ready.',
         }[state.attributes.feedback_status] || '') : '';
     return this._renderTogglePair([
       { label: 'Battery Power Control', key: 'battery_power_control', disabled, tooltip: message },
