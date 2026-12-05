@@ -20,6 +20,7 @@ You can also set a schedule or control your Victron ESS from a dashboard or auto
 
 ![Victron Charge Controller Overview card](docs/assets/screenshots/overview_card.png)
 
+
 ## Prerequisites
 
 | Component | Purpose |
