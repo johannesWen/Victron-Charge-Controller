@@ -13,21 +13,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from math import isfinite
-from typing import Any
 
 from .const import (
     ACTION_CHARGE,
     ACTION_DISCHARGE,
     ACTION_IDLE,
     ACTION_PV_CHARGE,
-    MODE_AUTO,
-    MODE_FORCE_CHARGE,
-    MODE_FORCE_DISCHARGE,
-    MODE_MANUAL,
     MODE_OFF,
 )
-from .epex import get_battery_soc
-from .schedule import ScheduleSlot, active_slot
 
 
 @dataclass
@@ -86,117 +79,36 @@ def update_soc_hysteresis(
     )
 
 
-@dataclass
-class DecisionState:
-    """Inputs the decision engine needs to pick an action."""
+@dataclass(frozen=True)
+class ActionDemand:
+    """Current control settings and active slots, independent of the SOC reading."""
 
-    control_mode: str
-    charge_allowed: bool
-    discharge_allowed: bool
+    mode: str
+    pv_charge: bool
+    charge: bool
+    discharge: bool
     max_soc: float
     min_soc: float
-    soc_hysteresis: float
-    charge_hours: list[ScheduleSlot]
-    discharge_hours: list[ScheduleSlot]
-    pv_charge_hours: list[ScheduleSlot]
-    solar_surplus_entity: str | None
+    hysteresis: float
+    has_solar_surplus: bool
 
-
-@dataclass
-class DecisionResult:
-    """Output of the decision engine: the chosen action + SOC latch state."""
-
-    action: str
-    soc_state: SocHysteresisState
-
-
-def determine_action(
-    *,
-    state: DecisionState,
-    soc_state: SocHysteresisState,
-    hass: Any,
-    battery_soc_entity: str,
-    now: datetime,
-) -> DecisionResult:
-    """Deterministic priority stack — returns charge/discharge/idle/pv_charge/idle.
-
-    See the inline docstring on the coordinator for the full priority
-    list and the rationale for the per-priority block (especially the
-    PV-Charge override and the per-day charge slot for blocked hours).
-
-    ``soc_state`` is the latched SOC blocking state from the previous
-    call — the priority stack may update it (via ``update_soc_hysteresis``)
-    or preserve it (when the system is OFF or the SOC is unavailable).
-    """
-
-    # Priority 1: System off
-    if state.control_mode == MODE_OFF:
-        return DecisionResult(action=ACTION_IDLE, soc_state=soc_state)
-
-    # Priority 2: SOC unavailable
-    soc = get_battery_soc(hass, battery_soc_entity)
-    if soc is None:
-        return DecisionResult(action=ACTION_IDLE, soc_state=soc_state)
-
-    soc_state = update_soc_hysteresis(
-        soc,
-        max_soc=state.max_soc,
-        min_soc=state.min_soc,
-        hysteresis=state.soc_hysteresis,
-        has_solar_surplus=state.solar_surplus_entity is not None,
-        state=soc_state,
-    )
-
-    # Priority 3: Force modes
-    if state.control_mode == MODE_FORCE_CHARGE:
-        if state.charge_allowed and not soc_state.charge_blocked_by_soc:
-            return DecisionResult(action=ACTION_CHARGE, soc_state=soc_state)
-        return DecisionResult(action=ACTION_IDLE, soc_state=soc_state)
-
-    if state.control_mode == MODE_FORCE_DISCHARGE:
-        if state.discharge_allowed and not soc_state.discharge_blocked_by_soc:
-            return DecisionResult(action=ACTION_DISCHARGE, soc_state=soc_state)
-        return DecisionResult(action=ACTION_IDLE, soc_state=soc_state)
-
-    # Priority 4: Blocked hours — override schedule per action type
-    if state.control_mode in (MODE_AUTO, MODE_MANUAL):
-        # PV charging takes precedence over plain charge/discharge so a
-        # manually-set PV slot is honored even when the auto scheduler
-        # also marked the hour. Requires the optional solar surplus
-        # sensor; otherwise the slot falls back to idle. PV charging is
-        # independent of `charge_allowed` and `blocked_charging_hours`
-        # because it never draws from the grid — it only splits the
-        # existing solar surplus between battery and grid export. SOC
-        # blocking still applies.
-        if (
-            active_slot(state.pv_charge_hours, now)
-            and not soc_state.charge_blocked_by_soc
-            and state.solar_surplus_entity is not None
-        ):
-            return DecisionResult(action=ACTION_PV_CHARGE, soc_state=soc_state)
-
-        # A per-day charge slot for a blocked hour is a user override
-        # (set_hour_action leaves blocked_charging_hours intact and the
-        # auto-scheduler skips blocked hours, so the slot can only have
-        # been placed explicitly). Honor it.
-        if (
-            active_slot(state.charge_hours, now)
-            and state.charge_allowed
-            and not soc_state.charge_blocked_by_soc
-        ):
-            return DecisionResult(action=ACTION_CHARGE, soc_state=soc_state)
-
-        if (
-            active_slot(state.discharge_hours, now)
-            and state.discharge_allowed
-            and not soc_state.discharge_blocked_by_soc
-        ):
-            return DecisionResult(action=ACTION_DISCHARGE, soc_state=soc_state)
-
-        return DecisionResult(action=ACTION_IDLE, soc_state=soc_state)
-
-    # Priority 5: Fallback
-    return DecisionResult(action=ACTION_IDLE, soc_state=soc_state)
+    def evaluate(
+        self, soc: float | None, previous: SocHysteresisState,
+    ) -> tuple[str, SocHysteresisState]:
+        """Apply the SOC latches before choosing the highest-priority eligible action."""
+        if self.mode == MODE_OFF or soc is None:
+            return ACTION_IDLE, previous
+        latches = update_soc_hysteresis(
+            soc, max_soc=self.max_soc, min_soc=self.min_soc, hysteresis=self.hysteresis,
+            has_solar_surplus=self.has_solar_surplus, state=previous,
+        )
+        if self.pv_charge and not latches.charge_blocked_by_soc:
+            return ACTION_PV_CHARGE, latches
+        if self.charge and not latches.charge_blocked_by_soc:
+            return ACTION_CHARGE, latches
+        if self.discharge and not latches.discharge_blocked_by_soc:
+            return ACTION_DISCHARGE, latches
+        return ACTION_IDLE, latches
 
 
 @dataclass
@@ -223,6 +135,7 @@ def resolve_published_action(
     action_confirm_seconds: float,
     state: DebounceState,
     now: datetime,
+    immediate: bool = False,
     discharge_blocked_by_soc: bool = False,
     charge_blocked_by_soc: bool = False,
 ) -> DebounceResult:
@@ -235,18 +148,11 @@ def resolve_published_action(
     The first call also publishes immediately (no prior state to confirm
     against).
     """
-    if control_mode == MODE_OFF or (
-        discharge_blocked_by_soc
-        and (
-            live_action == ACTION_DISCHARGE
-            or state.last_published_action == ACTION_DISCHARGE
-        )
-    ) or (
-        charge_blocked_by_soc
-        and (
-            live_action in (ACTION_CHARGE, ACTION_PV_CHARGE)
-            or state.last_published_action in (ACTION_CHARGE, ACTION_PV_CHARGE)
-        )
+    checked_actions = (live_action,) if immediate else (live_action, state.last_published_action)
+    if (
+        control_mode == MODE_OFF
+        or (discharge_blocked_by_soc and ACTION_DISCHARGE in checked_actions)
+        or (charge_blocked_by_soc and any(a in (ACTION_CHARGE, ACTION_PV_CHARGE) for a in checked_actions))
     ):
         return DebounceResult(
             published_action=ACTION_IDLE,
@@ -257,21 +163,11 @@ def resolve_published_action(
             ),
         )
 
-    if state.last_published_action is None:
+    if immediate or state.last_published_action in (None, live_action):
         return DebounceResult(
             published_action=live_action,
             state=DebounceState(
                 last_published_action=live_action,
-                pending_action=None,
-                pending_action_since=None,
-            ),
-        )
-
-    if live_action == state.last_published_action:
-        return DebounceResult(
-            published_action=state.last_published_action,
-            state=DebounceState(
-                last_published_action=state.last_published_action,
                 pending_action=None,
                 pending_action_since=None,
             ),

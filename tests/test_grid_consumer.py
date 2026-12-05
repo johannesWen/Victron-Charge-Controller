@@ -474,7 +474,7 @@ async def test_off_snapshot_shows_actual_unclamped_idle(consumer, idle):
     }
 
 
-async def test_calculation_does_not_read_new_settings_after_awaited_write(native_consumer):
+async def test_calculation_matches_reconciled_settings_after_awaited_write(native_consumer):
     coord, switch, clock, _, _ = native_consumer
     started, release = asyncio.Event(), asyncio.Event()
     write = coord.hass.services.async_call.side_effect
@@ -491,10 +491,10 @@ async def test_calculation_does_not_read_new_settings_after_awaited_write(native
     coord.charge_power = 6000
     release.set()
     await clock.drain()
-    assert coord.data.target_setpoint == 3750
+    assert coord.data.target_setpoint == 5000
     assert coord.data.setpoint_calculation == {
-        "setting_w": 3000, "pv_charge_w": 0, "surplus_w": 0,
-        "grid_consumer_w": 750, "battery_feedback_w": 0, "limits_w": 0,
+        "setting_w": 6000, "pv_charge_w": 0, "surplus_w": 0,
+        "grid_consumer_w": 750, "battery_feedback_w": 0, "limits_w": -1750,
     }
 
 
@@ -896,7 +896,7 @@ async def test_reload_starts_zero_with_restored_enable(consumer):
     await new.async_shutdown()
 
 
-async def test_startup_waits_for_schedule_restore_before_batching(consumer):
+async def test_startup_waits_for_schedule_restore_before_batching(consumer, mock_store):
     old, _, clock, _, _ = consumer
     await old.async_shutdown()
     new = VictronChargeControlCoordinator(old.hass, old.config_entry)
@@ -909,7 +909,7 @@ async def test_startup_waits_for_schedule_restore_before_batching(consumer):
         restoring.set()
         await release.wait()
 
-    new._async_load_schedule = load
+    mock_store.async_load = load
     setup = asyncio.create_task(new.async_setup())
     await restoring.wait()
     await clock.advance(10)

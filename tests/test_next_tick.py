@@ -1,0 +1,294 @@
+"""Next-tick control decisions through HA entity commands and coordinator updates."""
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
+
+from custom_components import victron_charge_control as integration
+from custom_components.victron_charge_control.const import (
+    ACTION_CHARGE, ACTION_DISCHARGE, ACTION_IDLE, DOMAIN, MODE_AUTO,
+    MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE, MODE_MANUAL,
+)
+from custom_components.victron_charge_control.number import NUMBERS, VictronCCNumber
+from custom_components.victron_charge_control.select import ControlModeSelect
+from custom_components.victron_charge_control.switch import SWITCHES, VictronCCSwitch
+
+from .conftest import MockState, make_epex_data
+from .test_grid_consumer import consumer, native_consumer, solar_consumer  # noqa: F401
+from .test_ram_setpoint import PERMANENT, RAM, writes
+
+
+def mode_select(coord):
+    mode = ControlModeSelect(coord, coord.config_entry)
+    mode.async_write_ha_state = MagicMock()
+    return mode
+
+
+def number(coord, key):
+    description = next(item for item in NUMBERS if item.key == key)
+    entity = VictronCCNumber(coord, coord.config_entry, description)
+    entity.async_write_ha_state = MagicMock()
+    return entity
+
+
+async def test_force_charge_selection_applies_on_requested_refresh(consumer):
+    coord, _, _, _, _ = consumer
+    mode = mode_select(coord)
+    await mode.async_select_option(MODE_MANUAL)
+    assert coord.data.desired_action == ACTION_IDLE
+    coord.hass.services.async_call.reset_mock()
+
+    await mode.async_select_option(MODE_FORCE_CHARGE)
+
+    assert coord.data.desired_action == ACTION_CHARGE
+    assert writes(coord) == [coord.charge_power]
+
+
+async def test_small_power_edit_writes_once_despite_lagged_readback(consumer):
+    coord, _, _, _, _ = consumer
+    power = number(coord, "charge_power")
+    await power.async_set_native_value(2000)
+    service = coord.hass.services.async_call
+    service.reset_mock()
+    service.side_effect = None  # The device still reports 2000.
+
+    await power.async_set_native_value(2100)
+    await coord.async_request_refresh()
+
+    assert writes(coord) == [2100]
+
+
+async def test_edit_during_write_corrects_a_matching_stale_readback(consumer):
+    coord, _, _, _, _ = consumer
+    power = number(coord, "charge_power")
+    await power.async_set_native_value(2000)
+    service = coord.hass.services.async_call
+    service.reset_mock()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def lagged_write(domain, name, data, **kwargs):
+        if data.get("value") == 2100:
+            started.set()
+            await release.wait()
+
+    service.side_effect = lagged_write
+    updating = asyncio.create_task(power.async_set_native_value(2100))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        coord.charge_power = 2000
+    finally:
+        release.set()
+        await updating
+
+    assert writes(coord) == [2100, 2000]
+    assert coord.data.target_setpoint == 2000
+
+
+async def test_min_soc_edit_releases_full_discharge_within_deadband(solar_consumer):
+    coord, _, _, _, states = solar_consumer
+    coord.control_mode = MODE_FORCE_DISCHARGE
+    coord.min_soc = 20
+    coord.discharge_power = 100
+    states["sensor.battery_soc"] = MockState("25")
+    await coord.async_request_refresh()
+    states["sensor.battery_soc"] = MockState("20")
+    await coord.async_request_refresh()
+    assert coord.data.discharge_solar_only
+    coord.hass.services.async_call.reset_mock()
+
+    await number(coord, "min_soc").async_set_native_value(10)
+
+    assert coord.data.desired_action == ACTION_DISCHARGE
+    assert writes(coord) == [-100]
+
+
+async def test_edits_during_successive_writes_settle_before_publication(native_consumer):
+    coord, _, _, _, _ = native_consumer
+    power = number(coord, "charge_power")
+    service = coord.hass.services.async_call
+    device_write = service.side_effect
+    service.reset_mock()
+
+    async def edit_during_write(domain, name, data, **kwargs):
+        if data.get("value") in (2100, 2200):
+            coord.charge_power = data["value"] + 100
+        await device_write(domain, name, data, **kwargs)
+
+    service.side_effect = edit_during_write
+    await power.async_set_native_value(2100)
+
+    assert coord.data.target_setpoint == 2300
+    assert writes(coord) == [2100, 2200, 2300]
+
+
+async def test_reselect_auto_preserves_active_override_and_soc_confirmation(consumer):
+    coord, _, clock, _, states = consumer
+    start = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    mode = mode_select(coord)
+    states["sensor.epex_spot"] = MockState("50", {"data": make_epex_data([(12, 50)], "2026-12-05")})
+    coord.cheapest_hours = coord.expensive_hours = 0
+
+    with patch.object(dt_util, "now", return_value=start) as now:
+        await mode.async_select_option(MODE_AUTO)
+        states["sensor.battery_soc"] = MockState("100")
+        coord.set_hour_action(12, ACTION_CHARGE)
+        await clock.drain()
+        assert coord.data.desired_action == ACTION_IDLE
+        states["sensor.battery_soc"] = MockState("50")
+        await coord.async_request_refresh()
+        now.return_value = start + timedelta(seconds=15)
+        await mode.async_select_option(MODE_AUTO)
+        coord.set_hour_action(12, ACTION_DISCHARGE, "2026-12-06")
+        await clock.drain()
+        assert coord.data.desired_action == ACTION_IDLE
+        assert coord.data.discharge_hours[0]["date"] == "2026-12-06"
+
+        now.return_value = start + timedelta(seconds=30)
+        await coord.async_request_refresh()
+
+    assert coord.data.desired_action == ACTION_CHARGE
+
+
+async def test_grid_limit_edit_skips_matching_readback_then_applies_lower_limit(consumer):
+    coord, _, _, _, states = consumer
+    await number(coord, "charge_power").async_set_native_value(2000)
+    limit = number(coord, "max_grid_setpoint")
+    coord.hass.services.async_call.reset_mock()
+    states[RAM] = MockState("1950")
+    await limit.async_set_native_value(1950)
+    assert coord.data.target_setpoint == 1950
+    assert writes(coord) == []
+
+    await limit.async_set_native_value(1900)
+
+    assert coord.data.target_setpoint == 1900
+    assert writes(coord) == [1900]
+
+
+async def test_replan_changes_current_action_and_future_slot_starts_on_time(consumer):
+    coord, _, _, _, states = consumer
+    start = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    mode = mode_select(coord)
+    states["sensor.epex_spot"] = MockState("5", {"data": make_epex_data([(12, 5), (13, 8)], "2026-12-05")})
+    coord.cheapest_hours, coord.expensive_hours, coord.charge_price_threshold = 1, 0, 10
+
+    with patch.object(dt_util, "now", return_value=start) as now:
+        await mode.async_select_option(MODE_AUTO)
+        assert coord.data.desired_action == ACTION_CHARGE
+
+        states["sensor.epex_spot"] = MockState("15", {"data": make_epex_data([(12, 15), (13, 8)], "2026-12-05")})
+        assert coord.calculate_auto_schedule()
+        await coord.async_request_refresh()
+        assert coord.data.desired_action == ACTION_IDLE
+        assert coord.data.charge_hours[0]["hour"] == 13
+        now.return_value = start + timedelta(hours=1)
+        await coord.async_request_refresh()
+        assert coord.data.desired_action == ACTION_CHARGE
+        now.return_value += timedelta(hours=1)
+        await coord.async_request_refresh()
+        assert coord.data.desired_action == ACTION_IDLE
+
+
+async def test_mode_edits_before_next_refresh_use_latest_selection(native_consumer):
+    coord, _, clock, _, _ = native_consumer
+    mode = mode_select(coord)
+    await mode.async_select_option(MODE_MANUAL)
+    assert coord.data.desired_action == ACTION_IDLE
+    coord.hass.services.async_call.reset_mock()
+    await mode.async_select_option(MODE_FORCE_CHARGE)
+    await mode.async_select_option(MODE_FORCE_DISCHARGE)
+    await clock.advance(1)
+
+    assert coord.data.desired_action == ACTION_DISCHARGE
+    assert writes(coord) == [-coord.discharge_power]
+
+
+async def test_platform_restore_refresh_waits_for_permission_and_stored_plan(
+    mock_hass, mock_config_entry, mock_store,
+):
+    start = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    states = {
+        RAM: MockState("0"), PERMANENT: MockState("0"),
+        "sensor.battery_soc": MockState("50"),
+    }
+    mock_hass.states.get.side_effect = states.get
+    mock_store._data = {"charge_hours": [["2026-12-05", 12]]}
+
+    async def restore_platforms(entry, platforms):
+        coord = mock_hass.data[DOMAIN][entry.entry_id]
+        coord.async_request_refresh = coord.async_refresh
+        mode = ControlModeSelect(coord, entry)
+        mode.async_get_last_state = AsyncMock(return_value=MockState(MODE_FORCE_CHARGE))
+        await mode.async_added_to_hass()
+        # A text entity can request a refresh while other platforms still restore.
+        await coord.async_request_refresh()
+        desc = next(setting for setting in SWITCHES if setting.key == "charge_allowed")
+        permission = VictronCCSwitch(coord, entry, desc)
+        permission.async_get_last_state = AsyncMock(return_value=MockState("off"))
+        await permission.async_added_to_hass()
+
+    mock_hass.config_entries.async_forward_entry_setups.side_effect = restore_platforms
+    with (
+        patch.object(dt_util, "now", return_value=start),
+        patch.object(CoordinatorEntity, "async_added_to_hass", new=AsyncMock()),
+        patch("custom_components.victron_charge_control.coordinator.async_track_state_change_event"),
+        patch("custom_components.victron_charge_control.coordinator.async_track_time_change"),
+        patch.object(integration, "async_register_commands"),
+        patch.object(integration, "async_setup_services", new=AsyncMock()),
+        patch.object(integration, "_async_register_card", new=AsyncMock()),
+    ):
+        await integration.async_setup_entry(mock_hass, mock_config_entry)
+        coord = mock_hass.data[DOMAIN][mock_config_entry.entry_id]
+        try:
+            assert coord.data.charge_hours[0]["hour"] == 12
+            assert coord.data.desired_action == ACTION_IDLE
+            assert writes(coord) == [0]
+        finally:
+            await coord.async_shutdown()
+
+
+async def test_small_active_target_recovers_after_permanent_fallback_failure(consumer):
+    coord, _, _, _, states = consumer
+    states[PERMANENT] = MockState("123")
+    service = coord.hass.services.async_call
+    device_write = service.side_effect
+
+    async def reject_fallback(domain, name, data, **kwargs):
+        if data.get("entity_id") == PERMANENT:
+            raise HomeAssistantError("permanent fallback rejected")
+        await device_write(domain, name, data, **kwargs)
+
+    service.side_effect = reject_fallback
+    await number(coord, "charge_power").async_set_native_value(100)
+    assert coord.data.desired_action == ACTION_CHARGE
+    assert float(states[RAM].state) == 0
+    service.side_effect = device_write
+    service.reset_mock()
+
+    await coord.async_request_refresh()
+
+    assert writes(coord, PERMANENT) == [0]
+    assert writes(coord) == [100]
+
+
+async def test_selecting_force_charge_during_scheduled_restart_confirms_demand(consumer):
+    coord, _, clock, _, states = consumer
+    mode = mode_select(coord)
+    now = dt_util.now()
+    await mode.async_select_option(MODE_MANUAL)
+    states["sensor.battery_soc"] = MockState("100")
+    coord.set_hour_action(now.hour, ACTION_CHARGE)
+    await clock.drain()
+    states["sensor.battery_soc"] = MockState("50")
+    await coord.async_request_refresh()
+    assert coord.data.desired_action == ACTION_IDLE
+    coord.hass.services.async_call.reset_mock()
+
+    await mode.async_select_option(MODE_FORCE_CHARGE)
+
+    assert coord.data.desired_action == ACTION_CHARGE
+    assert writes(coord) == [coord.charge_power]

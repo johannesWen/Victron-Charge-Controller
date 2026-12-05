@@ -274,6 +274,7 @@ def coordinator(mock_hass: MagicMock, mock_config_entry: MockConfigEntry) -> Vic
     """Create a coordinator with mocked hass and config entry."""
     coord = VictronChargeControlCoordinator(mock_hass, mock_config_entry)
     coord.data = ChargeControlData()
+    coord._controls_ready = True  # Unit fixtures start after platform and schedule restore.
     # Prevent "coroutine never awaited" warnings from sync methods that
     # schedule a refresh via hass.async_create_task(self.async_request_refresh()).
     coord.async_request_refresh = MagicMock()

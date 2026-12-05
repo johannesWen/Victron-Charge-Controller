@@ -23,7 +23,7 @@ from custom_components.victron_charge_control.const import (
     MODE_MANUAL, MODE_OFF,
 )
 from .conftest import MOCK_CONFIG_DATA, MockConfigEntry, MockState
-from .test_grid_consumer import consumer, native_consumer  # noqa: F401
+from .test_grid_consumer import consumer, native_consumer, solar_consumer  # noqa: F401
 
 RAM = "number.ac_grid_setpoint"
 PERMANENT = "number.grid_setpoint"
@@ -310,19 +310,23 @@ async def test_safety_change_during_grid_feed_in_is_corrected_before_dc_feed_in(
     assert coord.data.target_setpoint == 0
 
 
-async def test_due_refresh_recomputes_target_and_event_updates_keep_deadband(consumer):
-    coord, _, clock, _, _ = consumer
+async def test_due_refresh_recomputes_target_and_event_updates_keep_deadband(solar_consumer):
+    coord, _, clock, change, _ = solar_consumer
+    coord.control_mode = MODE_FORCE_DISCHARGE
+    await coord.async_request_refresh()
     coord.hass.services.async_call.reset_mock()
     await clock.advance(2)
-    coord.charge_power = 3050
+    change("50", source="sensor.solar", notify=False)
     await coord.async_request_refresh()
+    assert -3050 <= coord.data.target_setpoint < -3000
     assert not writes(coord)
     assert coord._last_ram_write == 0
     await clock.advance(3)
-    assert writes(coord) == [3050]
+    assert writes(coord) == [coord.data.target_setpoint]
     assert coord._last_ram_write == 5
     await clock.advance(5)
-    assert writes(coord) == [3050, 3050]
+    assert len(writes(coord)) == 2
+    assert writes(coord)[-1] == coord.data.target_setpoint
     assert not writes(coord, PERMANENT)
 
 

@@ -65,6 +65,7 @@ class TestForecastLifecycle:
     ):
         mock_config_entry.options[CONF_USE_SOLCAST_FORECAST] = enabled
         coord = VictronChargeControlCoordinator(mock_hass, mock_config_entry)
+        await coord._async_load_schedule()
         coord.data = ChargeControlData()
         coord.control_mode = MODE_FORCE_CHARGE
         coord.forecast_coordinator.data = ForecastSnapshot(status=status, usable=status == "ready")
