@@ -11,3 +11,7 @@ __pycache__
 # Frontend build artifacts (built at release time; not committed)
 frontend/node_modules/
 custom_components/victron_charge_control/static/
+
+# Local Zensical build output
+/site/
+/.cache/

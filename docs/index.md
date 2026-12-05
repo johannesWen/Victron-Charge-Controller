@@ -1,0 +1,29 @@
+# Victron Charge Controller for Home Assistant
+
+Victron Charge Controller schedules battery charging and discharging in Home Assistant.
+It uses EPEX Spot prices to charge during cheap periods and discharge during expensive periods.
+You can also set a schedule or control your Victron ESS from a dashboard or automation.
+
+[Installation](getting-started/installation.md) · [Choose a control mode](operating-guides/choose-a-control-mode.md) · [Reference](reference/entities.md)
+
+![Victron Charge Controller Overview card](assets/screenshots/overview_card.png)
+
+## Capabilities
+
+The controller can:
+
+- Choose charge and discharge hours automatically from electricity prices.
+- Edit hours for today and tomorrow, or save a daily fixed plan.
+- Start charging or discharging with force modes.
+- Apply battery charge limits and grid power limits.
+- Use spare solar power for charging and export.
+- Reduce grid export when prices fall below your chosen limit.
+- Account for a large load, such as an electric vehicle charger, with Grid Consumer.
+- View Solcast forecasts and track grid energy costs.
+
+Configuration, energy counters, and schedules survive Home Assistant restarts.
+Restarting in Auto mode does not replace your saved schedule.
+
+See the [dashboard card](dashboard-card.md) for all four views or [troubleshooting](troubleshooting.md) for setup and operating symptoms.
+
+[Contributing](https://github.com/johannesWen/Victron-Charge-Controller/blob/main/dev/README.md)

@@ -1,0 +1,57 @@
+# Entities
+
+| Entity | Platform | Description |
+| --- | --- | --- |
+| Control Mode | Select | `off`, `auto`, `manual`, `force_charge`, or `force_discharge`. |
+| Charge Allowed | Switch | Allow charging from the grid. Does not control PV charging. |
+| Discharge Allowed | Switch | Allow discharging. |
+| Disable Discharge | Switch | Prevent battery discharge during Charge slots and Force Charge. See [Disable Discharge](../operating-guides/disable-discharge.md). |
+| Battery Power Control | Switch | Target measured battery watts during Charge and full Discharge; defaults off and restores after restart. See [Battery Power Control](../operating-guides/battery-power-control.md). |
+| Relative Auto Mode | Switch | Use signed price deltas with Charge and Discharge Duration budgets; defaults off and restores without replanning. See [Relative Auto Mode](../operating-guides/relative-auto-mode.md). |
+| Grid Consumer | Switch | Enable the load adjustment described in [Grid Consumer](../operating-guides/grid-consumer.md). |
+| Grid Feed-in Control Enabled | Switch | Enables price-based grid feed-in limiting. |
+| Min SOC | Number | Minimum battery charge level. |
+| Max SOC | Number | Maximum battery charge level. |
+| SOC Hysteresis | Number | Buffer before charging or discharging resumes at a battery limit. |
+| Charge Power | Number | Target grid import while charging, or desired battery charging watts with active Battery Power Control. |
+| Discharge Power | Number | Discharge power component, or desired battery discharge watts with active Battery Power Control. |
+| PV Charging Battery Share | Number | Percentage of spare solar power sent to the battery. |
+| Idle Setpoint | Number | Base grid target for an Idle action. Grid Consumer can adjust the target in active control modes. |
+| Min Grid Setpoint | Number | Lowest allowed grid setpoint. |
+| Max Grid Setpoint | Number | Highest allowed grid setpoint. |
+| Setpoint Deadband | Number | Minimum change in watts for normal power updates. Set to `0` to disable. |
+| Cheapest Hours (Charge Duration in the card) | Number | Auto charge duration budget in hours in both price modes, adjustable from 0 to 12 in 0.25-hour steps. |
+| Expensive Hours (Discharge Duration in the card) | Number | Auto discharge duration budget in hours in both price modes, adjustable from 0 to 12 in 0.25-hour steps. |
+| Charge Price Threshold | Number | Absolute maximum charging price, or signed Charge Price Delta below the reference maximum in Relative Auto Mode (ct/kWh). |
+| Discharge Price Threshold | Number | Absolute minimum discharging price, or signed Discharge Price Delta above the reference minimum in Relative Auto Mode (ct/kWh). |
+| Grid Feed-in Price Threshold | Number | Reduce feed-in when the price falls below this value. |
+| Default Max Grid Feed-in | Number | Normal feed-in limit. |
+| Reduced Max Grid Feed-in | Number | Export limit when prices are low. Also limits PV Charge and Discharge targets. |
+| Blocked Charging Hours | Text | Comma-separated hours excluded from charging. |
+| Blocked Discharging Hours | Text | Comma-separated hours excluded from discharging. |
+| Import price formula (Buy Price) | Text | Tariff for buying electricity in ct/kWh, such as `25` or `price + 5`. |
+| Export price formula (Sell Price) | Text | Tariff for selling electricity in ct/kWh, such as `8` or `price - 2`. |
+| Active Fixed Plan | Select | Active plan number, or `off`. |
+| Recalculate Schedule | Button | Rebuilds the schedule from current price data. |
+| Desired Action | Sensor | Current computed action: charge, pv_charge, discharge, or idle. |
+| Target Setpoint | Sensor | Current computed grid setpoint in watts. |
+| Current Price | Sensor | Primary EPEX sensor reading with effective `import_price_eur_per_kwh` and `export_price_eur_per_kwh` attributes. |
+| Charge Hours | Sensor | Scheduled charging slots, with dates. |
+| Discharge Hours | Sensor | Scheduled discharging slots, with dates. |
+| PV Charge Hours | Sensor | Scheduled solar charging slots, with dates. |
+| Blocked Charging Hours | Sensor | Active charging block list. |
+| Blocked Discharging Hours | Sensor | Active discharging block list. |
+| Charge Plan | Sensor | Plan for today and tomorrow; nullable `price_reference_min` and `price_reference_max` attributes hold current/future price extrema in ct/kWh before block/PV exclusions. |
+| Fixed Plans | Sensor | Number of saved plans. Attributes contain the plans and active plan number. |
+| Last Schedule Update | Sensor | Timestamp of the last schedule calculation. |
+| Grid Feed-in Status | Sensor | Current feed-in mode: default or reduced. |
+| Grid Energy Cost | Sensor | Cumulative grid energy cost in EUR at the applicable buy or sell price. |
+| Grid Energy Revenue | Sensor | Cumulative grid energy revenue in EUR at the applicable buy or sell price. |
+| Grid Energy Import | Sensor | Total tracked grid import in kWh. |
+| Grid Energy Export | Sensor | Total tracked grid export in kWh. |
+| Solar Surplus Mean (15 min) | Sensor | Average spare solar power over 15 minutes, in watts. Requires a solar surplus sensor. |
+| Solar Surplus Mode | Sensor | Battery protection stage: `normal`, `solar_only`, or `blocked`. Desired Action shows whether the controller requests discharge. |
+
+The Charge Plan's detailed `plan`, `charge_hours`, `discharge_hours`, and `pv_charge_hours` attributes and the schedule sensors' `slots` attributes remain available live to cards and automations. Future recorder history omits these arrays to stay within Home Assistant's attribute size limit; existing history is not deleted. WebSocket payloads are unchanged, and saved schedules still restore after restart.
+
+See also [Actions](actions.md), [Defaults](defaults.md), and [Grid setpoints](grid-setpoints.md).
