@@ -54,9 +54,10 @@ class ControlModeSelect(CoordinatorEntity[VictronChargeControlCoordinator], Sele
         """Set the control mode."""
         if option not in CONTROL_MODES:
             return
+        changed = option != self.coordinator.control_mode
         self.coordinator.control_mode = option
         # Recalculate schedule when switching to auto
-        if option == MODE_AUTO:
+        if changed and option == MODE_AUTO:
             self.coordinator.calculate_auto_schedule()
         await self.coordinator.async_request_refresh()
         self.async_write_ha_state()

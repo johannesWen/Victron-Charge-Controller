@@ -73,10 +73,10 @@ async def apply_setpoint(
     force: bool = False,
     allow_unknown: bool = False,
     on_log: Any = None,
-) -> bool:
+) -> bool | None:
     """Write the target setpoint to the grid setpoint entity.
 
-    Returns True only after a successful service call. With
+    Returns True after a successful call, False on failure and None on a deadband skip. With
     ``enforce_export_limit``, reducing an excessive export
     request bypasses the deadband so SOC protection reaches the device.
     """
@@ -108,7 +108,7 @@ async def apply_setpoint(
         and last_applied_setpoint is not None
         and abs(target_setpoint - current) <= setpoint_deadband
     ):
-        return False
+        return None
 
     try:
         await hass.services.async_call(
@@ -117,7 +117,7 @@ async def apply_setpoint(
             {"entity_id": entity_id, "value": target_setpoint},
             blocking=True,
         )
-    except HomeAssistantError:
+    except (HomeAssistantError, TimeoutError):
         _LOGGER.warning("Failed to write grid setpoint %s", entity_id, exc_info=True)
         return False
     if on_log is not None:

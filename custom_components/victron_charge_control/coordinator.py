@@ -129,11 +129,10 @@ from .persistence import (
 )
 from .energy import accumulate_cost_tracking, read_meter_delta
 from .decision import (
+    ActionDemand,
     DebounceState,
-    DecisionState,
     SocHysteresisState,
     compute_setpoint as decision_compute_setpoint,
-    determine_action as decision_determine_action,
     resolve_published_action as decision_resolve_published_action,
     update_soc_hysteresis as decision_update_soc_hysteresis,
 )
@@ -163,6 +162,28 @@ def _configured_tariffs(data: Mapping[str, Any]) -> dict[str, list[str]]:
             data.get(CONF_EPEX_EXPORT_ENTITY) or buy, data.get(CONF_EXPORT_PRICE_FORMULA) or "",
         ],
     }
+
+
+@dataclass(frozen=True)
+class SetpointSettings:
+    """User settings that can change the grid target at a given sensor reading."""
+
+    charge_power: float
+    discharge_power: float
+    idle_setpoint: float
+    min_grid_setpoint: float
+    max_grid_setpoint: float
+    pv_charge_share: float
+    reduced_max_grid_feed_in: float
+    feed_in_enabled: bool
+    price_threshold: float
+    export_source: EpexSource
+
+    def is_reduced(self, price: float | None) -> bool:
+        return actuation_is_reduced_feed_in_mode(
+            grid_feed_in_control_enabled=self.feed_in_enabled,
+            current_price=price, grid_feed_in_price_threshold=self.price_threshold,
+        )
 
 
 @dataclass
@@ -290,7 +311,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._grid_consumer_generation = 0
         self._grid_consumer_clear_pending = False
         self._grid_consumer_may_be_applied = False
-        self._grid_consumer_ready = False
         self._battery_power_entity: str | None = entry.data.get(CONF_BATTERY_POWER_ENTITY) or None
         self._battery_power_control_enabled = False
         self._battery_feedback_status = "disabled"
@@ -347,7 +367,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._last_applied_dc_feed_in_state: bool | None = None
 
         # --- Cost tracking from cumulative kWh meters ---
-        self._accounting_ready = False
         self._last_grid_consumption_kwh: float | None = None
         self._last_grid_feed_in_kwh: float | None = None
         self._grid_energy_cost: float = 0.0
@@ -393,10 +412,14 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
         # --- Last applied setpoint (for deadband) ---
         self._last_applied_setpoint: float | None = None
+        self._last_setpoint_settings: SetpointSettings | None = None
+        self._setpoint_write_pending = False
+        self._ram_report_at_write: datetime | None = None
+        self._ram_write_uncertain = False
         self._last_ram_write: float | None = None
         self._last_applied_permanent: float | None = None
         self._last_permanent_write: float | None = None
-        self._permanent_waiting_readback = False
+        self._permanent_report_at_write: datetime | None = None
         self._idle_correction_pending = True
         self._ram_refresh_due = False
         self._ram_timer: Any = None
@@ -406,19 +429,10 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._last_schedule_update: datetime | None = None
 
         # --- Action-change debounce ---
-        # The decision engine is re-evaluated on every coordinator tick
-        # (~60s) and on every relevant entity change. A single noisy SOC
-        # reading can briefly flip _determine_action() to a different
-        # value, which would otherwise cause the grid setpoint and the
-        # dashboard's desired_action badge to flap in lock-step with the
-        # sensor jitter. To absorb those transient flips, a new action
-        # must persist for at least action_confirm_seconds before it is
-        # published and applied; the previous action continues to be
-        # reported in the meantime.
-        # ``_last_published_action`` starts as None so the very first
-        # decision is published immediately rather than being held back
-        # for action_confirm_seconds.
+        # Confirm sensor-driven restarts. A new demand that changes the eligible
+        # action and the first usable decision on startup take effect immediately.
         self.action_confirm_seconds: float = DEFAULT_ACTION_CONFIRM_SECONDS
+        self._last_action_demand: ActionDemand | None = None
         self._last_published_action: str | None = None
         self._pending_action: str | None = None
         self._pending_action_since: datetime | None = None
@@ -470,6 +484,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         # gets to read it. The flag is cleared at the very end of
         # ``async_setup`` so the first real user mutation after startup
         # is persisted.
+        self._controls_ready = False
         self._suspend_save: bool = True
         self._schedule_save_tasks: set[asyncio.Task[bool]] = set()
 
@@ -667,7 +682,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     @callback
     def _sample_grid_consumer(self) -> None:
         """Batch only the load offset, with a fixed deadline from the first change."""
-        if not self._grid_consumer_ready:
+        if not self._controls_ready:
             return
         power = self._grid_consumer_requested_offset()
         if (
@@ -1607,6 +1622,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         await self._async_restore_schedule()
         replan = bool(self.config_entry.data.get(CONF_REPLAN_TARIFFS))
         self._prepare_tariff_replan()
+        self._controls_ready = True
         return replan
 
     async def _async_restore_schedule(self) -> None:
@@ -1833,6 +1849,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self.hass, self._solar_surplus_entity, self._solar_samples
         )
 
+    def _soc_latches(self) -> SocHysteresisState:
+        return SocHysteresisState(
+            self._charge_blocked_by_soc, self._discharge_blocked_by_soc, self._discharge_solar_only,
+        )
+
     def _update_soc_hysteresis(self, soc: float) -> None:
         """Update SOC hysteresis blocked flags (Schmitt-trigger style)."""
         new_state = decision_update_soc_hysteresis(
@@ -1841,54 +1862,69 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             min_soc=self.min_soc,
             hysteresis=self.soc_hysteresis,
             has_solar_surplus=self._solar_surplus_entity is not None,
-            state=SocHysteresisState(
-                charge_blocked_by_soc=self._charge_blocked_by_soc,
-                discharge_blocked_by_soc=self._discharge_blocked_by_soc,
-                discharge_solar_only=self._discharge_solar_only,
-            ),
+            state=self._soc_latches(),
         )
         self._charge_blocked_by_soc = new_state.charge_blocked_by_soc
         self._discharge_blocked_by_soc = new_state.discharge_blocked_by_soc
         self._discharge_solar_only = new_state.discharge_solar_only
 
-    def _determine_action(self) -> str:
-        """Deterministic priority stack — returns charge/discharge/idle."""
-        # The decision engine does not touch the SOC flags unless it had
-        # a usable SOC reading. Build the result with the latched state
-        # preserved, then apply the new flags back to the coordinator.
-        result = decision_determine_action(
-            state=DecisionState(
-                control_mode=self.control_mode,
-                charge_allowed=self.charge_allowed,
-                discharge_allowed=self.discharge_allowed,
-                max_soc=self.max_soc,
-                min_soc=self.min_soc,
-                soc_hysteresis=self.soc_hysteresis,
-                charge_hours=self._charge_hours,
-                discharge_hours=self._discharge_hours,
-                pv_charge_hours=self._pv_charge_hours,
-                solar_surplus_entity=self._solar_surplus_entity,
+    def _action_demand(self) -> ActionDemand:
+        """Resolve the current slot, force mode and permissions before applying SOC."""
+        now = dt_util.now()
+        scheduled = self.control_mode in (MODE_AUTO, MODE_MANUAL)
+        has_solar = self._solar_surplus_entity is not None
+        return ActionDemand(
+            mode=self.control_mode,
+            # PV slots use the existing surplus independently of grid-charge permission.
+            pv_charge=scheduled and has_solar and active_slot(self._pv_charge_hours, now),
+            charge=self.charge_allowed and (
+                self.control_mode == MODE_FORCE_CHARGE
+                or (scheduled and active_slot(self._charge_hours, now))
             ),
-            soc_state=SocHysteresisState(
-                charge_blocked_by_soc=self._charge_blocked_by_soc,
-                discharge_blocked_by_soc=self._discharge_blocked_by_soc,
-                discharge_solar_only=self._discharge_solar_only,
+            discharge=self.discharge_allowed and (
+                self.control_mode == MODE_FORCE_DISCHARGE
+                or (scheduled and active_slot(self._discharge_hours, now))
             ),
-            hass=self.hass,
-            battery_soc_entity=self._battery_soc_entity,
-            now=dt_util.now(),
+            max_soc=self.max_soc, min_soc=self.min_soc, hysteresis=self.soc_hysteresis,
+            has_solar_surplus=has_solar,
         )
-        if result.action == ACTION_IDLE and self._get_battery_soc() is None:
-            _LOGGER.debug("Battery SOC unavailable — falling back to idle")
-        self._charge_blocked_by_soc = result.soc_state.charge_blocked_by_soc
-        self._discharge_blocked_by_soc = result.soc_state.discharge_blocked_by_soc
-        self._discharge_solar_only = result.soc_state.discharge_solar_only
-        return result.action
 
-    def _resolve_published_action(self, live_action: str) -> str:
+    def _determine_action(self, *, publish: bool = False) -> str:
+        """Evaluate settings and safety together using one SOC sample."""
+        demand = self._action_demand()
+        soc = self._get_battery_soc()
+        previous = self._soc_latches()
+        action, latches = demand.evaluate(soc, previous)
+        self._charge_blocked_by_soc = latches.charge_blocked_by_soc
+        self._discharge_blocked_by_soc = latches.discharge_blocked_by_soc
+        self._discharge_solar_only = latches.discharge_solar_only
+        if not publish:
+            return action
+
+        # Compare controls against the same sample and latches. An unrelated edit
+        # coinciding with SOC recovery must preserve its confirmation timer.
+        last = self._last_action_demand
+        immediate = last is None
+        if last is not None and demand != last:
+            old_action, old_latches = last.evaluate(soc, previous)
+            force_selected = demand.mode != last.mode and demand.mode in (
+                MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE,
+            )
+            immediate = action != old_action or (force_selected and action != ACTION_IDLE)
+            if (
+                action == ACTION_DISCHARGE
+                and latches.discharge_solar_only != old_latches.discharge_solar_only
+            ):
+                self._setpoint_write_pending = True
+        if last is not None or not self._get_unsafe_entities():
+            self._last_action_demand = demand
+        return self._resolve_published_action(action, immediate=immediate)
+
+    def _resolve_published_action(self, live_action: str, *, immediate: bool = False) -> str:
         """Apply the action-change debounce to a live decision-engine result."""
         result = decision_resolve_published_action(
             live_action,
+            immediate=immediate,
             control_mode=self.control_mode,
             action_confirm_seconds=self.action_confirm_seconds,
             discharge_blocked_by_soc=self._discharge_blocked_by_soc,
@@ -1905,37 +1941,50 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._pending_action_since = result.state.pending_action_since
         return result.published_action
 
+    def _setpoint_settings(self) -> SetpointSettings:
+        return SetpointSettings(
+            charge_power=self.charge_power, discharge_power=self.discharge_power,
+            idle_setpoint=self.idle_setpoint, min_grid_setpoint=self.min_grid_setpoint,
+            max_grid_setpoint=self.max_grid_setpoint, pv_charge_share=self.pv_charge_share,
+            reduced_max_grid_feed_in=self.reduced_max_grid_feed_in,
+            feed_in_enabled=self.grid_feed_in_control_enabled,
+            price_threshold=self.grid_feed_in_price_threshold, export_source=self._export_source,
+        )
+
     def _compute_setpoint(
         self, action: str, *, is_reduced: bool = False,
-        calculation: dict[str, float] | None = None,
+        calculation: dict[str, float] | None = None, settings: SetpointSettings | None = None,
     ) -> float:
         """Compute the clamped grid setpoint for the given action."""
-        target = decision_compute_setpoint(
+        settings = settings or self._setpoint_settings()
+        return decision_compute_setpoint(
             action,
             is_reduced=is_reduced,
-            charge_power=self.charge_power,
-            discharge_power=self.discharge_power,
-            idle_setpoint=self.idle_setpoint,
-            min_grid_setpoint=self.min_grid_setpoint,
-            max_grid_setpoint=self.max_grid_setpoint,
+            charge_power=settings.charge_power,
+            discharge_power=settings.discharge_power,
+            idle_setpoint=settings.idle_setpoint,
+            min_grid_setpoint=settings.min_grid_setpoint,
+            max_grid_setpoint=settings.max_grid_setpoint,
             charge_blocked_by_soc=self._charge_blocked_by_soc,
             discharge_solar_only=self._discharge_solar_only,
             solar_surplus_mean=self._solar_surplus_mean,
-            pv_charge_share=self.pv_charge_share,
-            reduced_max_grid_feed_in=self.reduced_max_grid_feed_in,
+            pv_charge_share=settings.pv_charge_share,
+            reduced_max_grid_feed_in=settings.reduced_max_grid_feed_in,
             grid_consumer_offset=(
                 self._grid_consumer_offset if self.control_mode != MODE_OFF else 0.0
             ),
             battery_feedback=self._battery_feedback,
             calculation=calculation,
         )
-        if self._battery_feedback is not None:
-            self._battery_target = target
-        return target
 
     # ------------------------------------------------------------------
     # Setpoint application
     # ------------------------------------------------------------------
+
+    def _last_reported(self, entity_id: str) -> datetime | None:
+        """HA updates last_reported even when a repeated value reuses the same State."""
+        state = self.hass.states.get(entity_id)
+        return state.last_reported if state is not None else None
 
     async def _apply_setpoint(
         self, target_setpoint: float, action: str | None = None, *, force: bool = False,
@@ -1962,6 +2011,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             ),
             allow_unknown=True,
         )
+        self._setpoint_write_pending = applied is False
+        if applied is not None:
+            # Even a timed-out command may have reached the device. Only feedback
+            # reported after its completion can resolve that uncertainty.
+            self._ram_report_at_write = self._last_reported(battery_entity)
+            self._ram_write_uncertain = not applied
         if applied:
             if battery_generation == self._battery_generation and battery_entity == self._ac_grid_setpoint_entity:
                 if battery_write:
@@ -1975,7 +2030,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._ram_refresh_due = False
             if clearing and generation == self._grid_consumer_generation:
                 self._grid_consumer_clear_pending = False
-        return applied
+        return applied is True
 
     async def _ensure_idle_fallback(self) -> bool:
         """Establish the permanent fallback before issuing any active RAM target."""
@@ -1988,13 +2043,15 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             return False
         if not math.isfinite(current):
             return False
-        if current == self.idle_setpoint:
-            self._permanent_waiting_readback = False
+        if current == self.idle_setpoint and (
+            state.last_reported != self._permanent_report_at_write or self._last_applied_permanent == current
+        ):
+            self._permanent_report_at_write = None
             return True
         # MQTT readback may lag service completion. Do not turn RAM echoes
         # into repeated flash writes while waiting for the permanent value.
         if (
-            self._permanent_waiting_readback
+            self._permanent_report_at_write is not None
             and self._last_applied_permanent == self.idle_setpoint
             and self._last_permanent_write is not None
             and self.hass.loop.time() - self._last_permanent_write < UPDATE_INTERVAL_SECONDS
@@ -2010,11 +2067,13 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             setpoint_deadband=0,
             force=True,
         )
+        # Fence all readbacks through completion. A failed service call can also
+        # leave the device state uncertain, even if its old reading matches an edit.
+        self._permanent_report_at_write = self._last_reported(self._grid_setpoint_entity) or state.last_reported
+        self._last_applied_permanent = target if applied else None
         if applied:
-            self._last_applied_permanent = target
             self._last_permanent_write = self.hass.loop.time()
-            self._permanent_waiting_readback = True
-        return applied and self.idle_setpoint == target
+        return applied is True and self.idle_setpoint == target
 
     def _desired_discharge_entity(self) -> str | None:
         """Regular Charge windows are independent of charge eligibility/debounce."""
@@ -2158,11 +2217,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     def _is_reduced_feed_in_mode(self, current_price: float | None) -> bool:
         """Return whether the reduced grid feed-in mode should be active."""
-        return actuation_is_reduced_feed_in_mode(
-            grid_feed_in_control_enabled=self.grid_feed_in_control_enabled,
-            current_price=current_price,
-            grid_feed_in_price_threshold=self.grid_feed_in_price_threshold,
-        )
+        return self._setpoint_settings().is_reduced(current_price)
 
     async def _apply_grid_feed_in(self, current_price: float | None) -> tuple[bool, float | None]:
         """Control max grid feed-in based on spot price.
@@ -2258,6 +2313,10 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         """
         if self._shutdown_requested:
             return self.data
+        # RestoreEntity callbacks can refresh before permissions, power limits
+        # and the stored plan are ready. Keep startup updates free of actuation.
+        if not self._controls_ready:
+            return self.data or ChargeControlData()
         self._prepare_tariff_replan()
         self._sample_solar_surplus()
         decision = await self._async_reconcile_setpoint()
@@ -2292,7 +2351,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             return self.data
         # A pricing form may have scheduled a reload while a device write was pending.
         # Let the new coordinator account for that meter delta with its saved tariffs.
-        if self._accounting_ready and price_tariffs == _configured_tariffs(self.config_entry.data):
+        if price_tariffs == _configured_tariffs(self.config_entry.data):
             self._update_cost_tracking(price_view.eur_per_kwh, price_view.export_eur_per_kwh)
         return self._build_snapshot(
             action=action,
@@ -2303,27 +2362,29 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             calculation=calculation,
         )
 
-    def _setpoint_inputs(self) -> tuple[Any, ...]:
-        """Inputs whose changes require rechecking an in-flight RAM decision."""
-        return (
-            self.control_mode, self._get_battery_soc(), self.idle_setpoint,
-            self._get_unsafe_entities(), self._grid_consumer_generation,
-            self._desired_discharge_entity(), self._battery_generation,
-            self.battery_power if self.battery_power_control_enabled else None,
-            (
-                self.charge_power, self.discharge_power, self.charge_allowed, self.discharge_allowed,
-                self.min_grid_setpoint, self.max_grid_setpoint, self.min_soc, self.max_soc,
-                self.soc_hysteresis, self.reduced_max_grid_feed_in,
-                self.grid_feed_in_control_enabled, self.grid_feed_in_price_threshold,
-                tuple(self._charge_hours), tuple(self._discharge_hours), tuple(self._pv_charge_hours),
-            ) if self.battery_power_control_enabled else None,
+    def _setpoint_inputs(self) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+        """Control settings and live inputs whose changes invalidate an in-flight decision."""
+        demand = self._action_demand()
+        soc = self._get_battery_soc()
+        unsafe = self._get_unsafe_entities()
+        required = (
+            demand, self._setpoint_settings(), self._desired_discharge_entity(),
+            self.grid_consumer_enabled, self.battery_power_control_enabled,
+            demand.evaluate(soc, self._soc_latches())[1], unsafe,
+            bool(unsafe) and is_in_startup_grace(dt_util.now(), self._safety_startup_deadline),
         )
+        sensors = (
+            soc, self._grid_consumer_generation, self._battery_generation,
+            self.battery_power if self.battery_power_control_enabled else None,
+        )
+        return required, sensors
 
     async def _async_reconcile_setpoint(
         self,
     ) -> tuple[float | None, bool, str, float, dict[str, float]] | None:
         """Correct a changed decision before yielding to ancillary services."""
-        for _ in range(2):
+        sensor_rechecked = False
+        while True:
             await self._step_safety()
             if self._shutdown_requested:
                 return None
@@ -2336,15 +2397,21 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             current_price_ct, is_reduced, action, setpoint = self._step_decide(
                 calculation=calculation
             )
-            inputs = self._setpoint_inputs()
+            required, sensors = self._setpoint_inputs()
             await self._step_apply_setpoint(action, setpoint)
             if self._shutdown_requested:
                 return None
-            if inputs == self._setpoint_inputs():
+            latest_required, latest_sensors = self._setpoint_inputs()
+            if latest_required != required:
+                sensor_rechecked = False
+                continue
+            if latest_sensors == sensors:
                 break
-        else:
-            # A request made during a slow write may have exhausted its debounce timer.
-            self._debounced_refresh.async_schedule_call()
+            if sensor_rechecked:
+                # A continuous sensor stream must still allow snapshots to publish.
+                self._debounced_refresh.async_schedule_call()
+                break
+            sensor_rechecked = True
         return current_price_ct, is_reduced, action, setpoint, calculation
 
     async def _step_safety(self) -> None:
@@ -2414,9 +2481,10 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         """
         self._sample_grid_consumer()
         current_price_ct = self._get_current_price_ct()
-        is_reduced = self._is_reduced_feed_in_mode(current_price_ct)
-        live_action = self._determine_action()
-        action = self._resolve_published_action(live_action)
+        settings = self._setpoint_settings()
+        is_reduced = settings.is_reduced(current_price_ct)
+        previous_action = self._last_published_action
+        action = self._determine_action(publish=True)
         self._sample_battery_feedback(action)
         if self.control_mode == MODE_OFF:
             # OFF writes idle directly, bypassing the normal setpoint limits.
@@ -2428,8 +2496,25 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 )
         else:
             setpoint = self._compute_setpoint(
-                action, is_reduced=is_reduced, calculation=calculation
+                action, is_reduced=is_reduced, calculation=calculation, settings=settings,
             )
+            if self._battery_feedback is not None:
+                self._battery_target = setpoint
+            previous = self._last_setpoint_settings
+            if previous_action != action:
+                self._setpoint_write_pending = True
+            elif previous is not None and previous != settings:
+                # Evaluate the old tariff on the current market reading so a price
+                # fluctuation coinciding with an unrelated edit keeps the deadband.
+                old_price = (
+                    current_price_ct if previous.export_source == settings.export_source
+                    else previous.export_source.current_ct(self.hass)
+                )
+                old_target = self._compute_setpoint(
+                    action, is_reduced=previous.is_reduced(old_price), settings=previous,
+                )
+                self._setpoint_write_pending |= old_target != setpoint
+        self._last_setpoint_settings = settings
         return current_price_ct, is_reduced, action, setpoint
 
     async def _step_apply_setpoint(self, action: str, setpoint: float) -> None:
@@ -2438,15 +2523,17 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         fallback_ready = await self._ensure_idle_fallback()
         if self._shutdown_requested:
             return
-        # The fallback await can invalidate the safety or consumer decision.
+        # Re-evaluate the entire decision, including the permanent fallback, if an
+        # input changed during its write. The caller still owns the control lock.
         if before != self._setpoint_inputs():
-            await self._step_safety()
-            _, _, action, setpoint = self._step_decide()
-        if self.control_mode == MODE_OFF or self._get_battery_soc() is None:
+            return
+        safety_idle = self.control_mode == MODE_OFF or self._get_battery_soc() is None
+        if safety_idle:
             action, setpoint = ACTION_IDLE, self.idle_setpoint
         active = self.control_mode != MODE_OFF and (
             action != ACTION_IDLE or setpoint != self.idle_setpoint
         )
+        active_deferred = active and not fallback_ready
         if not fallback_ready:
             action, setpoint, active = ACTION_IDLE, self.idle_setpoint, False
         if action == ACTION_IDLE and self._battery_baseline is not None:
@@ -2455,32 +2542,45 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._reset_battery_feedback()
             self._battery_action = context
             self._battery_feedback_status = "waiting"
+        # An echo observed before a different command completed cannot confirm
+        # this target, including after an in-flight edit.
+        current = self._get_entity_float(self._ac_grid_setpoint_entity)
+        stale = self._last_reported(self._ac_grid_setpoint_entity) == self._ram_report_at_write
+        last_matches = not self._ram_write_uncertain and self._last_applied_setpoint == setpoint
         if active:
             self._idle_correction_pending = True
             due = self._ram_refresh_due or self._last_ram_write is None or (
                 self.hass.loop.time() - self._last_ram_write >= RAM_REFRESH_SECONDS
             )
             # Idle with a consumer/limit adjustment is still active control.
-            await self._apply_setpoint(setpoint, action=None if action == ACTION_IDLE else action, force=due)
-        else:
-            state = self.hass.states.get(self._ac_grid_setpoint_entity)
-            try:
-                current = float(state.state) if state is not None else None
-            except (ValueError, TypeError):
-                current = None
-            needs_idle = (
-                self._idle_correction_pending
-                or self._last_applied_setpoint != self.idle_setpoint
-                or (current is not None and current != self.idle_setpoint)
-                or self._grid_consumer_clear_pending
-                or self._battery_clear_pending
+            confirmed = current == setpoint and (last_matches or not stale)
+            edited = self._setpoint_write_pending and not confirmed
+            await self._apply_setpoint(
+                setpoint, action=None if action == ACTION_IDLE else action, force=due or edited,
             )
-            if needs_idle:
-                self._idle_correction_pending = True
+        else:
+            # Until the device reports again, the completed idle command is the
+            # best evidence available. A fresh divergent value needs correction.
+            idle_applied = last_matches if stale or current is None else current == setpoint
+            # A safety or cleanup reset needs a successful command. A routine idle
+            # edit can also settle when a newer device report confirms its target.
+            if safety_idle or not fallback_ready:
+                unresolved_write = self._setpoint_write_pending and self._ram_write_uncertain
+                self._idle_correction_pending |= not idle_applied or unresolved_write
+            self._idle_correction_pending |= self._grid_consumer_clear_pending or self._battery_clear_pending
+            if self._idle_correction_pending or not idle_applied:
                 if await self._apply_setpoint(self.idle_setpoint, action=ACTION_IDLE, force=True):
                     self._idle_correction_pending = False
+            else:
+                # Keep the confirmed idle value when inactive RAM expires to unknown.
+                self._last_applied_setpoint = setpoint
+                self._ram_write_uncertain = False
+                self._setpoint_write_pending = False
             self._ram_refresh_due = False
-        self._schedule_ram_refresh(active or self._idle_correction_pending or not fallback_ready)
+        self._setpoint_write_pending |= active_deferred
+        self._schedule_ram_refresh(
+            active or self._idle_correction_pending or self._setpoint_write_pending or not fallback_ready
+        )
 
     def _step_load_epex_view(self) -> EpexPriceView:
         """Read the EPEX state and assemble the today/tomorrow price lists."""
@@ -2647,9 +2747,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if self._shutdown_requested:
             return
 
-        # Text restore callbacks can refresh before the history sensors restore.
-        self._accounting_ready = True
-        self._grid_consumer_ready = True
         if replan:
             await self.async_refresh()
         else:
