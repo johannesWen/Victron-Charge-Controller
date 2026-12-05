@@ -131,8 +131,13 @@ This includes Grid Consumer adjustments during an Idle action.
 Off and safety stops send Idle Setpoint to RAM and stop active refreshes.
 The controller retries failed idle writes and attempts an idle reset when the integration unloads.
 
+Mode changes, permission changes, and changes to the active schedule slot take effect on the first control update that sees them.
+For example, selecting Force Charge requests an update and starts charging on that update if the battery is eligible.
+If charging stopped at Max SOC, a sensor-driven restart still requires 30 seconds of confirmation after SOC clears the hysteresis threshold.
+
 Setpoint Deadband ignores small changes during normal power updates.
-The five-second refresh and safety corrections bypass this limit.
+Editing a power setting or grid limit sends the new effective target once, even when the change is within the deadband.
+The five-second refresh and safety corrections also bypass this limit.
 Do not rely on a fixed return time to the permanent target after a connection loss.
 
 Safety watchdog grace period gives sensors time to become available after startup or reload.
