@@ -1,6 +1,6 @@
 # Battery and Solar Control
 
-SOC Hysteresis is a buffer that prevents rapid switching at battery limits.
+SOC limits and SOC Hysteresis apply to both scheduled and forced actions. SOC Hysteresis is a buffer that prevents rapid switching at battery limits.
 Charging stops at Max SOC and resumes below `Max SOC − SOC Hysteresis`.
 Without a solar surplus sensor, discharge stops at Min SOC and resumes above `Min SOC + SOC Hysteresis`.
 

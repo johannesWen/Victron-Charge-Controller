@@ -18,7 +18,7 @@ This includes Grid Consumer adjustments during an Idle action.
 Off and safety stops send Idle Setpoint to RAM and stop active refreshes.
 The controller retries failed idle writes and attempts an idle reset when the integration unloads.
 
-Mode changes, permission changes, and changes to the active schedule slot take effect on the first control update that sees them.
+Mode changes take effect on the first control update that sees them. In Auto and Manual, this also applies to changes to the active schedule slot or its permission switch.
 For example, selecting Force Charge requests an update and starts charging on that update if the battery is eligible.
 If charging stopped at Max SOC, a sensor-driven restart still requires 30 seconds of confirmation after SOC clears the hysteresis threshold.
 

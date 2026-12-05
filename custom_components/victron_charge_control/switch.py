@@ -168,16 +168,21 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
             and not self.coordinator.max_discharge_power_entity
         ):
             raise ServiceValidationError("Configure a Max discharge power number entity first")
-        setattr(self.coordinator, self.entity_description.coordinator_attr, True)
-        if self.entity_description.key == "relative_auto_mode" and self.coordinator.control_mode == MODE_AUTO:
-            self.coordinator.calculate_auto_schedule()
-        await self.coordinator.async_request_refresh()
-        self.async_write_ha_state()
+        await self._async_set_enabled(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Disable."""
-        setattr(self.coordinator, self.entity_description.coordinator_attr, False)
-        if self.entity_description.key == "relative_auto_mode" and self.coordinator.control_mode == MODE_AUTO:
+        await self._async_set_enabled(False)
+
+    async def _async_set_enabled(self, enabled: bool) -> None:
+        key = self.entity_description.key
+        setattr(self.coordinator, self.entity_description.coordinator_attr, enabled)
+        if key in ("charge_allowed", "discharge_allowed"):
+            # Publish the permission even if the refresh has to wait on a device.
+            self.async_write_ha_state()
+            await self.coordinator.async_request_refresh()
+            return
+        if key == "relative_auto_mode" and self.coordinator.control_mode == MODE_AUTO:
             self.coordinator.calculate_auto_schedule()
         await self.coordinator.async_request_refresh()
         self.async_write_ha_state()

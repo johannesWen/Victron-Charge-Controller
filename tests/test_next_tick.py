@@ -22,6 +22,7 @@ from custom_components.victron_charge_control.switch import SWITCHES, VictronCCS
 from .conftest import MockState, make_epex_data
 from .test_grid_consumer import consumer, native_consumer, solar_consumer  # noqa: F401
 from .test_ram_setpoint import PERMANENT, RAM, writes
+from .test_tariffs import select_mode, start_hass  # noqa: F401
 
 
 def mode_select(coord):
@@ -37,17 +38,113 @@ def number(coord, key):
     return entity
 
 
-async def test_force_charge_selection_applies_on_requested_refresh(consumer):
+def permission_switch(coord, key):
+    description = next(item for item in SWITCHES if item.key == key)
+    switch = VictronCCSwitch(coord, coord.config_entry, description)
+    switch.async_write_ha_state = MagicMock()
+    return switch
+
+
+@pytest.mark.parametrize(
+    ("force_mode", "action", "watts"),
+    [(MODE_FORCE_CHARGE, ACTION_CHARGE, 3000), (MODE_FORCE_DISCHARGE, ACTION_DISCHARGE, -3000)],
+)
+async def test_force_selection_with_permissions_off(consumer, force_mode, action, watts):
     coord, _, _, _, _ = consumer
     mode = mode_select(coord)
+    charge = permission_switch(coord, "charge_allowed")
+    discharge = permission_switch(coord, "discharge_allowed")
     await mode.async_select_option(MODE_MANUAL)
+    await charge.async_turn_off()
+    await discharge.async_turn_off()
     assert coord.data.desired_action == ACTION_IDLE
     coord.hass.services.async_call.reset_mock()
 
-    await mode.async_select_option(MODE_FORCE_CHARGE)
+    await mode.async_select_option(force_mode)
 
-    assert coord.data.desired_action == ACTION_CHARGE
-    assert writes(coord) == [coord.charge_power]
+    assert charge.available and discharge.available
+    assert not charge.is_on and not discharge.is_on
+    assert coord.data.desired_action == action
+    assert writes(coord) == [watts]
+
+
+@pytest.mark.parametrize("scheduled_mode", [MODE_AUTO, MODE_MANUAL])
+@pytest.mark.parametrize(
+    ("force_mode", "permission", "action"),
+    [(MODE_FORCE_CHARGE, "charge_allowed", ACTION_CHARGE),
+     (MODE_FORCE_DISCHARGE, "discharge_allowed", ACTION_DISCHARGE)],
+)
+async def test_permission_edit_during_force_governs_return_to_schedule(
+    consumer, scheduled_mode, force_mode, permission, action,
+):
+    coord, _, clock, _, _ = consumer
+    mode = mode_select(coord)
+    switch = permission_switch(coord, permission)
+    with patch.object(dt_util, "now", return_value=datetime(2026, 12, 5, 12, tzinfo=UTC)):
+        await mode.async_select_option(scheduled_mode)
+        coord.set_hour_action(12, action)
+        await clock.drain()
+        assert coord.data.desired_action == action
+
+        await mode.async_select_option(force_mode)
+        await switch.async_turn_off()
+        assert not switch.is_on
+        assert coord.data.desired_action == action
+
+        await mode.async_select_option(scheduled_mode)
+        assert not switch.is_on
+        assert coord.data.desired_action == ACTION_IDLE
+
+        await mode.async_select_option(force_mode)
+        await switch.async_turn_on()
+        assert switch.is_on
+        await mode.async_select_option(scheduled_mode)
+        assert switch.is_on
+        assert coord.data.desired_action == action
+
+
+@pytest.mark.parametrize("new_state", ["off", "on"])
+@pytest.mark.parametrize(
+    ("force_mode", "permission", "watts"),
+    [(MODE_FORCE_CHARGE, "charge_allowed", 2000), (MODE_FORCE_DISCHARGE, "discharge_allowed", -2000)],
+)
+async def test_permission_published_while_force_ram_write_is_pending(
+    start_hass, force_mode, permission, watts, new_state,
+):
+    async with start_hass(100, 20, "5") as (hass, coord):
+        switch = f"switch.victron_charge_control_{permission}"
+        await select_mode(hass, force_mode)
+        if new_state == "on":
+            await hass.services.async_call("switch", "turn_off", {"entity_id": switch}, blocking=True)
+        # Settle the initial setpoint and its state-change events so the switch's
+        # next refresh runs immediately and waits for the simulated RAM device.
+        await coord.async_refresh()
+        await hass.async_block_till_done()
+        await coord.async_refresh()
+        assert hass.states.get(switch).state == ("on" if new_state == "off" else "off")
+
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_ram_write(call):
+            entity_id, value = call.data["entity_id"], call.data["value"]
+            if entity_id == RAM and value == watts:
+                started.set()
+                await release.wait()
+            hass.states.async_set(entity_id, str(value))
+
+        hass.services.async_register("number", "set_value", hold_ram_write)
+        coord.charge_power = coord.discharge_power = 2000
+        edit = asyncio.create_task(hass.services.async_call(
+            "switch", f"turn_{new_state}", {"entity_id": switch}, blocking=True,
+        ))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            assert not edit.done()
+            assert hass.states.get(switch).state == new_state
+        finally:
+            release.set()
+            await edit
+        assert float(hass.states.get(RAM).state) == watts
 
 
 async def test_small_power_edit_writes_once_despite_lagged_readback(consumer):
@@ -214,8 +311,12 @@ async def test_mode_edits_before_next_refresh_use_latest_selection(native_consum
     assert writes(coord) == [-coord.discharge_power]
 
 
+@pytest.mark.parametrize(
+    ("restored_mode", "action", "watts"),
+    [(MODE_MANUAL, ACTION_IDLE, 0), (MODE_FORCE_CHARGE, ACTION_CHARGE, 3000)],
+)
 async def test_platform_restore_refresh_waits_for_permission_and_stored_plan(
-    mock_hass, mock_config_entry, mock_store,
+    mock_hass, mock_config_entry, mock_store, restored_mode, action, watts,
 ):
     start = datetime(2026, 12, 5, 12, tzinfo=UTC)
     states = {
@@ -229,10 +330,11 @@ async def test_platform_restore_refresh_waits_for_permission_and_stored_plan(
         coord = mock_hass.data[DOMAIN][entry.entry_id]
         coord.async_request_refresh = coord.async_refresh
         mode = ControlModeSelect(coord, entry)
-        mode.async_get_last_state = AsyncMock(return_value=MockState(MODE_FORCE_CHARGE))
+        mode.async_get_last_state = AsyncMock(return_value=MockState(restored_mode))
         await mode.async_added_to_hass()
         # A text entity can request a refresh while other platforms still restore.
         await coord.async_request_refresh()
+        assert writes(coord) == []
         desc = next(setting for setting in SWITCHES if setting.key == "charge_allowed")
         permission = VictronCCSwitch(coord, entry, desc)
         permission.async_get_last_state = AsyncMock(return_value=MockState("off"))
@@ -252,8 +354,9 @@ async def test_platform_restore_refresh_waits_for_permission_and_stored_plan(
         coord = mock_hass.data[DOMAIN][mock_config_entry.entry_id]
         try:
             assert coord.data.charge_hours[0]["hour"] == 12
-            assert coord.data.desired_action == ACTION_IDLE
-            assert writes(coord) == [0]
+            assert not coord.charge_allowed
+            assert coord.data.desired_action == action
+            assert writes(coord) == [watts]
         finally:
             await coord.async_shutdown()
 
@@ -305,13 +408,15 @@ async def test_selecting_force_charge_during_scheduled_restart_confirms_demand(c
     ("mode", "unsafe_soc", "expected_mode"),
     [(MODE_FORCE_CHARGE, "100", MODE_FORCE_CHARGE),
      (MODE_FORCE_DISCHARGE, "0", MODE_FORCE_DISCHARGE),
-     (MODE_FORCE_CHARGE, "unavailable", MODE_OFF)],
+     (MODE_FORCE_CHARGE, "unavailable", MODE_OFF),
+     (MODE_FORCE_DISCHARGE, "unavailable", MODE_OFF)],
 )
 async def test_second_ram_write_cannot_exhaust_safety_rechecks(
     native_consumer, mode, unsafe_soc, expected_mode,
 ):
     coord, _, _, _, states = native_consumer
     coord.control_mode = mode
+    coord.charge_allowed = coord.discharge_allowed = False
     coord.charge_power = coord.discharge_power = 2000
     service = coord.hass.services.async_call
     service.reset_mock()
