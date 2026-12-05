@@ -1,0 +1,9 @@
+[project]
+site_name = "Victron Charge Control"
+site_description = "Install, configure, and operate Victron Charge Control in Home Assistant."
+site_url = "https://johanneswen.github.io/Victron-Charge-Controller/"
+repo_url = "https://github.com/johannesWen/Victron-Charge-Controller"
+
+[project.theme]
+language = "en"
+features = ["navigation.sections", "navigation.footer", "content.code.copy"]
