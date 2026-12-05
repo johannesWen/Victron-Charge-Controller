@@ -5,7 +5,7 @@ The switch defaults off and remembers its state after a restart.
 It cannot be enabled without a configured entity; if that external entity becomes unavailable, you can still turn the switch off.
 
 While enabled, the controller writes `0 W` every five seconds throughout regular Charge slots and Force Charge.
-This remains active at Max SOC, with Charge Power set to zero, and with Charge Allowed off.
+This remains active at Max SOC or with Charge Power set to zero. In Auto and Manual, it also remains active during a regular Charge slot with Charge Allowed off.
 PV Charge is excluded. Existing SOC protection and other charging controls still apply.
 
 Leaving the charging window, turning the switch off, selecting Off mode, or a watchdog stop releases the limit by writing `−1 W` (unlimited).

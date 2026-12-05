@@ -697,12 +697,6 @@ class TestDetermineAction:
         self._set_soc(coordinator, 96.0)
         assert coordinator._determine_action() == ACTION_IDLE
 
-    def test_force_charge_not_allowed(self, coordinator):
-        coordinator.control_mode = MODE_FORCE_CHARGE
-        coordinator.charge_allowed = False
-        self._set_soc(coordinator, 50.0)
-        assert coordinator._determine_action() == ACTION_IDLE
-
     def test_force_discharge_allowed(self, coordinator):
         coordinator.control_mode = MODE_FORCE_DISCHARGE
         coordinator.discharge_allowed = True
@@ -715,12 +709,6 @@ class TestDetermineAction:
         coordinator.discharge_allowed = True
         coordinator.min_soc = 10.0
         self._set_soc(coordinator, 5.0)
-        assert coordinator._determine_action() == ACTION_IDLE
-
-    def test_force_discharge_not_allowed(self, coordinator):
-        coordinator.control_mode = MODE_FORCE_DISCHARGE
-        coordinator.discharge_allowed = False
-        self._set_soc(coordinator, 50.0)
         assert coordinator._determine_action() == ACTION_IDLE
 
     @patch("custom_components.victron_charge_control.coordinator.dt_util")
@@ -850,7 +838,7 @@ class TestSOCHysteresis:
 
     def test_charge_resumes_after_soc_drops_below_hysteresis(self, coordinator):
         coordinator.control_mode = MODE_FORCE_CHARGE
-        coordinator.charge_allowed = True
+        coordinator.charge_allowed = False
         coordinator.max_soc = 95.0
         coordinator.soc_hysteresis = 2.0
         self._set_soc(coordinator, 95.0)
@@ -874,7 +862,7 @@ class TestSOCHysteresis:
 
     def test_discharge_resumes_after_soc_rises_above_hysteresis(self, coordinator):
         coordinator.control_mode = MODE_FORCE_DISCHARGE
-        coordinator.discharge_allowed = True
+        coordinator.discharge_allowed = False
         coordinator.min_soc = 10.0
         coordinator.soc_hysteresis = 2.0
         self._set_soc(coordinator, 10.0)
