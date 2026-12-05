@@ -123,6 +123,7 @@ class MockState:
     def __init__(self, state: str, attributes: dict[str, Any] | None = None):
         self.state = state
         self.attributes = attributes or {}
+        self.last_reported = datetime.now(timezone.utc)
 
 
 class MockConfigEntry:

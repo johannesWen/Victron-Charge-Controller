@@ -4,14 +4,16 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from custom_components import victron_charge_control as integration
 from custom_components.victron_charge_control.const import (
-    ACTION_CHARGE, ACTION_DISCHARGE, ACTION_IDLE, DOMAIN, MODE_AUTO,
-    MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE, MODE_MANUAL,
+    ACTION_CHARGE, ACTION_DISCHARGE, ACTION_IDLE, CONF_EXPORT_PRICE_FORMULA, DOMAIN, MODE_AUTO,
+    MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE, MODE_MANUAL, MODE_OFF,
 )
 from custom_components.victron_charge_control.number import NUMBERS, VictronCCNumber
 from custom_components.victron_charge_control.select import ControlModeSelect
@@ -62,8 +64,9 @@ async def test_small_power_edit_writes_once_despite_lagged_readback(consumer):
     assert writes(coord) == [2100]
 
 
-async def test_edit_during_write_corrects_a_matching_stale_readback(consumer):
-    coord, _, _, _, _ = consumer
+@pytest.mark.parametrize("echo_during_write", [False, True])
+async def test_edit_during_write_corrects_a_matching_stale_readback(consumer, echo_during_write):
+    coord, _, _, _, states = consumer
     power = number(coord, "charge_power")
     await power.async_set_native_value(2000)
     service = coord.hass.services.async_call
@@ -75,10 +78,14 @@ async def test_edit_during_write_corrects_a_matching_stale_readback(consumer):
             started.set()
             await release.wait()
 
+    if echo_during_write:
+        states[RAM] = MockState("1950")
     service.side_effect = lagged_write
     updating = asyncio.create_task(power.async_set_native_value(2100))
     try:
         await asyncio.wait_for(started.wait(), 2)
+        if echo_during_write:
+            states[RAM] = MockState("2000")
         coord.charge_power = 2000
     finally:
         release.set()
@@ -292,3 +299,123 @@ async def test_selecting_force_charge_during_scheduled_restart_confirms_demand(c
 
     assert coord.data.desired_action == ACTION_CHARGE
     assert writes(coord) == [coord.charge_power]
+
+
+@pytest.mark.parametrize(
+    ("mode", "unsafe_soc", "expected_mode"),
+    [(MODE_FORCE_CHARGE, "100", MODE_FORCE_CHARGE),
+     (MODE_FORCE_DISCHARGE, "0", MODE_FORCE_DISCHARGE),
+     (MODE_FORCE_CHARGE, "unavailable", MODE_OFF)],
+)
+async def test_second_ram_write_cannot_exhaust_safety_rechecks(
+    native_consumer, mode, unsafe_soc, expected_mode,
+):
+    coord, _, _, _, states = native_consumer
+    coord.control_mode = mode
+    coord.charge_power = coord.discharge_power = 2000
+    service = coord.hass.services.async_call
+    service.reset_mock()
+    readings = iter(["51", unsafe_soc])
+
+    async def lagging_device(domain, name, data, **kwargs):
+        if data.get("entity_id") == RAM and data["value"] != 0:
+            states["sensor.battery_soc"] = MockState(next(readings))
+
+    service.side_effect = lagging_device
+    await coord.async_refresh()
+
+    target = 2000 if mode == MODE_FORCE_CHARGE else -2000
+    assert writes(coord) == [target, target, 0]
+    assert coord.control_mode == expected_mode
+    assert coord.data.desired_action == ACTION_IDLE
+
+
+@pytest.mark.parametrize("old_readback", ["0", "100"])
+@pytest.mark.parametrize("failure", [None, "first", "correction"])
+async def test_reverted_permanent_fallback_precedes_active_ram(
+    consumer, old_readback, failure,
+):
+    coord, _, _, _, states = consumer
+    states[PERMANENT] = MockState(old_readback)
+    device_write = coord.hass.services.async_call.side_effect
+    calls = []
+
+    async def lagging_device(domain, name, data, **kwargs):
+        entity, target = data["entity_id"], data["value"]
+        calls.append((entity, target))
+        if (entity, target) == (PERMANENT, 500):
+            coord.idle_setpoint = 0
+            if old_readback != "0":
+                states[PERMANENT] = MockState("0")  # An older echo during the write.
+            if failure == "first":
+                raise HomeAssistantError("timed out waiting for the first command")
+        elif (entity, target) == (PERMANENT, 0) and failure == "correction":
+            raise HomeAssistantError("permanent correction rejected")
+        else:
+            await device_write(domain, name, data, **kwargs)
+
+    coord.hass.services.async_call.side_effect = lagging_device
+    coord.idle_setpoint = 500
+    coord.charge_power = 3100
+    await coord.async_request_refresh()
+    assert calls == [(PERMANENT, 500), (PERMANENT, 0), (RAM, 0 if failure == "correction" else 3100)]
+    if failure == "correction":
+        calls.clear()
+        failure = None
+        await coord.async_request_refresh()
+        assert calls == [(PERMANENT, 0), (RAM, 3100)]
+
+
+async def test_idle_setting_edit_skips_confirmed_ram_target(consumer):
+    coord, _, _, _, states = consumer
+    await mode_select(coord).async_select_option(MODE_MANUAL)
+    states[RAM] = MockState("100")
+    coord.hass.services.async_call.reset_mock()
+
+    await number(coord, "idle_setpoint").async_set_native_value(100)
+    await coord.async_request_refresh()
+
+    assert coord.data.target_setpoint == 100
+    assert writes(coord, PERMANENT) == [100]
+    assert writes(coord) == []
+
+
+@pytest.mark.parametrize("source", ["tariff", "market", "market_and_equivalent_tariff"])
+async def test_reduced_limit_bypasses_deadband_only_for_effective_tariff_edit(consumer, source):
+    coord, _, _, _, states = consumer
+    coord.control_mode = MODE_FORCE_DISCHARGE
+    coord.discharge_power = 2000
+    coord.grid_feed_in_control_enabled = True
+    coord.grid_feed_in_price_threshold = 1
+    coord.reduced_max_grid_feed_in = 1900
+    await coord.async_request_refresh()
+    assert coord.data.target_setpoint == -2000
+    coord.hass.services.async_call.reset_mock()
+
+    if source != "tariff":
+        states["sensor.epex_spot"] = MockState("0", {"unit_of_measurement": "ct/kWh"})
+    if source == "market":
+        await coord.async_request_refresh()
+    else:
+        await coord.async_set_tariff(CONF_EXPORT_PRICE_FORMULA, "0" if source == "tariff" else "price + 0")
+
+    assert coord.data.target_setpoint == -1900
+    assert writes(coord) == ([-1900] if source == "tariff" else [])
+
+
+async def test_same_ram_state_reported_again_after_write_can_confirm_new_target(consumer):
+    coord, _, _, _, states = consumer
+    power = number(coord, "charge_power")
+    await power.async_set_native_value(2000)
+    coord.hass.services.async_call.side_effect = None
+    readback = states[RAM]
+    readback.last_reported = dt_util.utcnow()
+    await power.async_set_native_value(2100)
+    # HA mutates the timestamp on the existing State when a value is reported again.
+    readback.last_reported += timedelta(seconds=1)
+    coord.hass.services.async_call.reset_mock()
+
+    await power.async_set_native_value(2000)
+
+    assert coord.data.target_setpoint == 2000
+    assert writes(coord) == []
