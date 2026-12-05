@@ -31,6 +31,10 @@ Do not rely on a fixed return time to the permanent target after a connection lo
 
 Min Grid Setpoint and Max Grid Setpoint bound the normal active target. Their defaults allow up to 5,000 W in either direction. Express feed-in limits as export magnitudes in W. A negative grid setpoint requests export.
 
-When Grid Feed-in Control is enabled, the controller uses Reduced Max Grid Feed-in if the effective current export price falls below Grid Feed-in Price Threshold. This also limits the requested export during PV Charge and Discharge. It uses Default Max Grid Feed-in if the price is at or above the threshold or is unavailable. If you linked a DC-coupled PV switch and enabled **Control DC Coupled Feed In**, the controller turns that switch off in reduced feed-in mode and on in normal feed-in mode during active control.
+When Grid Feed-in Control is enabled, the controller uses Reduced Max Grid Feed-in if the effective current export price falls below Grid Feed-in Price Threshold. This also limits the requested export during PV Charge and Discharge. A price at or above the threshold selects Default Max Grid Feed-in.
+
+If the effective export price becomes unavailable, reduced mode ends and Grid Feed-in Status reports `default`. The controller skips the numeric limit write, so the existing GX max feed-in limit stays in effect.
+
+If you linked a DC-coupled PV switch and enabled **Control DC Coupled Feed In**, the controller turns that switch off in reduced mode and on in normal mode during active control. When the price becomes unavailable, the switch can therefore turn on while the GX max feed-in limit stays at its previous value.
 
 See [Defaults](defaults.md) for settings ranges and default values. If Home Assistant loses contact with Victron, see [Controller switched to Off or stopped updating](../troubleshooting.md#controller-switched-to-off-or-stopped-updating).

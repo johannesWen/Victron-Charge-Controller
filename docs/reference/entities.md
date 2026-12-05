@@ -16,7 +16,7 @@
 | Charge Power | Number | Target grid import while charging, or desired battery charging watts with active Battery Power Control. |
 | Discharge Power | Number | Discharge power component, or desired battery discharge watts with active Battery Power Control. |
 | PV Charging Battery Share | Number | Percentage of spare solar power sent to the battery. |
-| Idle Setpoint | Number | Grid setpoint used while idle. |
+| Idle Setpoint | Number | Base grid target for an Idle action. Grid Consumer can adjust the target in active control modes. |
 | Min Grid Setpoint | Number | Lowest allowed grid setpoint. |
 | Max Grid Setpoint | Number | Highest allowed grid setpoint. |
 | Setpoint Deadband | Number | Minimum change in watts for normal power updates. Set to `0` to disable. |
