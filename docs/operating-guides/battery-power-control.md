@@ -55,8 +55,9 @@ be at most 120 seconds old and follow the five-second settling interval after a 
 write. Repeating a RAM command at the same setpoint leaves the settling interval unchanged.
 Home Assistant’s `last_reported` timestamp advances even when a meter reports the same value again.
 
-In paired mode the two reports must be at most five seconds apart. Both timestamps must advance
-before the controller accepts another pair. Between pairs it keeps the last fresh correction.
+In paired mode the grid and battery report timestamps must be at most 12 seconds apart.
+Either meter can report first. While the timestamps are within this window, the controller
+holds the last fresh correction until both meters have reported again.
 Stale, invalid or mismatched readings clear the correction. The controller applies the normal
 grid target, including solar and Grid Consumer adjustments, until a fresh settled pair arrives.
 The switch tooltip shows the current status. You can turn the switch off during a sensor outage.

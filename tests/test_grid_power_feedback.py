@@ -55,6 +55,39 @@ async def test_grid_feedback_uses_measured_flow_on_successive_writes(grid_feedba
 
 
 @pytest.mark.parametrize("first,second", [(GRID, BATTERY), (BATTERY, GRID)])
+@pytest.mark.parametrize("separation", [10, 10.2, 12])
+@pytest.mark.parametrize("mode,initial,expected", [
+    (MODE_FORCE_CHARGE, 2500, 3400),
+    (MODE_FORCE_DISCHARGE, -1500, -600),
+])
+async def test_active_correction_holds_until_next_meter_pair(
+    grid_feedback, mode, initial, expected, separation, first, second,
+):
+    coord, switch, clock, report, states, _ = grid_feedback
+    coord.control_mode = mode
+    await switch.async_turn_on()
+    await clock.advance(5)
+    report("600", source=GRID)
+    report("100", source=BATTERY)
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == initial
+    assert switch.extra_state_attributes["feedback_status"] == "active"
+
+    values = {GRID: "1600", BATTERY: "200"}
+    await clock.advance(separation)
+    report(values[first], source=first)
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == initial
+    assert switch.extra_state_attributes["feedback_status"] == "active"
+
+    await clock.advance(separation)
+    report(values[second], source=second)
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == expected
+    assert switch.extra_state_attributes["feedback_status"] == "active"
+
+
+@pytest.mark.parametrize("first,second", [(GRID, BATTERY), (BATTERY, GRID)])
 async def test_first_staggered_pair_after_unchanged_open_loop_write(grid_feedback, first, second):
     coord, switch, clock, report, states, _ = grid_feedback
     await switch.async_turn_on()
@@ -63,46 +96,72 @@ async def test_first_staggered_pair_after_unchanged_open_loop_write(grid_feedbac
     report(values[first], source=first)
     await coord.async_request_refresh()
     assert switch.extra_state_attributes["feedback_status"] == "fallback"
+    assert float(states[RAM].state) == 2000
     await clock.advance(1)
     report(values[second], source=second)
     await coord.async_request_refresh()
     assert float(states[RAM].state) == 2500
+    assert switch.extra_state_attributes["feedback_status"] == "active"
 
 
 @pytest.mark.parametrize("first,second", [(GRID, BATTERY), (BATTERY, GRID)])
-async def test_grid_pair_requires_two_settled_reports_and_recovers_after_skew(grid_feedback, first, second):
+async def test_pair_spanning_settling_deadline_clears_correction(grid_feedback, first, second):
     coord, switch, clock, report, states, _ = grid_feedback
     await switch.async_turn_on()
-    values = {GRID: "600", BATTERY: "100"}
-    # One report before settling and the other exactly five seconds later.
-    await clock.advance(4)
-    report(values[first], source=first)
     await clock.advance(5)
-    report(values[second], source=second)
-    await coord.async_request_refresh()
-    assert float(states[RAM].state) == 2000
-    report(values[first], source=first)
+    report("600", source=GRID)
+    report("100", source=BATTERY)
     await coord.async_request_refresh()
     assert float(states[RAM].state) == 2500
-    # Exactly five seconds apart, but only one timestamp advanced.
-    await clock.advance(5)
-    values[second] = "1600" if second == GRID else "200"
-    report(values[second], source=second)
-    await coord.async_request_refresh()
-    assert float(states[RAM].state) == 2500
-    # This one-sided report crosses the skew boundary and clears the old correction.
-    await clock.advance(0.001)
+    assert switch.extra_state_attributes["feedback_status"] == "active"
+
+    values = {GRID: "1600", BATTERY: "200"}
+    await clock.advance(4.999)
+    report(values[first], source=first)
+    await clock.advance(10.2)
     report(values[second], source=second)
     await coord.async_request_refresh()
     assert float(states[RAM].state) == 2000
     assert switch.extra_state_attributes["feedback_status"] == "fallback"
-    # Recovery uses the first complete, settled pair, with exactly five seconds of skew.
+
     await clock.advance(5)
-    report("600" if first == GRID else "100", source=first)
+    report(values[first], source=first)
+    report(values[second], source=second)
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == 3400
+    assert switch.extra_state_attributes["feedback_status"] == "active"
+
+
+@pytest.mark.parametrize("first,second", [(GRID, BATTERY), (BATTERY, GRID)])
+@pytest.mark.parametrize("both_new", [False, True])
+async def test_excessive_report_separation_clears_correction_and_recovers(
+    grid_feedback, first, second, both_new,
+):
+    coord, switch, clock, report, states, _ = grid_feedback
+    await switch.async_turn_on()
     await clock.advance(5)
-    report("600" if second == GRID else "100", source=second)
+    report("600", source=GRID)
+    report("100", source=BATTERY)
     await coord.async_request_refresh()
     assert float(states[RAM].state) == 2500
+    assert switch.extra_state_attributes["feedback_status"] == "active"
+
+    values = {GRID: "1600", BATTERY: "200"}
+    if both_new:
+        await clock.advance(5)
+        report(values[first], source=first)
+    await clock.advance(12.001)
+    report(values[second], source=second)
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == 2000
+    assert switch.extra_state_attributes["feedback_status"] == "fallback"
+    await clock.advance(5)
+    report(values[first], source=first)
+    await clock.advance(5)
+    report(values[second], source=second)
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == 3400
+    assert switch.extra_state_attributes["feedback_status"] == "active"
 
 
 @pytest.mark.parametrize("value,unit", [(None, "W"), ("unavailable", "W"), ("inf", "W"),
@@ -124,6 +183,7 @@ async def test_invalid_grid_clears_on_notification_and_recovers(grid_feedback, v
     report("100")
     await coord.async_request_refresh()
     assert float(states[RAM].state) == 2500
+    assert switch.extra_state_attributes["feedback_status"] == "active"
 
 
 @pytest.mark.parametrize("mode,grid,battery,power,expected", [

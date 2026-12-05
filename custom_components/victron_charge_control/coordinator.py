@@ -153,7 +153,7 @@ from .forecast import SolcastForecastCoordinator
 _LOGGER = logging.getLogger(__name__)
 
 _MAX_POWER_REPORT_AGE = timedelta(seconds=120)
-_MAX_GRID_BATTERY_SKEW = timedelta(seconds=5)
+_MAX_GRID_BATTERY_SKEW = timedelta(seconds=12)
 
 type _TariffSaveRequest = tuple[Mapping[str, Any], dict[str, list[str]] | None]
 
