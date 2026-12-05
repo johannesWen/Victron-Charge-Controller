@@ -20,6 +20,7 @@ from custom_components.victron_charge_control.config_flow import (
 )
 from custom_components.victron_charge_control.const import (
     CONF_AC_GRID_SETPOINT_ENTITY,
+    CONF_BATTERY_POWER_ENTITY,
     CONF_BATTERY_SOC_ENTITY,
     CONF_DC_COUPLED_PV_FEED_IN_ENTITY,
     CONF_EPEX_EXPORT_ENTITY,
@@ -28,6 +29,7 @@ from custom_components.victron_charge_control.const import (
     CONF_GRID_CONSUMPTION_ENTITY,
     CONF_GRID_CONSUMER_ENTITY,
     CONF_GRID_FEED_IN_ENERGY_ENTITY,
+    CONF_GRID_POWER_ENTITY,
     CONF_GRID_SETPOINT_ENTITY,
     CONF_IDLE_SETPOINT_LIMIT,
     CONF_IMPORT_PRICE_FORMULA,
@@ -110,6 +112,39 @@ async def test_setup_rejects_duplicate_writable_entities(flow_hass, field, other
     assert result["errors"] == {field: error}
     assert not hass.config_entries.async_entries(DOMAIN)
     coordinator.assert_not_called()
+
+
+@pytest.mark.parametrize("route", ["options", "reconfigure"])
+async def test_grid_feedback_meter_setup_replace_remove(flow_hass, route):
+    hass, coordinator = flow_hass
+    data = {**MOCK_CONFIG_DATA, CONF_BATTERY_POWER_ENTITY: "sensor.battery_power"}
+    for entity, unit in (("sensor.battery_power", "W"), ("sensor.grid", "kW"),
+                         ("sensor.new_grid", "W"), ("sensor.invalid", "Wh")):
+        hass.states.async_set(entity, "0", {"device_class": "power", "unit_of_measurement": unit})
+    manager = hass.config_entries.flow
+    form = await manager.async_init(DOMAIN, context={"source": "user"})
+    assert CONF_GRID_POWER_ENTITY in form["data_schema"].schema
+    for meter, error in (("sensor.battery_power", "distinct_power_sources"),
+                         ("sensor.invalid", "grid_power_required")):
+        form = await manager.async_configure(form["flow_id"], {**data, CONF_GRID_POWER_ENTITY: meter})
+        assert form["errors"] == {CONF_GRID_POWER_ENTITY: error}
+    result = await manager.async_configure(form["flow_id"], {**data, CONF_GRID_POWER_ENTITY: "sensor.grid"})
+    entry = result["result"]
+    await hass.async_block_till_done()
+    assert entry.data[CONF_GRID_POWER_ENTITY] == "sensor.grid"
+
+    for meter in ("sensor.new_grid", None):
+        if route == "options":
+            manager = hass.config_entries.options
+            form = await manager.async_init(entry.entry_id)
+        else:
+            form = await manager.async_init(DOMAIN, context={"source": route, "entry_id": entry.entry_id})
+        assert CONF_GRID_POWER_ENTITY in form["data_schema"].schema
+        submitted = {**data, CONF_GRID_POWER_ENTITY: meter} if meter else data
+        coordinator.reset_mock()
+        await manager.async_configure(form["flow_id"], submitted)
+        await hass.async_block_till_done()
+        assert coordinator.call_args.args[1].data == submitted
 
 
 @pytest.mark.parametrize("field,other,error", WRITABLE_ENTITY_COLLISIONS)
@@ -623,7 +658,8 @@ class TestOptionsFlow:
             **MOCK_CONFIG_DATA_WITH_DC_FEED_IN,
             CONF_GRID_CONSUMER_ENTITY: "sensor.consumer",
             "max_discharge_power_entity": "number.max_discharge_power",
-            "battery_power_entity": "sensor.battery_power",
+            CONF_BATTERY_POWER_ENTITY: "sensor.battery_power",
+            CONF_GRID_POWER_ENTITY: "sensor.site_grid",
             "epex_export_entity": "sensor.epex_export",
         }
         options_flow.hass.states.get.return_value = MockState("50", {"device_class": "power", "unit_of_measurement": "W"})

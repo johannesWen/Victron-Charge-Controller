@@ -114,6 +114,7 @@ async def test_charge_arithmetic_and_signed_units(feedback, measured, unit, targ
     }
     assert switch.extra_state_attributes == {
         "source_entity": BATTERY, "power_w": float(measured) * (1000 if unit == "kW" else 1),
+        "grid_source_entity": None, "grid_power_w": None, "feedback_source": "battery_only",
         "feedback_status": "active",
     }
 

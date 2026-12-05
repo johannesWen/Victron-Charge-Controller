@@ -17,6 +17,7 @@
           "ac_grid_setpoint_entity": "AC grid setpoint (required, W)",
           "max_discharge_power_entity": "Max discharge power entity (optional, W)",
           "battery_power_entity": "Battery power sensor (optional, W or kW)",
+          "grid_power_entity": "Grid power sensor (optional, W or kW)",
           "epex_export_entity": "EPEX export price sensor (optional)",
           "import_price_formula": "Import price formula (ct/kWh)",
           "export_price_formula": "Export price formula (ct/kWh)"
@@ -34,6 +35,7 @@
           "ac_grid_setpoint_entity": "Choose the AC grid setpoint (RAM) in watts (W) from the built-in Victron GX integration. Active control uses this value. Choose a different entity from the permanent AC power setpoint. If this entity becomes unavailable, the safety watchdog stops control.",
           "max_discharge_power_entity": "Select the Victron maximum discharge power number in watts. Disable Discharge holds it at 0 W every five seconds during regular Charge windows, including at Max SOC, and releases it to -1 W afterwards. PV Charge is excluded. Leave empty to disable this feature.",
           "battery_power_entity": "Select a battery power sensor: positive when charging, negative when discharging, in W or kW. Battery Power Control uses this feedback during regular Charge and full Discharge, including force modes. Invalid or older-than-120-second reports fall back to grid-only control. PV Charge and solar-only discharge are unchanged.",
+          "grid_power_entity": "For Force Charge and full Force Discharge, select a separate meter of net active power at the controlled grid connection, covering the same phases as the grid setpoint. Use W or kW, positive for import and negative for export. Leave empty to use battery-only feedback.",
           "epex_export_entity": "Select the sell-back sensor with its forecast. Leave empty to use the import sensor as the market input for both directions.",
           "import_price_formula": "Price used for charging and import cost, in ct/kWh. Enter a fixed rate such as 25, use a formula such as (price + 12) * 1.21, or leave empty for the sensor price.",
           "export_price_formula": "Price used for discharging, feed-in control and export revenue, in ct/kWh. Enter a fixed rate such as 8, use a formula such as price - 2, or leave empty for the sensor price."
@@ -55,6 +57,7 @@
           "ac_grid_setpoint_entity": "AC grid setpoint (required, W)",
           "max_discharge_power_entity": "Max discharge power entity (optional, W)",
           "battery_power_entity": "Battery power sensor (optional, W or kW)",
+          "grid_power_entity": "Grid power sensor (optional, W or kW)",
           "epex_export_entity": "EPEX export price sensor (optional)",
           "import_price_formula": "Import price formula (ct/kWh)",
           "export_price_formula": "Export price formula (ct/kWh)"
@@ -72,6 +75,7 @@
           "ac_grid_setpoint_entity": "Choose the AC grid setpoint (RAM) in watts (W) from the built-in Victron GX integration. Active control uses this value. Choose a different entity from the permanent AC power setpoint. If this entity becomes unavailable, the safety watchdog stops control.",
           "max_discharge_power_entity": "Select the Victron maximum discharge power number in watts. Disable Discharge holds it at 0 W every five seconds during regular Charge windows, including at Max SOC, and releases it to -1 W afterwards. PV Charge is excluded. Leave empty to disable this feature.",
           "battery_power_entity": "Select a battery power sensor: positive when charging, negative when discharging, in W or kW. Battery Power Control uses this feedback during regular Charge and full Discharge, including force modes. Invalid or older-than-120-second reports fall back to grid-only control. PV Charge and solar-only discharge are unchanged.",
+          "grid_power_entity": "For Force Charge and full Force Discharge, select a separate meter of net active power at the controlled grid connection, covering the same phases as the grid setpoint. Use W or kW, positive for import and negative for export. Leave empty to use battery-only feedback.",
           "epex_export_entity": "Select the sell-back sensor with its forecast. Leave empty to use the import sensor as the market input for both directions.",
           "import_price_formula": "Price used for charging and import cost, in ct/kWh. Enter a fixed rate such as 25, use a formula such as (price + 12) * 1.21, or leave empty for the sensor price.",
           "export_price_formula": "Price used for discharging, feed-in control and export revenue, in ct/kWh. Enter a fixed rate such as 8, use a formula such as price - 2, or leave empty for the sensor price."
@@ -85,6 +89,8 @@
       "distinct_feed_in_limit": "Select a Max Grid Feed-in number different from both grid setpoints.",
       "distinct_discharge_limit": "Select a maximum discharge power entity distinct from both grid setpoints and the grid feed-in limit.",
       "battery_power_required": "Select a power sensor with W or kW units and positive charging / negative discharging readings.",
+      "grid_power_required": "Select a grid power sensor in W or kW, positive for import and negative for export.",
+      "distinct_power_sources": "Select separate sensors for grid power and battery power.",
       "invalid_price_formula": "Use price, finite numbers, +, -, *, / and parentheses (up to 128 characters). Check for division by zero.",
       "tariff_changed": "This rate changed while the form was open. Submit again to apply your edit, or reopen the form to see the saved rate."
     },
@@ -112,6 +118,7 @@
           "ac_grid_setpoint_entity": "AC grid setpoint (required, W)",
           "max_discharge_power_entity": "Max discharge power entity (optional, W)",
           "battery_power_entity": "Battery power sensor (optional, W or kW)",
+          "grid_power_entity": "Grid power sensor (optional, W or kW)",
           "power_limit": "Power range limit (W)",
           "idle_setpoint_limit": "Idle setpoint range limit (W)",
           "epex_export_entity": "EPEX export price sensor (optional)",
@@ -133,6 +140,7 @@
           "ac_grid_setpoint_entity": "Choose the AC grid setpoint (RAM) in watts (W) from the built-in Victron GX integration. Active control uses this value. Choose a different entity from the permanent AC power setpoint. If this entity becomes unavailable, the safety watchdog stops control.",
           "max_discharge_power_entity": "Select the Victron maximum discharge power number in watts. Disable Discharge holds it at 0 W every five seconds during regular Charge windows, including at Max SOC, and releases it to -1 W afterwards. PV Charge is excluded. Leave empty to disable this feature.",
           "battery_power_entity": "Select a battery power sensor: positive when charging, negative when discharging, in W or kW. Battery Power Control uses this feedback during regular Charge and full Discharge, including force modes. Invalid or older-than-120-second reports fall back to grid-only control. PV Charge and solar-only discharge are unchanged.",
+          "grid_power_entity": "For Force Charge and full Force Discharge, select a separate meter of net active power at the controlled grid connection, covering the same phases as the grid setpoint. Use W or kW, positive for import and negative for export. Leave empty to use battery-only feedback.",
           "power_limit": "Whole watts, at least 1 (default 15000). Sets the selectable ranges for charge power, discharge power, minimum and maximum grid setpoints, and both grid feed-in limits. Saving reloads the integration and clamps existing settings to the new ranges before control starts. This does not set an operating target or change device limits.",
           "idle_setpoint_limit": "Whole watts, at least 0 (default 500). Sets the independent Idle Setpoint range from minus this value to plus this value. Set to 0 to allow only 0 W. Saving reloads the integration and clamps the saved idle setpoint to this range.",
           "epex_export_entity": "Select the sell-back sensor with its forecast. Leave empty to use the import sensor as the market input for both directions.",
@@ -148,6 +156,8 @@
       "distinct_feed_in_limit": "Select a Max Grid Feed-in number different from both grid setpoints.",
       "distinct_discharge_limit": "Select a maximum discharge power entity distinct from both grid setpoints and the grid feed-in limit.",
       "battery_power_required": "Select a power sensor with W or kW units and positive charging / negative discharging readings.",
+      "grid_power_required": "Select a grid power sensor in W or kW, positive for import and negative for export.",
+      "distinct_power_sources": "Select separate sensors for grid power and battery power.",
       "invalid_power_limit": "Enter a finite whole number of watts, at least 1.",
       "invalid_idle_setpoint_limit": "Enter a finite whole number of watts, at least 0.",
       "invalid_price_formula": "Use price, finite numbers, +, -, *, / and parentheses (up to 128 characters). Check for division by zero.",

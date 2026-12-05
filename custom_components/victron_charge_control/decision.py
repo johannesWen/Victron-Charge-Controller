@@ -200,6 +200,13 @@ def resolve_published_action(
     )
 
 
+def battery_feedback_w(setting: float, readings: tuple[float, float]) -> float | None:
+    """Return the correction only if it produces a finite unclamped target."""
+    grid, battery = readings
+    correction = grid - battery
+    return correction if isfinite(setting + correction) else None
+
+
 def compute_setpoint(
     action: str,
     *,
@@ -223,8 +230,8 @@ def compute_setpoint(
     ``is_reduced`` is True when the reduced grid feed-in mode is active.
     PV-Charge, Discharge, and feedback-controlled Charge are clamped
     to the reduced export limit when ``is_reduced`` is true.
-    ``battery_feedback`` contains the successful applied grid watts and
-    measured battery watts; it replaces surplus and consumer compensation.
+    ``battery_feedback`` contains grid watts (measured or last successfully
+    written) and measured battery watts. It replaces surplus and consumer compensation.
     If supplied, ``calculation`` receives the signed additive terms.
     """
     setting = idle_setpoint
@@ -253,13 +260,13 @@ def compute_setpoint(
     else:
         raw = idle_setpoint
 
-    feedback = 0.0
+    feedback = None
     if battery_feedback is not None and (
         action == ACTION_CHARGE
         or (action == ACTION_DISCHARGE and not discharge_solar_only)
     ):
-        applied, measured = battery_feedback
-        feedback = applied - measured
+        feedback = battery_feedback_w(setting, battery_feedback)
+    if feedback is not None:
         pv_charge = surplus_contribution = grid_consumer_offset = 0.0
         raw = setting + feedback
 
@@ -267,7 +274,7 @@ def compute_setpoint(
     unclamped = raw
     if is_reduced and (
         action in (ACTION_PV_CHARGE, ACTION_DISCHARGE)
-        or (battery_feedback is not None and action == ACTION_CHARGE)
+        or (feedback is not None and action == ACTION_CHARGE)
     ):
         raw = max(raw, -reduced_max_grid_feed_in)
 
@@ -278,7 +285,7 @@ def compute_setpoint(
             pv_charge_w=pv_charge,
             surplus_w=surplus_contribution,
             grid_consumer_w=grid_consumer_offset,
-            battery_feedback_w=feedback,
+            battery_feedback_w=feedback or 0.0,
             limits_w=target - unclamped,
         )
     return target

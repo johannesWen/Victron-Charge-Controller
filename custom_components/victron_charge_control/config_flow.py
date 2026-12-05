@@ -26,6 +26,7 @@ from .const import (
     CONF_GRID_CONSUMPTION_ENTITY,
     CONF_GRID_CONSUMER_ENTITY,
     CONF_GRID_FEED_IN_ENERGY_ENTITY,
+    CONF_GRID_POWER_ENTITY,
     CONF_GRID_SETPOINT_ENTITY,
     CONF_IDLE_SETPOINT_LIMIT,
     CONF_MAX_GRID_FEED_IN_ENTITY,
@@ -55,6 +56,7 @@ REQUIRED_ENTITY_KEYS = (
 OPTIONAL_ENTITY_KEYS = (
     CONF_EPEX_EXPORT_ENTITY,
     CONF_BATTERY_POWER_ENTITY,
+    CONF_GRID_POWER_ENTITY,
     CONF_MAX_DISCHARGE_POWER_ENTITY,
     CONF_GRID_CONSUMPTION_ENTITY,
     CONF_GRID_CONSUMER_ENTITY,
@@ -104,6 +106,9 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
             selector.EntitySelectorConfig(domain="sensor"),
         ),
         vol.Optional(CONF_BATTERY_POWER_ENTITY): selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="sensor", device_class="power"),
+        ),
+        vol.Optional(CONF_GRID_POWER_ENTITY): selector.EntitySelector(
             selector.EntitySelectorConfig(domain="sensor", device_class="power"),
         ),
         vol.Optional(CONF_GRID_CONSUMER_ENTITY): selector.EntitySelector(
@@ -162,18 +167,24 @@ def _validate_entities(hass: Any, user_input: dict[str, Any]) -> dict[str, str]:
         if state is None:
             errors[key] = "entity_not_found"
 
-    battery_entity = user_input.get(CONF_BATTERY_POWER_ENTITY)
-    if battery_entity:
-        state = hass.states.get(battery_entity)
+    for key, error in ((CONF_BATTERY_POWER_ENTITY, "battery_power_required"),
+                       (CONF_GRID_POWER_ENTITY, "grid_power_required")):
+        entity = user_input.get(key)
+        if not entity:
+            continue
+        state = hass.states.get(entity)
         if (
-            not isinstance(battery_entity, str)
-            or not battery_entity.startswith("sensor.")
+            not isinstance(entity, str)
+            or not entity.startswith("sensor.")
             or (state is not None and (
                 state.attributes.get("device_class") != "power"
                 or state.attributes.get("unit_of_measurement") not in ("W", "kW")
             ))
         ):
-            errors[CONF_BATTERY_POWER_ENTITY] = "battery_power_required"
+            errors[key] = error
+    grid_entity = user_input.get(CONF_GRID_POWER_ENTITY)
+    if grid_entity and grid_entity == user_input.get(CONF_BATTERY_POWER_ENTITY):
+        errors[CONF_GRID_POWER_ENTITY] = "distinct_power_sources"
 
     errors.update(writable_entity_conflicts(user_input))
     ram_entity = user_input.get(CONF_AC_GRID_SETPOINT_ENTITY, "")
@@ -413,6 +424,12 @@ class VictronChargeControlOptionsFlow(_TariffForm, OptionsFlow):
                 vol.Optional(
                     CONF_BATTERY_POWER_ENTITY,
                     description={"suggested_value": current.get(CONF_BATTERY_POWER_ENTITY)},
+                ): selector.EntitySelector(
+                    selector.EntitySelectorConfig(domain="sensor", device_class="power"),
+                ),
+                vol.Optional(
+                    CONF_GRID_POWER_ENTITY,
+                    description={"suggested_value": current.get(CONF_GRID_POWER_ENTITY)},
                 ): selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="sensor", device_class="power"),
                 ),
