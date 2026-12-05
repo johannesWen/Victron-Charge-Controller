@@ -1,6 +1,7 @@
 """Measured grid and battery feedback at the simulated grid connection."""
 
 import asyncio
+from math import isfinite
 from unittest.mock import AsyncMock
 
 import pytest
@@ -125,6 +126,61 @@ async def test_invalid_grid_clears_on_notification_and_recovers(grid_feedback, v
     assert float(states[RAM].state) == 2500
 
 
+@pytest.mark.parametrize("mode,grid,battery,power,expected", [
+    (MODE_FORCE_CHARGE, "1e308", "-1e308", 2000, 2000),
+    (MODE_FORCE_DISCHARGE, "-1e308", "1e308", 2000, -2000),
+    (MODE_FORCE_CHARGE, "1e308", "0", 1e308, 10000),
+    (MODE_FORCE_DISCHARGE, "-1e308", "0", 1e308, -10000),
+])
+async def test_overflowing_feedback_returns_to_open_loop_and_recovers(
+    grid_feedback, mode, grid, battery, power, expected,
+):
+    coord, switch, clock, report, states, _ = grid_feedback
+    coord.control_mode = mode
+    await switch.async_turn_on()
+    await clock.advance(5)
+    report("600", source=GRID)
+    report("100")
+    await coord.async_request_refresh()
+    assert switch.extra_state_attributes["feedback_status"] == "active"
+    await clock.advance(5)
+    coord.charge_power = coord.discharge_power = power
+    report(grid, source=GRID)
+    report(battery)
+    await coord.async_request_refresh()
+    assert switch.extra_state_attributes["feedback_status"] == "fallback"
+    assert coord.data.target_setpoint == float(states[RAM].state) == expected
+    terms = coord.data.setpoint_calculation
+    assert terms["battery_feedback_w"] == 0
+    assert all(isfinite(term) for term in terms.values())
+    coord.charge_power = coord.discharge_power = 2000
+    await coord.async_request_refresh()
+    await clock.advance(5)
+    report("600", source=GRID)
+    report("100")
+    await coord.async_request_refresh()
+    assert switch.extra_state_attributes["feedback_status"] == "active"
+    assert float(states[RAM].state) == (2500 if mode == MODE_FORCE_CHARGE else -1500)
+
+
+async def test_settings_edit_invalidates_held_feedback_that_would_overflow(grid_feedback):
+    coord, switch, clock, report, states, _ = grid_feedback
+    await switch.async_turn_on()
+    await clock.advance(5)
+    report("1e308", source=GRID)
+    report("0")
+    await coord.async_request_refresh()
+    assert switch.extra_state_attributes["feedback_status"] == "active"
+
+    await clock.advance(1)
+    report("0", source=GRID)
+    coord.charge_power = 1e308
+    await coord.async_request_refresh()
+    assert switch.extra_state_attributes["feedback_status"] == "fallback"
+    assert float(states[RAM].state) == 10000
+    assert coord.data.setpoint_calculation["battery_feedback_w"] == 0
+
+
 async def test_reports_straddling_changed_setpoint_clear_correction(grid_feedback):
     coord, switch, clock, report, states, _ = grid_feedback
     await switch.async_turn_on()
@@ -143,6 +199,49 @@ async def test_reports_straddling_changed_setpoint_clear_correction(grid_feedbac
     await coord.async_request_refresh()
     assert float(states[RAM].state) == 2200
     assert switch.extra_state_attributes["feedback_status"] == "fallback"
+
+
+@pytest.mark.parametrize("first,second", [(GRID, BATTERY), (BATTERY, GRID)])
+@pytest.mark.parametrize("failed_clear", [False, True])
+async def test_reports_spanning_write_before_settling_clear_and_recover(
+    grid_feedback, first, second, failed_clear,
+):
+    coord, switch, clock, report, states, _ = grid_feedback
+    await switch.async_turn_on()
+    await clock.advance(10)
+    report("600", source=GRID)
+    report("100")
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == 2500
+
+    values = {GRID: "1600", BATTERY: "200"}
+    await clock.advance(4)
+    report(values[first], source=first)
+    await clock.advance(0.5)
+    coord.charge_power = 2200
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == 2700
+    await clock.advance(1.5)
+    successful = coord.hass.services.async_call.side_effect
+    if failed_clear:
+        coord.hass.services.async_call.side_effect = HomeAssistantError("offline")
+    report(values[second], source=second)
+    await coord.async_request_refresh()
+    assert switch.extra_state_attributes["feedback_status"] == "fallback"
+    assert coord.data.target_setpoint == 2200
+    if failed_clear:
+        assert float(states[RAM].state) == 2700
+        coord.hass.services.async_call.side_effect = successful
+        await coord.async_request_refresh()
+    assert float(states[RAM].state) == 2200
+    await clock.advance(5)
+    report(values[first], source=first)
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == 2200
+    report(values[second], source=second)
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == 3600
+    assert switch.extra_state_attributes["feedback_status"] == "active"
 
 
 async def test_failed_grid_write_retries_only_while_its_pair_is_fresh(grid_feedback):

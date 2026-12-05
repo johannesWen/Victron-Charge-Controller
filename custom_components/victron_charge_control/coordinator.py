@@ -133,6 +133,7 @@ from .decision import (
     ActionDemand,
     DebounceState,
     SocHysteresisState,
+    battery_feedback_w,
     compute_setpoint as decision_compute_setpoint,
     resolve_published_action as decision_resolve_published_action,
     update_soc_hysteresis as decision_update_soc_hysteresis,
@@ -331,7 +332,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._battery_feedback: tuple[float, float] | None = None
         self._battery_action: str | None = None
         self._battery_baseline: float | None = None
-        self._battery_report_after: datetime | None = None
+        self._battery_baseline_changed_at: datetime | None = None
         self._battery_last_report: datetime | None = None
         self._grid_last_report: datetime | None = None
         self._battery_next_sample: datetime | None = None
@@ -586,7 +587,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._battery_feedback = None
         self._battery_action = None
         self._battery_baseline = None
-        self._battery_report_after = None
+        self._battery_baseline_changed_at = None
         self._battery_last_report = None
         self._grid_last_report = None
         self._battery_next_sample = None
@@ -614,33 +615,47 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._fall_back_battery_feedback()
             return
         self._battery_feedback_status = "active" if self._battery_feedback is not None else "waiting"
-        if self._battery_baseline is None or self._battery_clear_pending:
+        changed_at = self._battery_baseline_changed_at
+        if self._battery_baseline is None or changed_at is None or self._battery_clear_pending:
+            return
+        readings = (grid.watts if grid else self._battery_baseline, battery.watts)
+        desired = self.charge_power if action == ACTION_CHARGE else -self.discharge_power
+        if battery_feedback_w(desired, readings) is None:
+            self._fall_back_battery_feedback()
             return
         now = dt_util.utcnow()
         new_reports = battery.newer_than(self._battery_last_report) and (
             grid is None or grid.newer_than(self._grid_last_report)
         )
         earliest = min(battery.reported, grid.reported) if grid else battery.reported
-        settled = self._battery_report_after is None or earliest >= self._battery_report_after
-        if (
-            grid and new_reports and self._battery_report_after is not None
-            and earliest < self._battery_report_after <= max(battery.reported, grid.reported)
-        ):
-            # Only one of the two new reports reflects the settled command.
-            self._fall_back_battery_feedback()
-            return
+        settled_at = changed_at + timedelta(seconds=RAM_REFRESH_SECONDS)
+        if grid and new_reports:
+            latest = max(battery.reported, grid.reported)
+            # Reports can span a changed write even when both precede its settling deadline.
+            if earliest != latest and (
+                earliest <= changed_at <= latest or earliest < settled_at <= latest
+            ):
+                self._fall_back_battery_feedback()
+                return
         if (
             self._battery_target not in (None, self._battery_baseline)
-            or not new_reports or not settled
+            or not new_reports or earliest < settled_at
             or (self._battery_next_sample is not None and now < self._battery_next_sample)
         ):
+            # A setting edit can invalidate a previously usable correction between pairs.
+            if (
+                self._battery_feedback is not None
+                and battery_feedback_w(desired, self._battery_feedback) is None
+            ):
+                self._fall_back_battery_feedback()
+                return
             # A failed write may pin an older correction while both sensors keep reporting.
             if self._grid_last_report is not None and self._battery_last_report is not None:
                 oldest = min(self._grid_last_report, self._battery_last_report)
                 if now - oldest > _MAX_POWER_REPORT_AGE:
                     self._fall_back_battery_feedback()
             return
-        self._battery_feedback = (grid.watts if grid else self._battery_baseline, battery.watts)
+        self._battery_feedback = readings
         self._battery_last_report = battery.reported
         self._grid_last_report = grid.reported if grid else None
         self._battery_next_sample = now + timedelta(seconds=RAM_REFRESH_SECONDS)
@@ -2107,7 +2122,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             if battery_generation == self._battery_generation and battery_entity == self._ac_grid_setpoint_entity:
                 if battery_write:
                     if needs_settling:
-                        self._battery_report_after = dt_util.utcnow() + timedelta(seconds=RAM_REFRESH_SECONDS)
+                        self._battery_baseline_changed_at = dt_util.utcnow()
                     self._battery_baseline = target_setpoint
                 if battery_clearing:
                     self._battery_clear_pending = False
