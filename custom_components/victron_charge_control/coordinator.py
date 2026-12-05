@@ -1972,13 +1972,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             mode=self.control_mode,
             # PV slots use the existing surplus independently of grid-charge permission.
             pv_charge=scheduled and has_solar and active_slot(self._pv_charge_hours, now),
-            charge=self.charge_allowed and (
-                self.control_mode == MODE_FORCE_CHARGE
-                or (scheduled and active_slot(self._charge_hours, now))
+            charge=self.control_mode == MODE_FORCE_CHARGE or (
+                scheduled and self.charge_allowed and active_slot(self._charge_hours, now)
             ),
-            discharge=self.discharge_allowed and (
-                self.control_mode == MODE_FORCE_DISCHARGE
-                or (scheduled and active_slot(self._discharge_hours, now))
+            discharge=self.control_mode == MODE_FORCE_DISCHARGE or (
+                scheduled and self.discharge_allowed and active_slot(self._discharge_hours, now)
             ),
             max_soc=self.max_soc, min_soc=self.min_soc, hysteresis=self.soc_hysteresis,
             has_solar_surplus=has_solar,

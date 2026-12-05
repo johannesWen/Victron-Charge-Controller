@@ -52,6 +52,7 @@ def set_soc(controller, states, soc):
 def test_falling_and_rising_stages(discharge_controller, mode):
     controller, states = discharge_controller
     controller.control_mode = mode
+    controller.discharge_allowed = mode != MODE_FORCE_DISCHARGE
     now = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
     controller._discharge_hours = [utc_slot("2026-10-01", 12)]
     # Includes jitter, equality, and the same SOC reached in both directions.
@@ -189,11 +190,8 @@ async def test_solar_only_reduction_bypasses_deadband_and_retries(discharge_cont
     assert controller.hass.services.async_call.await_count == 1
 
 
-def test_disabled_or_unscheduled_discharge_stays_idle(discharge_controller):
-    controller, states = discharge_controller
-    controller.discharge_allowed = False
-    assert controller._determine_action() == ACTION_IDLE
-    controller.discharge_allowed = True
+def test_unscheduled_discharge_stays_idle(discharge_controller):
+    controller, _ = discharge_controller
     controller.control_mode = MODE_AUTO
     assert controller._determine_action() == ACTION_IDLE
     controller.control_mode = MODE_OFF
