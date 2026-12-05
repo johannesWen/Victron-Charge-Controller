@@ -2572,6 +2572,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 if await self._apply_setpoint(self.idle_setpoint, action=ACTION_IDLE, force=True):
                     self._idle_correction_pending = False
             else:
+                # Keep the confirmed idle value when inactive RAM expires to unknown.
+                self._last_applied_setpoint = setpoint
+                self._ram_write_uncertain = False
                 self._setpoint_write_pending = False
             self._ram_refresh_due = False
         self._setpoint_write_pending |= active_deferred

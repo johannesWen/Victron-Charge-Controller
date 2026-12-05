@@ -530,4 +530,15 @@ async def test_fresh_idle_report_after_timeout_settles_only_routine_edits(consum
     await clock.advance(5)  # A stale report still requires a scheduled retry.
 
     assert coord.data.desired_action == ACTION_IDLE
-    assert writes(coord) == ([150] if trigger == "idle_edit" else [150, 150])
+    expected_writes = [150] if trigger == "idle_edit" else [150, 150]
+    assert writes(coord) == expected_writes
+    assert float(states[PERMANENT].state) == 150
+    states[RAM] = MockState("unknown")  # The inactive RAM target expired.
+    await coord.async_request_refresh()
+    assert writes(coord) == expected_writes
+
+    await idle.async_set_native_value(175)
+    assert writes(coord) == [*expected_writes, 175]
+    states[RAM] = MockState("125")
+    await coord.async_request_refresh()
+    assert writes(coord) == [*expected_writes, 175, 175]
