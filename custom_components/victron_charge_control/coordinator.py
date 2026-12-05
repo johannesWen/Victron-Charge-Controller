@@ -2527,7 +2527,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         # input changed during its write. The caller still owns the control lock.
         if before != self._setpoint_inputs():
             return
-        if self.control_mode == MODE_OFF or self._get_battery_soc() is None:
+        safety_idle = self.control_mode == MODE_OFF or self._get_battery_soc() is None
+        if safety_idle:
             action, setpoint = ACTION_IDLE, self.idle_setpoint
         active = self.control_mode != MODE_OFF and (
             action != ACTION_IDLE or setpoint != self.idle_setpoint
@@ -2561,19 +2562,22 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             # Until the device reports again, the completed idle command is the
             # best evidence available. A fresh divergent value needs correction.
             idle_applied = last_matches if stale or current is None else current == setpoint
-            needs_idle = (
-                self._idle_correction_pending
-                or not idle_applied
-                or self._grid_consumer_clear_pending
-                or self._battery_clear_pending
-            )
-            if needs_idle:
-                self._idle_correction_pending = True
+            # A safety or cleanup reset needs a successful command. A routine idle
+            # edit can also settle when a newer device report confirms its target.
+            if safety_idle or not fallback_ready:
+                unresolved_write = self._setpoint_write_pending and self._ram_write_uncertain
+                self._idle_correction_pending |= not idle_applied or unresolved_write
+            self._idle_correction_pending |= self._grid_consumer_clear_pending or self._battery_clear_pending
+            if self._idle_correction_pending or not idle_applied:
                 if await self._apply_setpoint(self.idle_setpoint, action=ACTION_IDLE, force=True):
                     self._idle_correction_pending = False
+            else:
+                self._setpoint_write_pending = False
             self._ram_refresh_due = False
         self._setpoint_write_pending |= active_deferred
-        self._schedule_ram_refresh(active or self._idle_correction_pending or not fallback_ready)
+        self._schedule_ram_refresh(
+            active or self._idle_correction_pending or self._setpoint_write_pending or not fallback_ready
+        )
 
     def _step_load_epex_view(self) -> EpexPriceView:
         """Read the EPEX state and assemble the today/tomorrow price lists."""

@@ -485,3 +485,49 @@ async def test_settled_idle_edit_retries_only_after_failure_or_fresh_divergence(
     await coord.async_request_refresh()
     assert coord.data.target_setpoint == 100
     assert writes(coord) == [100, 100, 100]
+
+
+@pytest.mark.parametrize(
+    "trigger", ["idle_edit", "echo_during_timeout", "stop_after_edit", "active_to_idle", "off", "soc_cutoff"],
+)
+async def test_fresh_idle_report_after_timeout_settles_only_routine_edits(consumer, trigger):
+    coord, _, clock, _, states = consumer
+    mode = mode_select(coord)
+    idle = number(coord, "idle_setpoint")
+    editing_idle = trigger in ("idle_edit", "echo_during_timeout", "stop_after_edit")
+    if editing_idle:
+        await mode.async_select_option(MODE_MANUAL)
+    else:
+        await idle.async_set_native_value(150)
+    service = coord.hass.services.async_call
+    device_write = service.side_effect
+    service.reset_mock()
+
+    async def timeout_on_ram(domain, name, data, **kwargs):
+        if data.get("entity_id") == RAM:
+            if trigger == "echo_during_timeout":
+                states[RAM] = MockState("150")
+            raise TimeoutError("RAM response timed out")
+        await device_write(domain, name, data, **kwargs)
+
+    service.side_effect = timeout_on_ram
+    if editing_idle:
+        await idle.async_set_native_value(150)
+    elif trigger == "soc_cutoff":
+        states["sensor.battery_soc"] = MockState("100")
+        await coord.async_request_refresh()
+    else:
+        await mode.async_select_option(MODE_OFF if trigger == "off" else MODE_MANUAL)
+    assert writes(coord) == [150]
+
+    if trigger != "echo_during_timeout":
+        states[RAM] = MockState("150")
+    service.side_effect = device_write
+    if trigger == "stop_after_edit":
+        await mode.async_select_option(MODE_OFF)
+    elif trigger != "echo_during_timeout":
+        await coord.async_request_refresh()
+    await clock.advance(5)  # A stale report still requires a scheduled retry.
+
+    assert coord.data.desired_action == ACTION_IDLE
+    assert writes(coord) == ([150] if trigger == "idle_edit" else [150, 150])
