@@ -38,6 +38,8 @@ features = ["navigation.sections", "navigation.footer", "content.code.copy"]
 
 [[project.theme.palette]]
 scheme = "slate"
+primary = "light blue"
+accent = "orange"
 toggle.icon = "lucide/moon"
 toggle.name = "Switch to light mode"
 
