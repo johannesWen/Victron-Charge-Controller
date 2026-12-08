@@ -20,6 +20,8 @@ from .const import (
     CONF_AC_GRID_SETPOINT_ENTITY,
     CONF_BATTERY_POWER_ENTITY,
     CONF_BATTERY_SOC_ENTITY,
+    CONF_GX_MINIMUM_SOC_ENTITY,
+    CONF_SOC_RECOVERY_OFFSET,
     CONF_DC_COUPLED_PV_FEED_IN_ENTITY,
     CONF_EPEX_SPOT_ENTITY,
     CONF_EPEX_EXPORT_ENTITY,
@@ -37,6 +39,7 @@ from .const import (
     CONF_USE_SOLCAST_FORECAST,
     DEFAULT_IDLE_SETPOINT_LIMIT,
     DEFAULT_POWER_LIMIT,
+    DEFAULT_SOC_RECOVERY_OFFSET,
     DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
     DOMAIN,
     CONF_REPLAN_TARIFFS,
@@ -54,6 +57,7 @@ REQUIRED_ENTITY_KEYS = (
 )
 
 OPTIONAL_ENTITY_KEYS = (
+    CONF_GX_MINIMUM_SOC_ENTITY,
     CONF_EPEX_EXPORT_ENTITY,
     CONF_BATTERY_POWER_ENTITY,
     CONF_GRID_POWER_ENTITY,
@@ -66,7 +70,22 @@ OPTIONAL_ENTITY_KEYS = (
 )
 
 FORMULA_KEYS = tuple(TARIFF_FORMULAS.values())
-OPTIONAL_DATA_KEYS = OPTIONAL_ENTITY_KEYS + FORMULA_KEYS
+OPTIONAL_DATA_KEYS = OPTIONAL_ENTITY_KEYS + FORMULA_KEYS + (CONF_SOC_RECOVERY_OFFSET,)
+
+
+def _recovery_fields(current: dict[str, Any]) -> dict:
+    return {
+        vol.Optional(
+            CONF_GX_MINIMUM_SOC_ENTITY,
+            description={"suggested_value": current.get(CONF_GX_MINIMUM_SOC_ENTITY)},
+        ): selector.EntitySelector(
+            selector.EntitySelectorConfig(domain=["number", "sensor", "input_number"]),
+        ),
+        vol.Optional(
+            CONF_SOC_RECOVERY_OFFSET,
+            description={"suggested_value": current.get(CONF_SOC_RECOVERY_OFFSET, DEFAULT_SOC_RECOVERY_OFFSET)},
+        ): selector.NumberSelector(selector.NumberSelectorConfig(min=1, max=4, step=1)),
+    }
 
 
 def _pricing_fields(current: dict[str, Any]) -> dict:
@@ -89,6 +108,7 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
         vol.Required(CONF_BATTERY_SOC_ENTITY): selector.EntitySelector(
             selector.EntitySelectorConfig(domain="sensor"),
         ),
+        **_recovery_fields({}),
         vol.Required(CONF_GRID_SETPOINT_ENTITY): selector.EntitySelector(
             selector.EntitySelectorConfig(domain="number"),
         ),
@@ -147,6 +167,12 @@ def _replan_if_pricing_changed(entry: ConfigEntry, data: dict[str, Any]) -> None
 def _validate_entities(hass: Any, user_input: dict[str, Any]) -> dict[str, str]:
     """Validate entity references and normalize the submitted formula text."""
     errors: dict[str, str] = {}
+    if CONF_SOC_RECOVERY_OFFSET in user_input:
+        offset = user_input[CONF_SOC_RECOVERY_OFFSET]
+        if isinstance(offset, bool) or offset not in (1, 2, 3, 4):
+            errors[CONF_SOC_RECOVERY_OFFSET] = "invalid_soc_recovery_offset"
+        else:
+            user_input[CONF_SOC_RECOVERY_OFFSET] = int(offset)
     for key in FORMULA_KEYS:
         try:
             if key in user_input:
@@ -166,6 +192,8 @@ def _validate_entities(hass: Any, user_input: dict[str, Any]) -> dict[str, str]:
         state = hass.states.get(entity_id)
         if state is None:
             errors[key] = "entity_not_found"
+        elif key == CONF_GX_MINIMUM_SOC_ENTITY and state.attributes.get("unit_of_measurement") not in (None, "%"):
+            errors[key] = "soc_percentage_required"
 
     for key, error in ((CONF_BATTERY_POWER_ENTITY, "battery_power_required"),
                        (CONF_GRID_POWER_ENTITY, "grid_power_required")):
@@ -390,6 +418,7 @@ class VictronChargeControlOptionsFlow(_TariffForm, OptionsFlow):
                 ): selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="sensor"),
                 ),
+                **_recovery_fields(current),
                 vol.Required(
                     CONF_GRID_SETPOINT_ENTITY,
                     default=current.get(CONF_GRID_SETPOINT_ENTITY, ""),
