@@ -77,6 +77,13 @@ SWITCHES: tuple[VictronCCSwitchDescription, ...] = (
         default_value=False,
     ),
     VictronCCSwitchDescription(
+        key="grid_import_limit_enabled",
+        translation_key="grid_import_limit_enabled",
+        icon="mdi:transmission-tower-import",
+        coordinator_attr="grid_import_limit_enabled",
+        default_value=False,
+    ),
+    VictronCCSwitchDescription(
         key="relative_auto_mode",
         translation_key="relative_auto_mode",
         icon="mdi:chart-bell-curve",
@@ -126,6 +133,8 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
 
     @property
     def available(self) -> bool:
+        if self.entity_description.key == "grid_import_limit_enabled":
+            return self.coordinator.grid_power_entity is not None or self.is_on
         if self.entity_description.key == "battery_power_control_enabled":
             return self.coordinator.battery_power_entity is not None or self.is_on
         if self.entity_description.key == "disable_discharge":
@@ -137,6 +146,13 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
+        if self.entity_description.key == "grid_import_limit_enabled":
+            return {
+                "grid_source_entity": self.coordinator.grid_power_entity,
+                "grid_power_w": self.coordinator.grid_power,
+                "estimated_charge_w": self.coordinator.estimated_charge_w,
+                "limit_status": self.coordinator.grid_import_limit_status,
+            }
         if self.entity_description.key == "battery_power_control_enabled":
             return {
                 "source_entity": self.coordinator.battery_power_entity,
@@ -156,6 +172,8 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable."""
+        if self.entity_description.key == "grid_import_limit_enabled" and not self.coordinator.grid_power_entity:
+            raise ServiceValidationError("Configure a Grid Power sensor first")
         if (
             self.entity_description.key == "battery_power_control_enabled"
             and self.coordinator.battery_power_entity is None

@@ -223,6 +223,7 @@ def compute_setpoint(
     reduced_max_grid_feed_in: float,
     grid_consumer_offset: float = 0.0,
     battery_feedback: tuple[float, float] | None = None,
+    meter_charge_target: float | None = None,
     calculation: dict[str, float] | None = None,
 ) -> float:
     """Compute the clamped grid setpoint for the given action.
@@ -269,12 +270,16 @@ def compute_setpoint(
     if feedback is not None:
         pv_charge = surplus_contribution = grid_consumer_offset = 0.0
         raw = setting + feedback
+    if action == ACTION_CHARGE and meter_charge_target is not None:
+        raw = setting = meter_charge_target
+        grid_consumer_offset = 0.0
+        feedback = None
 
     raw += grid_consumer_offset
     unclamped = raw
     if is_reduced and (
         action in (ACTION_PV_CHARGE, ACTION_DISCHARGE)
-        or (feedback is not None and action == ACTION_CHARGE)
+        or (action == ACTION_CHARGE and (feedback is not None or meter_charge_target is not None))
     ):
         raw = max(raw, -reduced_max_grid_feed_in)
 

@@ -654,7 +654,7 @@ class TestVictronCCSwitch:
     """Tests for the toggle switch entities."""
 
     def test_switch_descriptions_count(self):
-        assert len(SWITCHES) == 8
+        assert len(SWITCHES) == 9
 
     def test_is_on(self, coordinator):
         entry = MockConfigEntry()

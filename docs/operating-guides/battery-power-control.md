@@ -35,6 +35,8 @@ of battery power give a −1,500 W grid request.
 Scheduled Charge and full Discharge use battery-only feedback. Clearing the grid sensor field
 in Configure or Reconfigure also restores battery-only feedback for the Force modes.
 
+When **Measured Grid Import Limit** is enabled, scheduled Charge uses the grid meter and battery feedback shows `inactive`. Force Charge can still use a settled pair of reports, and a newer grid reading updates the charging allowance while the controller waits for the battery. See [Measured grid import limit](../reference/grid-setpoints.md#measured-grid-import-limit).
+
 `grid target = applied grid watts + desired signed battery watts − measured battery watts`
 
 For example, `3000 W` applied grid, `2000 W` measured battery charging and `3000 W` desired

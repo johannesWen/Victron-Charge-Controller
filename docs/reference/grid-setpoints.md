@@ -38,3 +38,20 @@ If the effective export price becomes unavailable, reduced mode ends and Grid Fe
 If you linked a DC-coupled PV switch and enabled **Control DC Coupled Feed In**, the controller turns that switch off in reduced mode and on in normal mode during active control. When the price becomes unavailable, the switch can therefore turn on while the GX max feed-in limit stays at its previous value.
 
 See [Defaults](defaults.md) for settings ranges and default values. If Home Assistant loses contact with Victron, see [Controller switched to Off or stopped updating](../troubleshooting.md#controller-switched-to-off-or-stopped-updating).
+
+## Measured grid import limit
+
+Select **Grid power sensor** in the integration configuration, set **Max Grid Setpoint** to the site's import ceiling, then turn on **Measured Grid Import Limit** on the integration's device page. The switch defaults off and restores after restart. It works with a grid meter alone. Use a meter that totals all controlled phases and reports signed W or kW, positive for import and negative for export.
+
+During scheduled charging and Force Charge, the controller estimates site demand by subtracting the last successfully allocated charging watts from a new meter reading. It starts with a zero allocation. It requests enough net import to cover the estimated load and up to **Charge Power**, subject to the grid setpoint bounds. The meter already includes Grid Consumer loads and PV.
+
+For example, 4 kW of household demand leaves 1 kW for charging under a 5 kW ceiling. With 2 kW of PV, the same household can charge at 3 kW. The grid setpoint is 5 kW in both cases. If demand rises by 1 kW, the allowance falls to 2 kW. If site demand consumes the entire ceiling, the controller allocates zero charging and keeps the net target at the ceiling. Victron manages peak shaving. Actual site import can exceed the ceiling due to household loads or while the inverter responds.
+
+The switch exposes the current reading in `grid_power_w` and the requested charging allowance in `estimated_charge_w`. A grid meter alone cannot measure actual battery charging. In Force Charge, an enabled Battery Power Control can refine the estimate using a fresh, settled pair of meter and battery reports. A newer grid reading updates the allowance immediately. Scheduled charging uses grid-only limiting while the switch is on.
+
+| `limit_status` | Meaning |
+| --- | --- |
+| `disabled` / `inactive` | The switch is off, or there is no eligible grid charge. |
+| `active` / `limited` | The estimate allows full or partial Charge Power. |
+| `import_limit_reached` | Site demand consumes the import allowance. Desired Action shows Idle. |
+| `grid_meter_unavailable` | The reading is missing, invalid or more than 120 seconds old. Desired Action shows Idle and the controller requests the configured Idle Setpoint within the active limits. Charging resumes when a usable reading returns. |
