@@ -31,6 +31,7 @@ from custom_components.victron_charge_control.const import (
     CONF_GRID_FEED_IN_ENERGY_ENTITY,
     CONF_GRID_POWER_ENTITY,
     CONF_GRID_SETPOINT_ENTITY,
+    CONF_GX_MINIMUM_SOC_ENTITY,
     CONF_IDLE_SETPOINT_LIMIT,
     CONF_IMPORT_PRICE_FORMULA,
     CONF_MAX_DISCHARGE_POWER_ENTITY,
@@ -55,6 +56,12 @@ from .conftest import (
 )
 
 
+CONTROL_ENTITIES = {
+    **MOCK_CONFIG_DATA,
+    CONF_MAX_DISCHARGE_POWER_ENTITY: "number.discharge_limit",
+    CONF_DC_COUPLED_PV_FEED_IN_ENTITY: "switch.dc_feed_in",
+}
+
 WRITABLE_ENTITY_COLLISIONS = [
     (CONF_AC_GRID_SETPOINT_ENTITY, CONF_GRID_SETPOINT_ENTITY, "distinct_setpoints"),
     (CONF_MAX_GRID_FEED_IN_ENTITY, CONF_AC_GRID_SETPOINT_ENTITY, "distinct_feed_in_limit"),
@@ -62,6 +69,10 @@ WRITABLE_ENTITY_COLLISIONS = [
     (CONF_MAX_DISCHARGE_POWER_ENTITY, CONF_AC_GRID_SETPOINT_ENTITY, "distinct_discharge_limit"),
     (CONF_MAX_DISCHARGE_POWER_ENTITY, CONF_GRID_SETPOINT_ENTITY, "distinct_discharge_limit"),
     (CONF_MAX_DISCHARGE_POWER_ENTITY, CONF_MAX_GRID_FEED_IN_ENTITY, "distinct_discharge_limit"),
+    (CONF_GX_MINIMUM_SOC_ENTITY, CONF_GRID_SETPOINT_ENTITY, "distinct_soc_reference"),
+    (CONF_GX_MINIMUM_SOC_ENTITY, CONF_AC_GRID_SETPOINT_ENTITY, "distinct_soc_reference"),
+    (CONF_GX_MINIMUM_SOC_ENTITY, CONF_MAX_GRID_FEED_IN_ENTITY, "distinct_soc_reference"),
+    (CONF_GX_MINIMUM_SOC_ENTITY, CONF_MAX_DISCHARGE_POWER_ENTITY, "distinct_soc_reference"),
 ]
 
 
@@ -92,7 +103,7 @@ async def flow_hass(tmp_path, monkeypatch):
     ):
         coordinator.return_value.async_setup = AsyncMock()
         coordinator.return_value.async_shutdown = AsyncMock()
-        for entity_id in MOCK_CONFIG_DATA.values():
+        for entity_id in CONTROL_ENTITIES.values():
             hass.states.async_set(entity_id, "50")
         yield hass, coordinator
         await hass.async_block_till_done()
@@ -104,7 +115,7 @@ async def test_setup_rejects_duplicate_writable_entities(flow_hass, field, other
     hass, coordinator = flow_hass
     manager = hass.config_entries.flow
     form = await manager.async_init(DOMAIN, context={"source": "user"})
-    invalid = {**MOCK_CONFIG_DATA, field: MOCK_CONFIG_DATA[other]}
+    invalid = {**CONTROL_ENTITIES, field: CONTROL_ENTITIES[other]}
 
     result = await manager.async_configure(form["flow_id"], invalid)
 
@@ -112,6 +123,20 @@ async def test_setup_rejects_duplicate_writable_entities(flow_hass, field, other
     assert result["errors"] == {field: error}
     assert not hass.config_entries.async_entries(DOMAIN)
     coordinator.assert_not_called()
+
+
+async def test_recovery_setup_requires_a_soc_reference_and_whole_point_offset(flow_hass):
+    hass, _ = flow_hass
+    manager = hass.config_entries.flow
+    form = await manager.async_init(DOMAIN, context={"source": "user"})
+    entity = "number.gx_minimum"
+    values = {**MOCK_CONFIG_DATA, "gx_minimum_soc_entity": entity, "soc_recovery_offset": 1.5}
+    hass.states.async_set(entity, "20", {"unit_of_measurement": "W"})
+    form = await manager.async_configure(form["flow_id"], values)
+    assert form["errors"] == {
+        "gx_minimum_soc_entity": "soc_percentage_required",
+        "soc_recovery_offset": "invalid_soc_recovery_offset",
+    }
 
 
 @pytest.mark.parametrize("route", ["options", "reconfigure"])
@@ -147,11 +172,14 @@ async def test_grid_feedback_meter_setup_replace_remove(flow_hass, route):
         assert coordinator.call_args.args[1].data == submitted
 
 
-@pytest.mark.parametrize("field,other,error", WRITABLE_ENTITY_COLLISIONS)
+@pytest.mark.parametrize("field,other,error", [
+    *WRITABLE_ENTITY_COLLISIONS,
+    (CONF_GX_MINIMUM_SOC_ENTITY, CONF_DC_COUPLED_PV_FEED_IN_ENTITY, "distinct_soc_reference"),
+])
 async def test_conflicting_saved_entry_requires_reconfiguration(flow_hass, field, other, error):
     hass, coordinator = flow_hass
     # Both price directions may use the same read-only sensor.
-    valid = {**MOCK_CONFIG_DATA, CONF_EPEX_EXPORT_ENTITY: MOCK_CONFIG_DATA[CONF_EPEX_SPOT_ENTITY]}
+    valid = {**CONTROL_ENTITIES, CONF_EPEX_EXPORT_ENTITY: MOCK_CONFIG_DATA[CONF_EPEX_SPOT_ENTITY]}
     data = {**valid, field: valid[other]}
     entry = ConfigEntry(
         domain=DOMAIN, title="Victron Charge Control", data=data, options={},
@@ -170,9 +198,6 @@ async def test_conflicting_saved_entry_requires_reconfiguration(flow_hass, field
     hass.config_entries.async_forward_entry_setups.assert_not_awaited()
     service_call.assert_not_called()
 
-    if field == CONF_MAX_DISCHARGE_POWER_ENTITY:
-        valid[field] = "number.discharge_limit"
-        hass.states.async_set(valid[field], "unknown")
     manager = hass.config_entries.flow
     form = await manager.async_init(
         DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id}
@@ -322,7 +347,7 @@ async def pricing_form(flow_hass, request):
 async def test_edit_rejects_duplicate_writable_entities(pricing_form, field, other, error):
     hass, entry, manager, open_form = pricing_form
     form = await open_form()
-    invalid = {**MOCK_CONFIG_DATA, field: MOCK_CONFIG_DATA[other]}
+    invalid = {**CONTROL_ENTITIES, field: CONTROL_ENTITIES[other]}
 
     with patch.object(hass.config_entries, "async_reload") as reload:
         result = await manager.async_configure(form["flow_id"], invalid)
@@ -654,6 +679,7 @@ class TestOptionsFlow:
     ):
         configured = {
             **MOCK_CONFIG_DATA_WITH_COST,
+            "gx_minimum_soc_entity": "number.gx_minimum_soc",
             **MOCK_CONFIG_DATA_WITH_SOLAR,
             **MOCK_CONFIG_DATA_WITH_DC_FEED_IN,
             CONF_GRID_CONSUMER_ENTITY: "sensor.consumer",
@@ -662,7 +688,10 @@ class TestOptionsFlow:
             CONF_GRID_POWER_ENTITY: "sensor.site_grid",
             "epex_export_entity": "sensor.epex_export",
         }
-        options_flow.hass.states.get.return_value = MockState("50", {"device_class": "power", "unit_of_measurement": "W"})
+        options_flow.hass.states.get.side_effect = lambda entity: (
+            MockState("20", {"unit_of_measurement": "%"}) if entity == "number.gx_minimum_soc"
+            else MockState("50", {"device_class": "power", "unit_of_measurement": "W"})
+        )
         options_flow._config_entry.data = {**configured, "unrelated_setting": "preserved"}
         await options_flow.async_step_init()
         schema = options_flow.async_show_form.call_args.kwargs["data_schema"]

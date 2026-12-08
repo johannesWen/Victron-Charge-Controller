@@ -48,6 +48,21 @@ function binding(node, name) {
 const modes = templates => templates.filter(node => node.strings.join('').includes('class="mode-btn '));
 const switches = templates => templates.filter(node => node.strings.join('').includes('class="toggle-pair-item"'));
 
+test('Overview distinguishes recovery charging from a regular charge slot', () => {
+  const { card, states, prefix } = setup();
+  const action = { state: 'charge', attributes: { soc_recovery_target: 20.5 } };
+  states[`sensor.${prefix}_desired_action`] = action;
+  assert.match(card.render(), /SOC recovery charging to 20\.5%/);
+  action.state = 'idle';
+  action.attributes.soc_recovery_paused_by_max_soc = true;
+  assert.match(card.render(), /SOC recovery to 20\.5% paused by Max SOC/);
+  assert.doesNotMatch(card.render(), /SOC recovery charging/);
+  action.attributes.soc_recovery_paused_by_max_soc = false;
+  assert.match(card.render(), /SOC recovery to 20\.5% awaiting restart/);
+  action.attributes.soc_recovery_target = null;
+  assert.doesNotMatch(card.render(), /SOC recovery/);
+});
+
 test('directional price labels show signed ct/kWh and unavailable rates', () => {
   const { card, states, prefix } = setup();
   const sensor = states[`sensor.${prefix}_current_price`];
