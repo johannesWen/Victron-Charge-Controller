@@ -206,12 +206,15 @@ class _SiteLoad:
 
     watts: _PowerRange
     battery: _PowerRange | None = None
+    load_if_battery_steady: _PowerRange | None = None
 
     @classmethod
     def estimated(cls, watts: float) -> _SiteLoad:
         return cls(_PowerRange(watts, watts))
 
-    def observe_ramp(self, previous: float, measured: float, targets: _PowerRange) -> _SiteLoad | None:
+    def observe_ramp(
+        self, previous: float, measured: float, response: float, targets: _PowerRange,
+    ) -> _SiteLoad | None:
         # Grid = site + battery. The battery can stay where it was or move
         # toward any outstanding net target before the next meter report.
         motion = targets.including(previous)
@@ -222,23 +225,47 @@ class _SiteLoad:
                 return None
         observed = _PowerRange(measured, measured).minus(reachable)
         overlap = observed.intersect(self.watts)
-        if overlap is None or motion.clamp(measured) != measured:
-            # Every possible inverter response requires a site change. The
-            # active commands can now drive the battery against the new load.
+        # A stationary battery puts the whole meter delta in the site load.
+        delta = measured - previous
+        stationary_load = _PowerRange(self.watts.low + delta, self.watts.high + delta).intersect(observed)
+        if overlap is None or response != measured:
+            # A superseded command can mimic a load change while the battery
+            # is stationary. Retain both explanations outside the latest ramp.
             battery = reachable.union(targets.minus(observed))
             load = observed
         else:
             battery = self.battery or reachable
             load = observed if self.battery is None else overlap
-        if all(math.isfinite(value) for value in (load.low, load.high, battery.low, battery.high)):
-            return _SiteLoad(load, battery)
-        return None
+            if stationary_load is not None:
+                load = load.union(stationary_load)
+        if not all(math.isfinite(value) for value in (load.low, load.high, battery.low, battery.high)):
+            return None
+        # If the latest request cannot explain this movement, retain the
+        # alternative for choosing a fallback even if the next report repeats.
+        alternative = self.load_if_battery_steady
+        if overlap is not None and response != measured and stationary_load is not None:
+            alternative = stationary_load
+        elif alternative is not None:
+            alternative = alternative.intersect(load)
+        return _SiteLoad(load, battery, alternative)
 
     def commanded(self, target: float) -> _SiteLoad:
         if self.battery is None:
             return self
         requested = _PowerRange(target, target).minus(self.watts)
-        return _SiteLoad(self.watts, self.battery.union(requested))
+        return _SiteLoad(self.watts, self.battery.union(requested), self.load_if_battery_steady)
+
+    def charge_target(self, proposed: float, charge_power: float) -> float:
+        offset = proposed - charge_power
+        alternative = self.load_if_battery_steady
+        if alternative is not None and (
+            (offset > 0 and proposed - alternative.low > charge_power)
+            or (offset < 0 and proposed - alternative.high < 0)
+        ):
+            # Reusing the compensation could overcharge or discharge under
+            # the alternative load. Keep only the offset supported by the range.
+            offset = 0.0
+        return charge_power + self.watts.clamp(offset)
 
 
 @dataclass(frozen=True)
@@ -757,13 +784,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             targets = earlier.including(target)
             earlier_response = earlier.including(previous).clamp(measured)
             latest_only = response == measured and earlier_response != measured
-            shared_arrival = measured != previous and measured == target == earlier_response
-            ambiguous |= response != measured or shared_arrival
+            ambiguous |= measured != previous and not latest_only
         if latest_only:
             # Only the latest target can explain this much inverter motion.
             self._grid_ramp = None if response == target else _GridRamp(target)
         if ambiguous:
-            updated = site.observe_ramp(previous, measured, targets)
+            updated = site.observe_ramp(previous, measured, response, targets)
             if updated is not None:
                 return updated
         else:
@@ -875,11 +901,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         headroom = self.max_grid_setpoint - site.watts.low
         if site.battery is not None:
             self.estimated_site_load_range_w = (site.watts.low, site.watts.high)
-            if headroom > self.charge_power:
+            if headroom > 0 and (
+                site.watts.low != site.watts.high or headroom > self.charge_power
+            ):
                 self.grid_import_limit_status = "battery_contribution_unknown"
                 return
-            # All plausible sites require the ceiling. The least site demand
-            # gives the upper bound on the charging allowance at that target.
         self.estimated_charge_w = max(0.0, min(self.charge_power, headroom))
         if headroom <= 0:
             self.grid_import_limit_status = "import_limit_reached"
@@ -2440,9 +2466,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 held = self._held_charge_request
                 meter_fallback = held.adjusted(settings.charge_power) if held else settings.charge_power
                 if self._site_load is not None:
-                    # Keep the request if some possible site load explains it.
-                    implied_load = meter_fallback - settings.charge_power
-                    meter_fallback = settings.charge_power + self._site_load.watts.clamp(implied_load)
+                    meter_fallback = self._site_load.charge_target(meter_fallback, settings.charge_power)
             else:
                 site_load = self._site_load.watts.low
         return decision_compute_setpoint(
