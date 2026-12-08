@@ -1649,11 +1649,13 @@ class VictronChargeControllerCard extends LitElement {
   _renderSetpointCalculation() {
     const state = this._state('sensor', 'target_setpoint');
     const rawCalculation = state?.attributes?.calculation;
-    const calculation = rawCalculation && { battery_feedback_w: 0, ...rawCalculation };
+    const calculation = rawCalculation && { battery_feedback_w: 0, site_load_w: 0, meter_fallback_w: 0, ...rawCalculation };
     const available = typeof state?.state === 'string' && state.state.trim() !== ''
       && Number.isFinite(Number(state.state));
     const terms = [
       ['setting_w', 'Setting', 'Mode power'],
+      ['site_load_w', 'Site load', 'Estimated net of battery'],
+      ['meter_fallback_w', 'Meter fallback', 'Adjustment to held or idle target'],
       ['battery_feedback_w', 'Battery feedback', 'Applied grid − battery'],
       ['pv_charge_w', 'PV charge', 'Battery share'],
       ['surplus_w', 'Surplus', '15-minute mean'],
@@ -1663,7 +1665,7 @@ class VictronChargeControllerCard extends LitElement {
       .every(key => typeof calculation[key] === 'number' && Number.isFinite(calculation[key]));
     const uncapped = valid ? terms.reduce((sum, [key]) => sum + calculation[key], 0) : 0;
     const gridConsumer = this._state('switch', 'grid_consumer');
-    const visibleTerms = terms.filter(([key]) => (key !== 'battery_feedback_w' || calculation?.[key] !== 0)
+    const visibleTerms = terms.filter(([key]) => (!['battery_feedback_w', 'site_load_w', 'meter_fallback_w'].includes(key) || calculation?.[key] !== 0)
       && (key !== 'grid_consumer_w'
         || (gridConsumer?.state === 'on' && gridConsumer.attributes?.source_entity)));
     const watts = value => `${Math.abs(value).toLocaleString(undefined, { maximumFractionDigits: 1 })} W`;

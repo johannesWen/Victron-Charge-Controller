@@ -979,3 +979,21 @@ test('configured power and idle ranges reach Settings sliders and their help aft
     }
   }
 });
+
+test('Overview separates Charge Power from the signed site load in a meter target', () => {
+  const { card, states, prefix } = setup();
+  const sensor = states[`sensor.${prefix}_target_setpoint`];
+  for (const [site, target] of [[1001, 4001], [-1001, 1999]]) {
+    sensor.state = String(target);
+    sensor.attributes.calculation = {
+      setting_w: 3000, site_load_w: site, pv_charge_w: 0, surplus_w: 0,
+      grid_consumer_w: 0, limits_w: 0,
+    };
+    const rendered = card.render();
+    assert.ok(rendered.includes(`<strong>${target.toLocaleString()} W</strong>`));
+    const settingRow = rendered.match(/<dt>Setting<\/dt>\s*<dd>([^<]+)<\/dd>\s*<span>Mode power/);
+    assert.equal(settingRow?.[1], `+${(3000).toLocaleString()} W`);
+    const siteRow = rendered.match(/<dt>Site load<\/dt>\s*<dd>([^<]+)<\/dd>/);
+    assert.equal(siteRow?.[1], `${site < 0 ? '−' : '+'}${(1001).toLocaleString()} W`);
+  }
+});

@@ -332,7 +332,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self.estimated_charge_w: float | None = None
         self._site_grid_report: PowerReport | None = None
         self._site_load_w: float | None = None
-        self._applied_grid_charge_w = 0.0
+        self._entry_charge_offset_w = 0.0
+        self._commanded_charge_w: float | None = None
+        self._return_to_zero: tuple[datetime, float | None] | None = None
         self._battery_power_control_enabled = False
         self._battery_feedback_status = "disabled"
         self._battery_feedback: tuple[float, float] | None = None
@@ -541,9 +543,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def grid_import_limit_enabled(self, enabled: bool) -> None:
         if self._grid_import_limit_enabled != enabled:
             self._grid_import_limit_enabled = enabled
-            self._site_grid_report = None
-            self._site_load_w = None
-            self._applied_grid_charge_w = 0.0
+            self._reset_site_estimate()
             self._setpoint_write_pending = True
 
     @property
@@ -583,18 +583,59 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         report = self._power_report(self._grid_power_entity)
         return report.watts if report else None
 
-    def _sample_site_load(self) -> None:
-        """Associate each grid report with the allocation in effect when it arrived."""
+    def _reset_site_estimate(self) -> None:
+        self._site_grid_report = None
+        self._site_load_w = None
+        self._commanded_charge_w = None
+        self._entry_charge_offset_w = 0.0
+
+    def _neutral_site_baseline(self, command: float | None, report: PowerReport) -> bool:
+        """A neutral write can precede the previous battery contribution disappearing."""
+        if command != 0 or self._ram_write_uncertain:
+            return False
+        if self._return_to_zero is None:
+            return True
+        changed_at, before = self._return_to_zero
+        crossed_zero = before is not None and (before < 0 < report.watts or before > 0 > report.watts)
+        return report.reported > changed_at and (report.watts == 0 or crossed_zero)
+
+    def _sample_site_load(self) -> PowerReport | None:
+        """Estimate changes in site load after accounting for the inverter response."""
         report = self._power_report(self._grid_power_entity)
-        if report != self._site_grid_report:
-            self._site_grid_report = report
-            self._site_load_w = report.watts - self._applied_grid_charge_w if report else None
+        prior = self._site_grid_report
+        # Keep the last observation through an outage. A successful idle request
+        # may still be ramping down when the meter returns.
+        if report is None or report == prior:
+            return report
+        self._site_grid_report = report
+        if prior is None or (self._site_load_w is None and self._last_applied_setpoint == 0):
+            command = self._last_applied_setpoint
+            if command is None:
+                command = self._get_entity_float(self._ac_grid_setpoint_entity)
+            if self._neutral_site_baseline(command, report):
+                self._site_load_w = report.watts
+                self._commanded_charge_w = 0.0
+            elif prior is None:
+                # The meter includes an unknown charge or discharge. Keep a positive
+                # command or start Charge at its configured power after export.
+                held = command if command is not None and 0 < command < math.inf else self.charge_power
+                self._entry_charge_offset_w = held - self.charge_power
+        elif self._site_load_w is not None and self._commanded_charge_w is not None:
+            # Credit only the part of a requested change seen at the meter. A report
+            # during the ramp may still contain all or part of the old battery power.
+            expected = self._site_load_w + self._commanded_charge_w
+            low, high = sorted((prior.watts, expected))
+            response = max(low, min(report.watts, high))
+            battery_w = response - self._site_load_w
+            self._site_load_w = report.watts - battery_w
+        return report
 
     @property
     def _current_grid_pair(self) -> tuple[float, float] | None:
         """Only apply a Force Charge correction paired with the current grid sample."""
         if (
             self._battery_feedback is not None and self._site_grid_report is not None
+            and self._site_grid_report == self._power_report(self._grid_power_entity)
             and self._grid_last_report == self._site_grid_report.reported
             and self._battery_feedback[0] == self._site_grid_report.watts
         ):
@@ -605,18 +646,27 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self.estimated_charge_w = None
         if not self.grid_import_limit_enabled or action != ACTION_CHARGE:
             self.grid_import_limit_status = "inactive" if self.grid_import_limit_enabled else "disabled"
-            self._site_grid_report = None
-            self._site_load_w = None
+            if self.grid_import_limit_enabled and action == ACTION_IDLE:
+                # The last active command may still be visible on a quick restart.
+                self._sample_site_load()
+            else:
+                self._reset_site_estimate()
             return
 
-        self._sample_site_load()
+        previously_unavailable = self.grid_import_limit_status == "grid_meter_unavailable"
+        report = self._sample_site_load()
+        self._setpoint_write_pending |= previously_unavailable != (report is None)
+        if report is None:
+            self.estimated_charge_w = 0.0
+            self.grid_import_limit_status = "grid_meter_unavailable"
+            return
         site_load = self._site_load_w
         if pair := self._current_grid_pair:
             grid_w, battery_w = pair
             site_load = grid_w - battery_w
-        if site_load is None:
-            self.estimated_charge_w = 0.0
-            self.grid_import_limit_status = "grid_meter_unavailable"
+            self._site_load_w = site_load
+        elif site_load is None:
+            self.grid_import_limit_status = "battery_contribution_unknown"
             return
         headroom = self.max_grid_setpoint - site_load
         self.estimated_charge_w = max(0.0, min(self.charge_power, headroom))
@@ -993,16 +1043,21 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         """Update entity references from config entry data."""
         battery_entity = data.get(CONF_BATTERY_POWER_ENTITY) or None
         grid_entity = data.get(CONF_GRID_POWER_ENTITY) or None
+        ram_changed = data[CONF_AC_GRID_SETPOINT_ENTITY] != self._ac_grid_setpoint_entity
+        if ram_changed:
+            self._return_to_zero = None
+            self._last_applied_setpoint = None
+            self._last_ram_write = None
+            self._ram_report_at_write = None
+            self._ram_write_uncertain = False
+            self._setpoint_write_pending = True
         grid_changed = (
-            grid_entity != self._grid_power_entity
-            or data[CONF_AC_GRID_SETPOINT_ENTITY] != self._ac_grid_setpoint_entity
+            grid_entity != self._grid_power_entity or ram_changed
             or data[CONF_GRID_SETPOINT_ENTITY] != self._grid_setpoint_entity
         )
         battery_changed = grid_changed or battery_entity != self._battery_power_entity
         if grid_changed:
-            self._site_grid_report = None
-            self._site_load_w = None
-            self._applied_grid_charge_w = 0.0
+            self._reset_site_estimate()
         if battery_changed:
             self._reset_battery_feedback()
             self._battery_power_entity = battery_entity
@@ -2125,12 +2180,14 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     ) -> float:
         """Compute the clamped grid setpoint for the given action."""
         settings = settings or self._setpoint_settings()
-        meter_target = None
+        site_load = meter_fallback = None
         if self.grid_import_limit_enabled and action == ACTION_CHARGE and not self._current_grid_pair:
-            meter_target = (
-                settings.idle_setpoint if self._site_load_w is None
-                else self._site_load_w + settings.charge_power
-            )
+            if self.grid_import_limit_status == "grid_meter_unavailable":
+                meter_fallback = settings.idle_setpoint
+            elif self._site_load_w is None:
+                meter_fallback = max(0.0, settings.charge_power + self._entry_charge_offset_w)
+            else:
+                site_load = self._site_load_w
         return decision_compute_setpoint(
             action,
             is_reduced=is_reduced,
@@ -2148,7 +2205,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 self._grid_consumer_offset if self.control_mode != MODE_OFF else 0.0
             ),
             battery_feedback=self._battery_feedback,
-            meter_charge_target=meter_target,
+            site_load_w=site_load,
+            meter_fallback=meter_fallback,
             calculation=calculation,
         )
 
@@ -2171,15 +2229,18 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         battery_entity = self._ac_grid_setpoint_entity
         grid_entity = self._grid_power_entity
         limiter_enabled = self.grid_import_limit_enabled
+        charge_allowance = self.estimated_charge_w
+        meter_only = limiter_enabled and action == ACTION_CHARGE and self._current_grid_pair is None
         battery_clearing = self._battery_clear_pending
         battery_write = self.battery_power_control_enabled and self._battery_action == action and (
             self._battery_feedback_status in ("waiting", "active")
             or self.feedback_source == "grid_and_battery"
         )
-        needs_settling = (
-            self._ram_write_uncertain or target_setpoint != self._battery_baseline
-            or target_setpoint != self._last_applied_setpoint
-        )
+        previous_command = self._last_applied_setpoint
+        if previous_command is None and target_setpoint == 0:
+            previous_command = self._get_entity_float(battery_entity)
+        same_command = not self._ram_write_uncertain and target_setpoint == self._last_applied_setpoint
+        needs_settling = not same_command or target_setpoint != self._battery_baseline
         applied = await actuation_apply_setpoint(
             self.hass,
             entity_id=self._ac_grid_setpoint_entity,
@@ -2191,24 +2252,35 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             force=force or clearing or battery_clearing or (
                 battery_write and self._battery_feedback_status != "fallback"
                 and target_setpoint != self._battery_baseline
+                and (self._battery_baseline is None or not meter_only)
             ),
             allow_unknown=True,
         )
+        if battery_entity != self._ac_grid_setpoint_entity:
+            # This completion belongs to the old actuator.
+            return False
         self._setpoint_write_pending = applied is False or limiter_enabled != self.grid_import_limit_enabled
         if applied is not None:
             # Even a timed-out command may have reached the device. Only feedback
             # reported after its completion can resolve that uncertainty.
             self._ram_report_at_write = self._last_reported(battery_entity)
             self._ram_write_uncertain = not applied
+        if (
+            limiter_enabled and self.grid_import_limit_enabled and action in (ACTION_CHARGE, ACTION_IDLE)
+            and grid_entity == self._grid_power_entity and (applied or (applied is None and same_command))
+        ):
+            # A change in the allowance can keep exactly the same net target. A
+            # different target skipped by deadband, or a failed write, cannot fund it.
+            self._sample_site_load()
+            self._commanded_charge_w = charge_allowance if action == ACTION_CHARGE else 0.0
+            if action == ACTION_IDLE:
+                self._entry_charge_offset_w = 0.0
         if applied:
-            if (
-                limiter_enabled and self.grid_import_limit_enabled
-                and grid_entity == self._grid_power_entity and battery_entity == self._ac_grid_setpoint_entity
-            ):
-                # A report received during the service call still belongs to the old allocation.
-                self._sample_site_load()
-                self._applied_grid_charge_w = (self.estimated_charge_w or 0.0) if action == ACTION_CHARGE else 0.0
-            if battery_generation == self._battery_generation and battery_entity == self._ac_grid_setpoint_entity:
+            if target_setpoint != 0:
+                self._return_to_zero = None
+            elif previous_command is not None and previous_command != 0:
+                self._return_to_zero = (dt_util.utcnow(), self.grid_power)
+            if battery_generation == self._battery_generation:
                 if battery_write:
                     if needs_settling:
                         self._battery_baseline_changed_at = dt_util.utcnow()
@@ -2749,8 +2821,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             # Idle with a consumer/limit adjustment is still active control.
             confirmed = current == setpoint and (last_matches or not stale)
             edited = self._setpoint_write_pending and not confirmed
-            if self.grid_import_limit_enabled and action == ACTION_CHARGE:
-                edited |= not confirmed or self.estimated_charge_w != self._applied_grid_charge_w
+            if self.grid_import_limit_enabled and action == ACTION_CHARGE and not confirmed:
+                ceiling = self.max_grid_setpoint
+                if self._site_grid_report and self._site_grid_report.watts > ceiling:
+                    ceiling = setpoint
+                edited |= any(v is not None and v > ceiling for v in (current, self._last_applied_setpoint))
             await self._apply_setpoint(
                 setpoint, action=None if action == ACTION_IDLE else action, force=due or edited,
             )
