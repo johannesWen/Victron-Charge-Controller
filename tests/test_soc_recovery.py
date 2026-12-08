@@ -193,6 +193,52 @@ async def test_sensor_driven_recovery_restart_confirms_after_max_soc(
                 assert float(hass.states.get(RAM).state) == watts
 
 
+async def test_recovery_idles_pv_export_while_awaiting_charge_restart(start_hass):
+    async with start_hass(
+        0, 0, "5", pricing={
+            "gx_minimum_soc_entity": GX, "soc_recovery_offset": 4,
+            "solar_surplus_entity": "sensor.surplus",
+        },
+        extra_states={
+            GX: ("95", {"unit_of_measurement": "%"}),
+            "sensor.surplus": ("2000", {"device_class": "power", "unit_of_measurement": "W"}),
+        },
+    ) as (hass, coord):
+        hass.states.async_set(SOC, "91")
+        await select_mode(hass, "manual")
+        await number(coord, "pv_charge_share").async_set_native_value(50)
+        start = dt_util.now().replace(minute=0, second=0, microsecond=0)
+        with patch.object(dt_util, "now", return_value=start) as now:
+            for seconds, soc, action, watts, target in (
+                (0, 91, "charge", 3000, 95),
+                (1, 95, "idle", 0, None),
+                (2, 92.9, "idle", 0, None),
+                (3, 92.9, "pv_charge", -1000, None),
+                (4, 91, "idle", 0, 95),
+                (33, 91, "idle", 0, 95),
+                (34, 91, "charge", 3000, 95),
+            ):
+                now.return_value = start + timedelta(seconds=seconds)
+                hass.states.async_set(SOC, str(soc))
+                if seconds == 3:
+                    await hass.services.async_call("victron_charge_control", "set_hour_action", {
+                        "hour": start.hour, "action": "pv_charge",
+                    }, blocking=True)
+                await coord.async_refresh()
+                assert float(hass.states.get(RAM).state) == watts
+                status = hass.states.get(ACTION)
+                assert status.state == action
+                assert status.attributes["soc_recovery_target"] == target
+                assert status.attributes["soc_recovery_paused_by_max_soc"] is False
+
+            hass.states.async_set(GX, "91", {"unit_of_measurement": "%"})
+            await coord.async_refresh()
+            status = hass.states.get(ACTION)
+            assert status.state == "pv_charge"
+            assert status.attributes["soc_recovery_target"] is None
+            assert float(hass.states.get(RAM).state) == -1000
+
+
 @pytest.mark.parametrize("control", ["charge_permission", "charge_slot"])
 async def test_new_charge_control_at_recovery_threshold_applies_on_first_update(start_hass, control):
     async with start_hass(

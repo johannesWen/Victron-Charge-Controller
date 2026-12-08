@@ -2056,8 +2056,10 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 self._setpoint_write_pending = True
         if last is not None or not self._get_unsafe_entities():
             self._last_action_demand = demand
-        if demand.recovery_target is not None and self._last_published_action == ACTION_DISCHARGE:
-            # Recovery preempts discharge even while a charge restart awaits confirmation.
+        if demand.recovery_target is not None and self._last_published_action in (
+            ACTION_DISCHARGE, ACTION_PV_CHARGE,
+        ):
+            # Stop the previous slot's export while a recovery charge awaits confirmation.
             self._last_published_action = ACTION_IDLE
         return self._resolve_published_action(action, immediate=immediate)
 
