@@ -170,6 +170,7 @@ async def test_existing_force_feedback_and_grid_only_reductions(feedback, limite
     report("6500", source=GRID)
     await clock.drain()
     assert limiter.extra_state_attributes["estimated_charge_w"] == 1500
+    assert limiter.extra_state_attributes["estimated_site_load_range_w"] == (3500, 6000)
     assert float(states[RAM].state) == 5000
     report("unavailable", source=BATTERY)
     await clock.drain()
@@ -1022,3 +1023,75 @@ async def test_new_charge_edit_survives_ambiguous_report_in_same_refresh(feedbac
         await clock.drain()
         assert float(states[RAM].state) == coord.data.target_setpoint == 1000
         assert limiter.extra_state_attributes["estimated_charge_w"] is None
+
+
+@pytest.mark.parametrize("demand", [0, 7000])
+@pytest.mark.parametrize("touch_revised_first", [False, True])
+async def test_loss_of_pv_during_superseded_charge_ramp(feedback, limiter, demand, touch_revised_first):
+    coord, _, clock, report, states, _ = feedback
+    coord.max_grid_setpoint = 5000
+    coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
+    report("-4000", source=GRID)
+    await limiter.async_turn_on()
+    for meter in (-3500, -3000, -2500):
+        await clock.advance(5)
+        report(str(meter), source=GRID)
+        await clock.drain()
+        assert float(states[RAM].state) == -1000
+    coord.charge_power = 2000
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == -2000
+    battery = 1500
+    if touch_revised_first:
+        battery = 2000
+        await clock.advance(5)
+        report("-2000", source=GRID)
+        await clock.drain()
+        assert limiter.extra_state_attributes["limit_status"] == "battery_contribution_unknown"
+
+    # PV disappears before another battery response. Even the old 3 kW request
+    # cannot explain the measured import with the previously estimated 4 kW PV.
+    delayed = [-1000, -2000, -2000]
+    for step in range(32):
+        await clock.advance(5)
+        report(str(demand + battery), source=GRID)
+        await clock.drain()
+        target = float(states[RAM].state)
+        low, high = limiter.extra_state_attributes["estimated_site_load_range_w"]
+        if step == 0:
+            assert (low, high) == (demand + battery - 3000, demand + battery - 1500)
+            assert target == min(5000, low + 2000)
+        assert low <= demand <= high
+        if demand:
+            assert target == coord.data.target_setpoint == 5000
+            assert limiter.extra_state_attributes["limit_status"] == "import_limit_reached"
+            assert limiter.extra_state_attributes["estimated_charge_w"] == 0
+            assert coord.data.desired_action == "idle"
+        else:
+            assert 0 < target <= 2000
+            assert limiter.extra_state_attributes["estimated_charge_w"] is None
+        delayed.append(target)
+        battery += max(-500, min(500, delayed.pop(0) - demand - battery))
+    assert demand + battery == target
+
+
+async def test_new_pv_moves_grid_opposite_to_both_outstanding_charge_commands(feedback, limiter):
+    coord, _, clock, report, states, _ = feedback
+    coord.max_grid_setpoint = 5000
+    coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
+    report("0", source=GRID)
+    await limiter.async_turn_on()
+    for meter in ("500", "1000", "1500"):
+        await clock.advance(5)
+        report(meter, source=GRID)
+        await clock.drain()
+    coord.charge_power = 2000
+    await coord.async_request_refresh()
+    # With the battery anywhere from 1.5 to 3 kW, a -2.5 kW reading proves
+    # at least 4 kW of net PV. A precise battery allowance is still unknown.
+    await clock.advance(5)
+    report("-2500", source=GRID)
+    await clock.drain()
+    assert float(states[RAM].state) == -2000
+    assert limiter.extra_state_attributes["estimated_charge_w"] is None
+    assert limiter.extra_state_attributes["estimated_site_load_range_w"] == (-5500, -4000)

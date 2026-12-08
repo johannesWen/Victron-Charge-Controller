@@ -151,6 +151,7 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
                 "grid_source_entity": self.coordinator.grid_power_entity,
                 "grid_power_w": self.coordinator.grid_power,
                 "estimated_charge_w": self.coordinator.estimated_charge_w,
+                "estimated_site_load_range_w": self.coordinator.estimated_site_load_range_w,
                 "limit_status": self.coordinator.grid_import_limit_status,
             }
         if self.entity_description.key == "battery_power_control_enabled":

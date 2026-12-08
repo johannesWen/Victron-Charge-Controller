@@ -1655,7 +1655,7 @@ class VictronChargeControllerCard extends LitElement {
     const terms = [
       ['setting_w', 'Setting', 'Mode power'],
       ['site_load_w', 'Site load', 'Estimated net of battery'],
-      ['meter_fallback_w', 'Meter fallback', 'Adjustment to held or idle target'],
+      ['meter_fallback_w', 'Meter fallback', 'Adjustment while site load is uncertain'],
       ['battery_feedback_w', 'Battery feedback', 'Applied grid − battery'],
       ['pv_charge_w', 'PV charge', 'Battery share'],
       ['surplus_w', 'Surplus', '15-minute mean'],

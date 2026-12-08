@@ -1013,18 +1013,21 @@ test('Overview separates Charge Power from the signed site load in a meter targe
   }
 });
 
-test('Overview shows a held export target with its meter fallback adjustment', () => {
+test('Overview explains held export and revised import targets when site load is uncertain', () => {
   const { card, states, prefix } = setup();
   const sensor = states[`sensor.${prefix}_target_setpoint`];
-  sensor.state = '-1800';
-  sensor.attributes.calculation = {
-    setting_w: 2200, meter_fallback_w: -4000, pv_charge_w: 0, surplus_w: 0,
-    grid_consumer_w: 0, limits_w: 0,
-  };
-  const rendered = card.render();
-  assert.ok(rendered.includes(`<strong>−${(1800).toLocaleString()} W</strong>`));
-  assert.ok(rendered.includes(`<dd>+${(2200).toLocaleString()} W</dd>`));
-  const fallback = rendered.match(/<dt>Meter fallback<\/dt>\s*<dd>([^<]+)<\/dd>/);
-  assert.equal(fallback?.[1], `−${(4000).toLocaleString()} W`);
-  assert.ok(!rendered.includes('<dt>Site load</dt>'));
+  for (const [setting, adjustment] of [[2200, -4000], [2000, -1500]]) {
+    const target = setting + adjustment;
+    sensor.state = String(target);
+    sensor.attributes.calculation = {
+      setting_w: setting, meter_fallback_w: adjustment, pv_charge_w: 0, surplus_w: 0,
+      grid_consumer_w: 0, limits_w: 0,
+    };
+    const rendered = card.render();
+    assert.ok(rendered.includes(`<strong>${target < 0 ? '−' : ''}${Math.abs(target).toLocaleString()} W</strong>`));
+    assert.ok(rendered.includes(`<dd>+${setting.toLocaleString()} W</dd>`));
+    const fallback = rendered.match(/<dt>Meter fallback<\/dt>\s*<dd>([^<]+)<\/dd>\s*<span>Adjustment while site load is uncertain/);
+    assert.equal(fallback?.[1], `−${Math.abs(adjustment).toLocaleString()} W`);
+    assert.ok(!rendered.includes('<dt>Site load</dt>'));
+  }
 });
