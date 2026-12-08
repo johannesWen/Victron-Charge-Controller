@@ -865,3 +865,160 @@ async def test_unrepresentable_net_load_cannot_pin_an_export_command(feedback, l
         await clock.drain()
     assert coord.data.setpoint_calculation is not None
     assert float(states[RAM].state) == coord.charge_power
+
+
+@pytest.mark.parametrize("site,initial,first,revised", [
+    (0, 0, 3000, 2000),       # The delayed rising response touches the revision.
+    (0, 4000, 500, 2000),     # The delayed falling response touches it from above.
+    (-4000, 0, 3000, 2200),   # Crosses a signed charging target between reports.
+    (-2000, 0, 3000, 2000),   # The revised charging request is a zero net target.
+    (-3000, 0, 3000, 2000),   # The first charge request used the existing zero RAM target.
+])
+async def test_revised_charge_converges_despite_superseded_ramp(feedback, limiter, site, initial, first, revised):
+    coord, _, clock, report, states, _ = feedback
+    coord.max_grid_setpoint = 5000
+    coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
+    coord.charge_power = initial or first
+    report(str(site), source=GRID)
+    await limiter.async_turn_on()
+    grid = site + initial
+    if initial:
+        await clock.advance(5)
+        report(str(grid), source=GRID)
+        await clock.drain()
+        coord.charge_power = first
+        await coord.async_request_refresh()
+    assert float(states[RAM].state) == site + first
+    delayed = [grid] * 3
+
+    async def tick():
+        nonlocal grid
+        delayed.append(float(states[RAM].state))
+        grid += max(-500, min(500, delayed.pop(0) - grid))
+        await clock.advance(5)
+        report(str(grid), source=GRID)
+        await clock.drain()
+
+    for _ in range(6):
+        await tick()
+    assert abs(grid - (site + initial)) == 1500
+    coord.charge_power = revised
+    await coord.async_request_refresh()
+    for _ in range(32):
+        await tick()
+        assert float(states[RAM].state) == coord.data.target_setpoint == site + revised
+        if min(first, revised) <= grid - site <= max(first, revised):
+            assert limiter.extra_state_attributes["limit_status"] == "battery_contribution_unknown"
+            assert limiter.extra_state_attributes["estimated_charge_w"] is None
+            assert "site_load_w" not in coord.data.setpoint_calculation
+    assert grid - site == revised
+
+
+@pytest.mark.parametrize("mode", [MODE_FORCE_CHARGE, MODE_MANUAL])
+@pytest.mark.parametrize("idle,desired", [(25, 3000), (500, 100)])
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_positive_idle_fallback_releases_on_first_usable_meter(feedback, limiter, mode, idle, desired, timeout):
+    coord, _, clock, report, states, _ = feedback
+    coord.control_mode = mode
+    coord.set_charge_hours([utc_slot("2026-11-03", 12)])
+    coord.charge_power = desired
+    coord.idle_setpoint = idle
+    coord.max_grid_setpoint = 5000
+    coord.setpoint_deadband = 10000
+    coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
+    report("unavailable", source=GRID)
+    with lost_ram_ack(coord) if timeout else nullcontext():
+        await limiter.async_turn_on()
+    assert float(states[RAM].state) == coord.data.target_setpoint == idle
+    assert coord.data.desired_action == "idle"
+    if not timeout:
+        coord.hass.services.async_call.reset_mock()
+        await clock.advance(5)
+        assert any(call.args[2].get("entity_id") == RAM
+                   for call in coord.hass.services.async_call.await_args_list)
+    for _ in range(6):
+        await clock.advance(1)
+        report(states[RAM].state, source=GRID)
+        await clock.drain()
+        assert float(states[RAM].state) == coord.data.target_setpoint == desired
+        assert coord.data.desired_action == "charge"
+        assert limiter.extra_state_attributes["estimated_charge_w"] is None
+        await clock.advance(4)
+
+
+async def test_repeated_target_cannot_confirm_which_command_arrived(feedback, limiter):
+    coord, _, clock, report, states, _ = feedback
+    coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
+    report("0", source=GRID)
+    await limiter.async_turn_on()
+    await clock.advance(1)
+    report("2500", source=GRID)
+    await clock.drain()
+    for setting in (500, 3000):
+        coord.charge_power = setting
+        await coord.async_request_refresh()
+        assert float(states[RAM].state) == setting
+    for meter in ("3000", "2500", "2000", "2500", "3000"):
+        await clock.advance(5)
+        report(meter, source=GRID)
+        await clock.drain()
+        assert float(states[RAM].state) == 3000
+    assert limiter.extra_state_attributes["estimated_charge_w"] is None
+
+
+async def test_distinct_reversal_retires_earlier_response_before_settling(feedback, limiter):
+    coord, _, clock, report, states, _ = feedback
+    coord.setpoint_deadband = 0
+    coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
+    report("0", source=GRID)
+    await limiter.async_turn_on()
+    await clock.advance(1)
+    report("1500", source=GRID)
+    await clock.drain()
+    coord.charge_power = 500
+    await coord.async_request_refresh()
+    await clock.advance(5)
+    report("1000", source=GRID)  # Only the revised target could drive this fall.
+    await clock.drain()
+    assert float(states[RAM].state) == 500
+    await clock.advance(5)
+    report("1100", source=GRID)  # A 100 W load increase while the inverter is stationary.
+    await clock.drain()
+    assert float(states[RAM].state) == 600
+    assert limiter.extra_state_attributes["estimated_charge_w"] == 500
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+async def test_new_charge_edit_survives_ambiguous_report_in_same_refresh(feedback, limiter, in_flight):
+    coord, _, clock, report, states, _ = feedback
+    coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
+    report("0", source=GRID)
+    await limiter.async_turn_on()
+    await clock.advance(1)
+    report("1500", source=GRID)
+    await clock.drain()
+    coord.charge_power = 2000
+    await coord.async_request_refresh()
+    await clock.advance(1)
+    report("1800", source=GRID)
+    await clock.drain()
+    coord.charge_power = 1000
+    await clock.advance(1, drain=False)
+    if in_flight:
+        write = coord.hass.services.async_call.side_effect
+
+        async def report_during_write(domain, service, data, **kwargs):
+            if data.get("entity_id") == RAM and data["value"] == 1000:
+                report("2500", source=GRID, notify=False)
+            await write(domain, service, data, **kwargs)
+
+        coord.hass.services.async_call.side_effect = report_during_write
+    else:
+        report("2500", source=GRID, notify=False)
+    await coord.async_request_refresh()
+    for meter in ("3000", "2000", "1000"):
+        await clock.advance(5)
+        report(meter, source=GRID)
+        await clock.drain()
+        assert float(states[RAM].state) == coord.data.target_setpoint == 1000
+        assert limiter.extra_state_attributes["estimated_charge_w"] is None

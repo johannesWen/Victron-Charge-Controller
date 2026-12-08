@@ -997,3 +997,19 @@ test('Overview separates Charge Power from the signed site load in a meter targe
     assert.equal(siteRow?.[1], `${site < 0 ? '−' : '+'}${(1001).toLocaleString()} W`);
   }
 });
+
+test('Overview shows a held export target with its meter fallback adjustment', () => {
+  const { card, states, prefix } = setup();
+  const sensor = states[`sensor.${prefix}_target_setpoint`];
+  sensor.state = '-1800';
+  sensor.attributes.calculation = {
+    setting_w: 2200, meter_fallback_w: -4000, pv_charge_w: 0, surplus_w: 0,
+    grid_consumer_w: 0, limits_w: 0,
+  };
+  const rendered = card.render();
+  assert.ok(rendered.includes(`<strong>−${(1800).toLocaleString()} W</strong>`));
+  assert.ok(rendered.includes(`<dd>+${(2200).toLocaleString()} W</dd>`));
+  const fallback = rendered.match(/<dt>Meter fallback<\/dt>\s*<dd>([^<]+)<\/dd>/);
+  assert.equal(fallback?.[1], `−${(4000).toLocaleString()} W`);
+  assert.ok(!rendered.includes('<dt>Site load</dt>'));
+});
