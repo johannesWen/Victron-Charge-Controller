@@ -11,8 +11,9 @@ import logging
 import math
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -257,6 +258,7 @@ class ChargeControlData:
     discharge_solar_only: bool = False
     discharge_blocked_by_soc: bool = False
     soc_recovery_target: float | None = None
+    soc_recovery_paused_by_max_soc: bool = False
 
 
 class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
@@ -456,6 +458,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         # action and the first usable decision on startup take effect immediately.
         self.action_confirm_seconds: float = DEFAULT_ACTION_CONFIRM_SECONDS
         self._last_action_demand: ActionDemand | None = None
+        self._charge_restart_confirm_until: datetime | None = None
         self._last_published_action: str | None = None
         self._pending_action: str | None = None
         self._pending_action_since: datetime | None = None
@@ -1981,7 +1984,10 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if target is None or soc >= target:
             return None
         if self.control_mode in (MODE_AUTO, MODE_MANUAL):
-            if self._soc_recovery_target is not None or soc <= target - self._soc_recovery_offset:
+            if (
+                self._soc_recovery_target is not None
+                or Decimal(str(target)) - Decimal(str(soc)) >= self._soc_recovery_offset
+            ):
                 return target
         elif self.control_mode == MODE_FORCE_CHARGE and self._soc_recovery_target is not None:
             # Retain an unfinished recovery while the explicit charging mode owns the output.
@@ -1995,6 +2001,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         has_solar = self._solar_surplus_entity is not None
         return ActionDemand(
             mode=self.control_mode,
+            recovery_allowed=scheduled and self.charge_allowed,
             recovery_target=recovery_target if scheduled else None,
             # PV slots use the existing surplus independently of grid-charge permission.
             pv_charge=scheduled and has_solar and active_slot(self._pv_charge_hours, now),
@@ -2021,16 +2028,27 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if not publish:
             return action
 
+        if previous.charge_blocked_by_soc and not latches.charge_blocked_by_soc:
+            self._charge_restart_confirm_until = dt_util.now() + timedelta(seconds=self.action_confirm_seconds)
+
         # Compare controls against the same sample and latches. An unrelated edit
         # coinciding with SOC recovery must preserve its confirmation timer.
         last = self._last_action_demand
         immediate = last is None
         if last is not None and demand != last:
+            # During a Max SOC restart, compare controls using the same GX demand.
+            if (
+                demand.recovery_target is not None and last.recovery_allowed
+                and self._charge_restart_confirm_until is not None
+                and dt_util.now() < self._charge_restart_confirm_until
+            ):
+                last = replace(last, recovery_target=demand.recovery_target)
             old_action, old_latches = last.evaluate(soc, previous)
             force_selected = demand.mode != last.mode and demand.mode in (
                 MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE,
             )
-            immediate = action != old_action or (force_selected and action != ACTION_IDLE)
+            charge_selected = demand.charge and not last.charge and action == ACTION_CHARGE
+            immediate = action != old_action or charge_selected or (force_selected and action != ACTION_IDLE)
             if (
                 action == ACTION_DISCHARGE
                 and latches.discharge_solar_only != old_latches.discharge_solar_only
@@ -2038,6 +2056,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 self._setpoint_write_pending = True
         if last is not None or not self._get_unsafe_entities():
             self._last_action_demand = demand
+        if demand.recovery_target is not None and self._last_published_action == ACTION_DISCHARGE:
+            # Recovery preempts discharge even while a charge restart awaits confirmation.
+            self._last_published_action = ACTION_IDLE
         return self._resolve_published_action(action, immediate=immediate)
 
     def _resolve_published_action(self, live_action: str, *, immediate: bool = False) -> str:
@@ -2768,12 +2789,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 result.extend(slot_attributes(slot) for slot in zip(splits, splits[1:]))
             return result
 
+        recovery_target = self._soc_recovery_target if self.control_mode in (MODE_AUTO, MODE_MANUAL) else None
         return ChargeControlData(
             desired_action=action,
-            soc_recovery_target=(
-                self._soc_recovery_target
-                if action == ACTION_CHARGE and self.control_mode in (MODE_AUTO, MODE_MANUAL) else None
-            ),
+            soc_recovery_target=recovery_target,
+            soc_recovery_paused_by_max_soc=recovery_target is not None and self._charge_blocked_by_soc,
             target_setpoint=setpoint,
             setpoint_calculation=(
                 calculation if calculation is not None

@@ -1,6 +1,8 @@
 """GX minimum SOC recovery through Home Assistant and simulated Victron numbers."""
 
 import asyncio
+from datetime import timedelta
+from unittest.mock import patch
 
 import pytest
 
@@ -124,6 +126,18 @@ async def test_offset_boundary_and_live_gx_target_change(start_hass, offset, sta
             assert float(hass.states.get(RAM).state) == watts
 
 
+async def test_decimal_gx_minimum_starts_at_the_exact_default_offset(start_hass):
+    async with start_hass(
+        0, 0, "5", pricing={"gx_minimum_soc_entity": GX},
+        extra_states={GX: ("33.3", {"unit_of_measurement": "%"})},
+    ) as (hass, coord):
+        await select_mode(hass, "manual")
+        for soc, watts in (("31.300000000000004", 0), ("31.3", 3000)):
+            hass.states.async_set(SOC, soc)
+            await coord.async_refresh()
+            assert float(hass.states.get(RAM).state) == watts
+
+
 async def test_active_recovery_obeys_upper_soc_protection_and_hysteresis(start_hass):
     async with start_hass(
         0, 0, "5", pricing={"gx_minimum_soc_entity": GX},
@@ -135,7 +149,75 @@ async def test_active_recovery_obeys_upper_soc_protection_and_hysteresis(start_h
             hass.states.async_set(SOC, str(soc))
             await coord.async_refresh()
             assert float(hass.states.get(RAM).state) == watts
-            assert hass.states.get(ACTION).attributes.get("soc_recovery_target") == (99 if watts else None)
+            status = hass.states.get(ACTION)
+            assert status.attributes["soc_recovery_target"] == 99
+            assert status.attributes["soc_recovery_paused_by_max_soc"] is (watts == 0)
+            assert status.state == ("charge" if watts else "idle")
+        hass.states.async_set(SOC, "99")
+        await coord.async_refresh()
+        status = hass.states.get(ACTION)
+        assert status.attributes.get("soc_recovery_target") is None
+        assert status.attributes["soc_recovery_paused_by_max_soc"] is False
+
+
+@pytest.mark.parametrize("offset", [2, 4])
+@pytest.mark.parametrize(("slot", "slot_watts"), [("idle", 0), ("discharge", -3000)])
+async def test_sensor_driven_recovery_restart_confirms_after_max_soc(
+    start_hass, offset, slot, slot_watts,
+):
+    async with start_hass(
+        0, 0, "5", pricing={"gx_minimum_soc_entity": GX, "soc_recovery_offset": offset},
+        extra_states={GX: ("95", {"unit_of_measurement": "%"})},
+    ) as (hass, coord):
+        hass.states.async_set(SOC, "91")
+        await select_mode(hass, "manual")
+        start = dt_util.now().replace(minute=0, second=0, microsecond=0)
+        await hass.services.async_call("victron_charge_control", "set_hour_action", {
+            "hour": start.hour, "action": slot,
+        }, blocking=True)
+        with patch.object(dt_util, "now", return_value=start) as now:
+            # At offset four, hysteresis clears one sample before recovery starts.
+            samples = [(0, 91, "charge", 3000), (1, 95, slot, slot_watts)]
+            if offset == 4:
+                samples.append((2, 92.9, slot, slot_watts))
+            restart_soc = 92.9 if offset == 2 else 91
+            samples.extend([
+                (3, restart_soc, "idle", 0), (32, restart_soc, "idle", 0),
+                (33, restart_soc, "charge", 3000),
+            ])
+            for seconds, soc, action, watts in samples:
+                now.return_value = start + timedelta(seconds=seconds)
+                hass.states.async_set(SOC, str(soc))
+                await coord.async_refresh()
+                assert hass.states.get(ACTION).state == action
+                assert float(hass.states.get(RAM).state) == watts
+
+
+@pytest.mark.parametrize("control", ["charge_permission", "charge_slot"])
+async def test_new_charge_control_at_recovery_threshold_applies_on_first_update(start_hass, control):
+    async with start_hass(
+        0, 0, "5", pricing={"gx_minimum_soc_entity": GX},
+        extra_states={GX: ("95", {"unit_of_measurement": "%"})},
+    ) as (hass, coord):
+        hass.states.async_set(SOC, "92")
+        await select_mode(hass, "manual")
+        hass.states.async_set(SOC, "95")
+        await coord.async_refresh()
+        permission = {"entity_id": "switch.victron_charge_control_charge_allowed"}
+        if control == "charge_permission":
+            await hass.services.async_call("switch", "turn_off", permission, blocking=True)
+        assert float(hass.states.get(RAM).state) == 0
+
+        hass.states.async_set(SOC, "92.9")
+        if control == "charge_permission":
+            await hass.services.async_call("switch", "turn_on", permission, blocking=True)
+        else:
+            await hass.services.async_call("victron_charge_control", "set_hour_action", {
+                "hour": dt_util.now().hour, "action": "charge",
+            }, blocking=True)
+        await coord.async_refresh()
+        assert hass.states.get(ACTION).state == "charge"
+        assert float(hass.states.get(RAM).state) == 3000
 
 
 async def test_invalid_gx_reading_leaves_ordinary_control_available(start_hass):

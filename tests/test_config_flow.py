@@ -31,6 +31,7 @@ from custom_components.victron_charge_control.const import (
     CONF_GRID_FEED_IN_ENERGY_ENTITY,
     CONF_GRID_POWER_ENTITY,
     CONF_GRID_SETPOINT_ENTITY,
+    CONF_GX_MINIMUM_SOC_ENTITY,
     CONF_IDLE_SETPOINT_LIMIT,
     CONF_IMPORT_PRICE_FORMULA,
     CONF_MAX_DISCHARGE_POWER_ENTITY,
@@ -55,6 +56,12 @@ from .conftest import (
 )
 
 
+CONTROL_ENTITIES = {
+    **MOCK_CONFIG_DATA,
+    CONF_MAX_DISCHARGE_POWER_ENTITY: "number.discharge_limit",
+    CONF_DC_COUPLED_PV_FEED_IN_ENTITY: "switch.dc_feed_in",
+}
+
 WRITABLE_ENTITY_COLLISIONS = [
     (CONF_AC_GRID_SETPOINT_ENTITY, CONF_GRID_SETPOINT_ENTITY, "distinct_setpoints"),
     (CONF_MAX_GRID_FEED_IN_ENTITY, CONF_AC_GRID_SETPOINT_ENTITY, "distinct_feed_in_limit"),
@@ -62,6 +69,10 @@ WRITABLE_ENTITY_COLLISIONS = [
     (CONF_MAX_DISCHARGE_POWER_ENTITY, CONF_AC_GRID_SETPOINT_ENTITY, "distinct_discharge_limit"),
     (CONF_MAX_DISCHARGE_POWER_ENTITY, CONF_GRID_SETPOINT_ENTITY, "distinct_discharge_limit"),
     (CONF_MAX_DISCHARGE_POWER_ENTITY, CONF_MAX_GRID_FEED_IN_ENTITY, "distinct_discharge_limit"),
+    (CONF_GX_MINIMUM_SOC_ENTITY, CONF_GRID_SETPOINT_ENTITY, "distinct_soc_reference"),
+    (CONF_GX_MINIMUM_SOC_ENTITY, CONF_AC_GRID_SETPOINT_ENTITY, "distinct_soc_reference"),
+    (CONF_GX_MINIMUM_SOC_ENTITY, CONF_MAX_GRID_FEED_IN_ENTITY, "distinct_soc_reference"),
+    (CONF_GX_MINIMUM_SOC_ENTITY, CONF_MAX_DISCHARGE_POWER_ENTITY, "distinct_soc_reference"),
 ]
 
 
@@ -92,7 +103,7 @@ async def flow_hass(tmp_path, monkeypatch):
     ):
         coordinator.return_value.async_setup = AsyncMock()
         coordinator.return_value.async_shutdown = AsyncMock()
-        for entity_id in MOCK_CONFIG_DATA.values():
+        for entity_id in CONTROL_ENTITIES.values():
             hass.states.async_set(entity_id, "50")
         yield hass, coordinator
         await hass.async_block_till_done()
@@ -104,7 +115,7 @@ async def test_setup_rejects_duplicate_writable_entities(flow_hass, field, other
     hass, coordinator = flow_hass
     manager = hass.config_entries.flow
     form = await manager.async_init(DOMAIN, context={"source": "user"})
-    invalid = {**MOCK_CONFIG_DATA, field: MOCK_CONFIG_DATA[other]}
+    invalid = {**CONTROL_ENTITIES, field: CONTROL_ENTITIES[other]}
 
     result = await manager.async_configure(form["flow_id"], invalid)
 
@@ -161,11 +172,14 @@ async def test_grid_feedback_meter_setup_replace_remove(flow_hass, route):
         assert coordinator.call_args.args[1].data == submitted
 
 
-@pytest.mark.parametrize("field,other,error", WRITABLE_ENTITY_COLLISIONS)
+@pytest.mark.parametrize("field,other,error", [
+    *WRITABLE_ENTITY_COLLISIONS,
+    (CONF_GX_MINIMUM_SOC_ENTITY, CONF_DC_COUPLED_PV_FEED_IN_ENTITY, "distinct_soc_reference"),
+])
 async def test_conflicting_saved_entry_requires_reconfiguration(flow_hass, field, other, error):
     hass, coordinator = flow_hass
     # Both price directions may use the same read-only sensor.
-    valid = {**MOCK_CONFIG_DATA, CONF_EPEX_EXPORT_ENTITY: MOCK_CONFIG_DATA[CONF_EPEX_SPOT_ENTITY]}
+    valid = {**CONTROL_ENTITIES, CONF_EPEX_EXPORT_ENTITY: MOCK_CONFIG_DATA[CONF_EPEX_SPOT_ENTITY]}
     data = {**valid, field: valid[other]}
     entry = ConfigEntry(
         domain=DOMAIN, title="Victron Charge Control", data=data, options={},
@@ -184,9 +198,6 @@ async def test_conflicting_saved_entry_requires_reconfiguration(flow_hass, field
     hass.config_entries.async_forward_entry_setups.assert_not_awaited()
     service_call.assert_not_called()
 
-    if field == CONF_MAX_DISCHARGE_POWER_ENTITY:
-        valid[field] = "number.discharge_limit"
-        hass.states.async_set(valid[field], "unknown")
     manager = hass.config_entries.flow
     form = await manager.async_init(
         DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id}
@@ -336,7 +347,7 @@ async def pricing_form(flow_hass, request):
 async def test_edit_rejects_duplicate_writable_entities(pricing_form, field, other, error):
     hass, entry, manager, open_form = pricing_form
     form = await open_form()
-    invalid = {**MOCK_CONFIG_DATA, field: MOCK_CONFIG_DATA[other]}
+    invalid = {**CONTROL_ENTITIES, field: CONTROL_ENTITIES[other]}
 
     with patch.object(hass.config_entries, "async_reload") as reload:
         result = await manager.async_configure(form["flow_id"], invalid)

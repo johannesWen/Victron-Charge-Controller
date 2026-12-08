@@ -835,7 +835,7 @@ const e=globalThis,t=e.ShadowRoot&&(void 0===e.ShadyCSS||e.ShadyCSS.nativeShadow
               </span>
             </div>
           </div>
-        </ha-card>`;const e=this._state("sensor","desired_action"),t=e?.state||"idle",i=e?.attributes?.soc_recovery_target,r=We[t]||We.idle,a="charge"===t&&Number.isFinite(i)?`SOC recovery charging to ${i}%`:r.label,s=this._val("sensor","grid_feed_in_status")||"default",o=Ie[s]||Ie.default,n=_e(this.config.view),l="overview"===n?"Overview":"plan"===n?"Plan":"history"===n?"History":"Settings";return L`
+        </ha-card>`;const e=this._state("sensor","desired_action"),t=e?.state||"idle",i=e?.attributes?.soc_recovery_target,r=We[t]||We.idle;let a=r.label;if(Number.isFinite(i))if("charge"===t)a=`SOC recovery charging to ${i}%`;else{a=`SOC recovery to ${i}% ${e.attributes.soc_recovery_paused_by_max_soc?"paused by Max SOC":"awaiting restart"}`}const s=this._val("sensor","grid_feed_in_status")||"default",o=Ie[s]||Ie.default,n=_e(this.config.view),l="overview"===n?"Overview":"plan"===n?"Plan":"history"===n?"History":"Settings";return L`
       <ha-card>
         <div class="card-header">
           <div class="header-title">

@@ -165,8 +165,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
     if conflicts:
         raise ConfigEntryError(
-            "Reconfigure this integration and select a separate number entity for each "
-            "grid setpoint, Max Grid Feed-in, and maximum discharge power (if selected).",
+            "Select separate entities for the grid setpoints, feed-in and discharge limits, "
+            "and the GX minimum SOC reference.",
             translation_domain=DOMAIN,
             translation_key="writable_entity_conflict",
         )

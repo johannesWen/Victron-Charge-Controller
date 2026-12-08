@@ -97,6 +97,7 @@
       "number_required": "Select a number entity.",
       "distinct_setpoints": "Select different entities for the permanent AC power setpoint and RAM AC grid setpoint.",
       "distinct_feed_in_limit": "Select a Max Grid Feed-in number different from both grid setpoints.",
+      "distinct_soc_reference": "Select a GX minimum SOC entity separate from all controller outputs.",
       "distinct_discharge_limit": "Select a maximum discharge power entity distinct from both grid setpoints and the grid feed-in limit.",
       "battery_power_required": "Select a power sensor with W or kW units and positive charging / negative discharging readings.",
       "grid_power_required": "Select a grid power sensor in W or kW, positive for import and negative for export.",
@@ -170,6 +171,7 @@
       "number_required": "Select a number entity.",
       "distinct_setpoints": "Select different entities for the permanent AC power setpoint and RAM AC grid setpoint.",
       "distinct_feed_in_limit": "Select a Max Grid Feed-in number different from both grid setpoints.",
+      "distinct_soc_reference": "Select a GX minimum SOC entity separate from all controller outputs.",
       "distinct_discharge_limit": "Select a maximum discharge power entity distinct from both grid setpoints and the grid feed-in limit.",
       "battery_power_required": "Select a power sensor with W or kW units and positive charging / negative discharging readings.",
       "grid_power_required": "Select a grid power sensor in W or kW, positive for import and negative for export.",
@@ -371,7 +373,7 @@
   },
   "exceptions": {
     "writable_entity_conflict": {
-      "message": "Reconfigure this integration and select a separate number entity for each grid setpoint, Max Grid Feed-in, and maximum discharge power (if selected)."
+      "message": "Select separate entities for the grid setpoints, feed-in and discharge limits, and the GX minimum SOC reference."
     },
     "ram_setpoint_required": {
       "message": "Reconfigure this integration and select a distinct AC grid setpoint (RAM) number entity. The existing AC power setpoint remains the permanent idle fallback. Schedules and settings are preserved."

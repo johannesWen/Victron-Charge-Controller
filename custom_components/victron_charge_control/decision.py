@@ -92,6 +92,7 @@ class ActionDemand:
     hysteresis: float
     has_solar_surplus: bool
     recovery_target: float | None = None
+    recovery_allowed: bool = False
 
     def evaluate(
         self, soc: float | None, previous: SocHysteresisState,
