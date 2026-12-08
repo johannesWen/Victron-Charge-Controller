@@ -114,6 +114,20 @@ async def test_setup_rejects_duplicate_writable_entities(flow_hass, field, other
     coordinator.assert_not_called()
 
 
+async def test_recovery_setup_requires_a_soc_reference_and_whole_point_offset(flow_hass):
+    hass, _ = flow_hass
+    manager = hass.config_entries.flow
+    form = await manager.async_init(DOMAIN, context={"source": "user"})
+    entity = "number.gx_minimum"
+    values = {**MOCK_CONFIG_DATA, "gx_minimum_soc_entity": entity, "soc_recovery_offset": 1.5}
+    hass.states.async_set(entity, "20", {"unit_of_measurement": "W"})
+    form = await manager.async_configure(form["flow_id"], values)
+    assert form["errors"] == {
+        "gx_minimum_soc_entity": "soc_percentage_required",
+        "soc_recovery_offset": "invalid_soc_recovery_offset",
+    }
+
+
 @pytest.mark.parametrize("route", ["options", "reconfigure"])
 async def test_grid_feedback_meter_setup_replace_remove(flow_hass, route):
     hass, coordinator = flow_hass
@@ -654,6 +668,7 @@ class TestOptionsFlow:
     ):
         configured = {
             **MOCK_CONFIG_DATA_WITH_COST,
+            "gx_minimum_soc_entity": "number.gx_minimum_soc",
             **MOCK_CONFIG_DATA_WITH_SOLAR,
             **MOCK_CONFIG_DATA_WITH_DC_FEED_IN,
             CONF_GRID_CONSUMER_ENTITY: "sensor.consumer",
@@ -662,7 +677,10 @@ class TestOptionsFlow:
             CONF_GRID_POWER_ENTITY: "sensor.site_grid",
             "epex_export_entity": "sensor.epex_export",
         }
-        options_flow.hass.states.get.return_value = MockState("50", {"device_class": "power", "unit_of_measurement": "W"})
+        options_flow.hass.states.get.side_effect = lambda entity: (
+            MockState("20", {"unit_of_measurement": "%"}) if entity == "number.gx_minimum_soc"
+            else MockState("50", {"device_class": "power", "unit_of_measurement": "W"})
+        )
         options_flow._config_entry.data = {**configured, "unrelated_setting": "preserved"}
         await options_flow.async_step_init()
         schema = options_flow.async_show_form.call_args.kwargs["data_schema"]

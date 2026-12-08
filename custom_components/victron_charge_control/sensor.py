@@ -429,6 +429,7 @@ class DesiredActionSensor(VictronCCBaseSensor):
             }.get(data.desired_action, "mdi:battery-outline")
         self._attr_extra_state_attributes = {
             "mode": self.coordinator.control_mode,
+            "soc_recovery_target": data.soc_recovery_target if data else None,
             "charge_hours": self.coordinator.data.charge_hours if self.coordinator.data else [],
             "discharge_hours": self.coordinator.data.discharge_hours if self.coordinator.data else [],
             "pv_charge_hours": self.coordinator.data.pv_charge_hours if self.coordinator.data else [],

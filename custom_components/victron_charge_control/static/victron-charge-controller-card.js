@@ -835,22 +835,22 @@ const e=globalThis,t=e.ShadowRoot&&(void 0===e.ShadyCSS||e.ShadyCSS.nativeShadow
               </span>
             </div>
           </div>
-        </ha-card>`;const e=this._val("sensor","desired_action")||"idle",t=We[e]||We.idle,i=this._val("sensor","grid_feed_in_status")||"default",r=Ie[i]||Ie.default,a=_e(this.config.view),s="overview"===a?"Overview":"plan"===a?"Plan":"history"===a?"History":"Settings";return L`
+        </ha-card>`;const e=this._state("sensor","desired_action"),t=e?.state||"idle",i=e?.attributes?.soc_recovery_target,r=We[t]||We.idle,a="charge"===t&&Number.isFinite(i)?`SOC recovery charging to ${i}%`:r.label,s=this._val("sensor","grid_feed_in_status")||"default",o=Ie[s]||Ie.default,n=_e(this.config.view),l="overview"===n?"Overview":"plan"===n?"Plan":"history"===n?"History":"Settings";return L`
       <ha-card>
         <div class="card-header">
           <div class="header-title">
-            <ha-icon .icon=${"plan"===a?"mdi:calendar":"history"===a?"mdi:chart-bar":"overview"===a?"mdi:view-dashboard":"mdi:battery-charging-wireless"}></ha-icon>
-            <span>${s}</span>
+            <ha-icon .icon=${"plan"===n?"mdi:calendar":"history"===n?"mdi:chart-bar":"overview"===n?"mdi:view-dashboard":"mdi:battery-charging-wireless"}></ha-icon>
+            <span>${l}</span>
           </div>
           <div class="header-center">
             <div class="header-badges">
-              <div class="header-badge" data-feed-in=${i}>
-                <ha-icon .icon=${r.icon}></ha-icon>
-                <span>${r.label}</span>
+              <div class="header-badge" data-feed-in=${s}>
+                <ha-icon .icon=${o.icon}></ha-icon>
+                <span>${o.label}</span>
               </div>
-              <div class="header-badge" data-action=${e}>
-                <ha-icon .icon=${t.icon}></ha-icon>
-                <span>${t.label}</span>
+              <div class="header-badge" data-action=${t}>
+                <ha-icon .icon=${r.icon}></ha-icon>
+                <span>${a}</span>
               </div>
             </div>
           </div>
@@ -868,10 +868,10 @@ const e=globalThis,t=e.ShadowRoot&&(void 0===e.ShadyCSS||e.ShadyCSS.nativeShadow
           </div>
         </div>
         <div class="card-content">
-          ${"overview"===a?this._renderOverviewView():"plan"===a?this._renderPlanView():"history"===a?this._renderHistoryView():this._renderControlsView()}
+          ${"overview"===n?this._renderOverviewView():"plan"===n?this._renderPlanView():"history"===n?this._renderHistoryView():this._renderControlsView()}
         </div>
       </ha-card>
-      ${this._renderHelpDialog(a,s)}
+      ${this._renderHelpDialog(n,l)}
       ${this._renderPlanPicker()}
     `}_renderHelpDialog(e,t){if(!this._helpOpen)return j;const i=this._helpTopic,r=i?this._relativeAutoMode()&&Re[i.key]||Be[i.key]:null,a=r?"string"==typeof r[0]?[{heading:"How it works",items:r}]:r:Oe[e],s=i?["charge_price_threshold","discharge_price_threshold"].includes(i.key)?this._priceThresholdLabel(i.key.split("_")[0]):i.label:`Help – ${t}`,o=null!=i?.unit?this._sliderLimits(i.key):null;return L`
       <div

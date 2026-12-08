@@ -48,7 +48,8 @@ def start_hass(tmp_path, monkeypatch, unused_tcp_port):
 
     @asynccontextmanager
     async def start(
-        import_kwh, export_kwh, price, *, pricing=None, sell_back=None, with_intervals=False, max_discharge_power=-1,
+        import_kwh, export_kwh, price, *, pricing=None, sell_back=None, with_intervals=False,
+        max_discharge_power=-1, extra_states=None,
     ):
         hass = HomeAssistant(str(tmp_path))
         hass.config.skip_pip = True
@@ -66,6 +67,8 @@ def start_hass(tmp_path, monkeypatch, unused_tcp_port):
         hass.states.async_set("sensor.grid_consumption_kwh", str(import_kwh))
         hass.states.async_set("sensor.grid_feed_in_kwh", str(export_kwh))
         hass.states.async_set("sensor.epex_spot", price, {"unit_of_measurement": "ct/kWh"})
+        for entity_id, (value, attributes) in (extra_states or {}).items():
+            hass.states.async_set(entity_id, value, attributes)
         if with_intervals:
             publish_intervals(hass)
         if sell_back is not None:

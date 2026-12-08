@@ -37,6 +37,8 @@ from .const import (
     CONF_BATTERY_POWER_ENTITY,
     CONF_GRID_POWER_ENTITY,
     CONF_BATTERY_SOC_ENTITY,
+    CONF_GX_MINIMUM_SOC_ENTITY,
+    CONF_SOC_RECOVERY_OFFSET,
     CONF_DC_COUPLED_PV_FEED_IN_ENTITY,
     CONF_EPEX_SPOT_ENTITY,
     CONF_EPEX_EXPORT_ENTITY,
@@ -65,6 +67,7 @@ from .const import (
     DEFAULT_MAX_SOC,
     DEFAULT_MIN_GRID_SETPOINT,
     DEFAULT_MIN_SOC,
+    DEFAULT_SOC_RECOVERY_OFFSET,
     DEFAULT_PV_CHARGE_SHARE,
     DEFAULT_REDUCED_GRID_FEED_IN,
     DEFAULT_REPLAN_HOURS,
@@ -253,6 +256,7 @@ class ChargeControlData:
     solar_surplus_window_samples: int = 0
     discharge_solar_only: bool = False
     discharge_blocked_by_soc: bool = False
+    soc_recovery_target: float | None = None
 
 
 class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
@@ -282,6 +286,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
         # --- Entity references from config ---
         self._battery_soc_entity: str = entry.data[CONF_BATTERY_SOC_ENTITY]
+        self._gx_minimum_soc_entity = entry.data.get(CONF_GX_MINIMUM_SOC_ENTITY)
+        self._soc_recovery_offset = entry.data.get(CONF_SOC_RECOVERY_OFFSET, DEFAULT_SOC_RECOVERY_OFFSET)
+        self._soc_recovery_target: float | None = None
         self._grid_setpoint_entity: str = entry.data[CONF_GRID_SETPOINT_ENTITY]
         self._ac_grid_setpoint_entity: str = entry.data[CONF_AC_GRID_SETPOINT_ENTITY]
         self._set_price_sources(entry.data)
@@ -1963,13 +1970,32 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._discharge_blocked_by_soc = new_state.discharge_blocked_by_soc
         self._discharge_solar_only = new_state.discharge_solar_only
 
-    def _action_demand(self) -> ActionDemand:
-        """Resolve the current slot, force mode and permissions before applying SOC."""
+    def _recovery_target(self, soc: float | None) -> float | None:
+        """Start below the offset, then keep the live GX target until reached."""
+        if not self.charge_allowed or not self._gx_minimum_soc_entity or soc is None:
+            return None
+        reference = self.hass.states.get(self._gx_minimum_soc_entity)
+        if reference is None or reference.attributes.get("unit_of_measurement") not in (None, "%"):
+            return None
+        target = get_battery_soc(self.hass, self._gx_minimum_soc_entity)
+        if target is None or soc >= target:
+            return None
+        if self.control_mode in (MODE_AUTO, MODE_MANUAL):
+            if self._soc_recovery_target is not None or soc <= target - self._soc_recovery_offset:
+                return target
+        elif self.control_mode == MODE_FORCE_CHARGE and self._soc_recovery_target is not None:
+            # Retain an unfinished recovery while the explicit charging mode owns the output.
+            return target
+        return None
+
+    def _action_demand(self, recovery_target: float | None) -> ActionDemand:
+        """Resolve recovery and schedule demand before applying SOC protection."""
         now = dt_util.now()
         scheduled = self.control_mode in (MODE_AUTO, MODE_MANUAL)
         has_solar = self._solar_surplus_entity is not None
         return ActionDemand(
             mode=self.control_mode,
+            recovery_target=recovery_target if scheduled else None,
             # PV slots use the existing surplus independently of grid-charge permission.
             pv_charge=scheduled and has_solar and active_slot(self._pv_charge_hours, now),
             charge=self.control_mode == MODE_FORCE_CHARGE or (
@@ -1984,8 +2010,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     def _determine_action(self, *, publish: bool = False) -> str:
         """Evaluate settings and safety together using one SOC sample."""
-        demand = self._action_demand()
         soc = self._get_battery_soc()
+        self._soc_recovery_target = self._recovery_target(soc)
+        demand = self._action_demand(self._soc_recovery_target)
         previous = self._soc_latches()
         action, latches = demand.evaluate(soc, previous)
         self._charge_blocked_by_soc = latches.charge_blocked_by_soc
@@ -2463,8 +2490,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     def _setpoint_inputs(self) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
         """Control settings and live inputs whose changes invalidate an in-flight decision."""
-        demand = self._action_demand()
         soc = self._get_battery_soc()
+        demand = self._action_demand(self._recovery_target(soc))
         unsafe = self._get_unsafe_entities()
         required = (
             demand, self._setpoint_settings(), self._desired_discharge_entity(),
@@ -2743,6 +2770,10 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
         return ChargeControlData(
             desired_action=action,
+            soc_recovery_target=(
+                self._soc_recovery_target
+                if action == ACTION_CHARGE and self.control_mode in (MODE_AUTO, MODE_MANUAL) else None
+            ),
             target_setpoint=setpoint,
             setpoint_calculation=(
                 calculation if calculation is not None
@@ -2801,6 +2832,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             entities_to_watch.append(self._grid_feed_in_energy_entity)
         if self._solar_surplus_entity is not None:
             entities_to_watch.append(self._solar_surplus_entity)
+        if self._gx_minimum_soc_entity:
+            entities_to_watch.append(self._gx_minimum_soc_entity)
 
         @callback
         def _state_changed(event: Any) -> None:

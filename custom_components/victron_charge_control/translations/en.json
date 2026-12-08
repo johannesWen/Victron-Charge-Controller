@@ -6,6 +6,8 @@
         "description": "Select your Victron and EPEX Spot entities. Fields marked required must be configured. Optional fields can be left empty. The expected units are shown in each label.",
         "data": {
           "battery_soc_entity": "Battery SOC sensor (required, %)",
+          "gx_minimum_soc_entity": "Victron ESS minimum SOC (optional, %)",
+          "soc_recovery_offset": "SOC recovery start offset (percentage points)",
           "grid_setpoint_entity": "AC power setpoint (required, W)",
           "epex_spot_entity": "EPEX import price sensor (ct/kWh or EUR/kWh)",
           "max_grid_feed_in_entity": "Max grid feed-in entity (required, W)",
@@ -24,6 +26,8 @@
         },
         "data_description": {
           "battery_soc_entity": "Choose the sensor that shows the battery charge level (0-100%). Used to keep the battery within your charge limits.",
+          "gx_minimum_soc_entity": "Select the entity reporting the minimum SOC configured on your GX to enable recovery charging in Auto and Manual. Leave empty to disable recovery.",
+          "soc_recovery_offset": "Start recovery this many percentage points below the GX minimum (1–4, default 2). Charge at Charging Power until SOC reaches the live minimum.",
           "grid_setpoint_entity": "Choose the permanent Victron ESS AC power setpoint in watts (W). It stays at your Idle Setpoint as a fallback when active control stops.",
           "epex_spot_entity": "Choose the EPEX Spot price sensor in ct/kWh or EUR/kWh. It must include future prices in its attributes for automatic scheduling.",
           "max_grid_feed_in_entity": "Choose the Victron ESS setting for maximum power sent to the grid, in watts (W). Used to limit feed-in based on electricity prices.",
@@ -46,6 +50,8 @@
         "description": "Select both distinct setpoint entities to resume control. Existing schedules and settings are preserved. The permanent AC power setpoint is the idle fallback; active targets use the RAM AC grid setpoint.",
         "data": {
           "battery_soc_entity": "Battery SOC sensor (required, %)",
+          "gx_minimum_soc_entity": "Victron ESS minimum SOC (optional, %)",
+          "soc_recovery_offset": "SOC recovery start offset (percentage points)",
           "grid_setpoint_entity": "AC power setpoint (required, W)",
           "epex_spot_entity": "EPEX import price sensor (ct/kWh or EUR/kWh)",
           "max_grid_feed_in_entity": "Max grid feed-in entity (required, W)",
@@ -64,6 +70,8 @@
         },
         "data_description": {
           "battery_soc_entity": "Choose the sensor that shows the battery charge level (0-100%). Used to keep the battery within your charge limits.",
+          "gx_minimum_soc_entity": "Select the entity reporting the minimum SOC configured on your GX to enable recovery charging in Auto and Manual. Leave empty to disable recovery.",
+          "soc_recovery_offset": "Start recovery this many percentage points below the GX minimum (1–4, default 2). Charge at Charging Power until SOC reaches the live minimum.",
           "grid_setpoint_entity": "Choose the permanent Victron ESS AC power setpoint in watts (W). It stays at your Idle Setpoint as a fallback when active control stops.",
           "epex_spot_entity": "Choose the EPEX Spot price sensor in ct/kWh or EUR/kWh. It must include future prices in its attributes for automatic scheduling.",
           "max_grid_feed_in_entity": "Choose the Victron ESS setting for maximum power sent to the grid, in watts (W). Used to limit feed-in based on electricity prices.",
@@ -84,6 +92,8 @@
     },
     "error": {
       "entity_not_found": "Entity not found. Make sure it exists.",
+      "invalid_soc_recovery_offset": "Enter a whole number from 1 to 4.",
+      "soc_percentage_required": "Select an entity reporting the configured Victron ESS minimum SOC in percent.",
       "number_required": "Select a number entity.",
       "distinct_setpoints": "Select different entities for the permanent AC power setpoint and RAM AC grid setpoint.",
       "distinct_feed_in_limit": "Select a Max Grid Feed-in number different from both grid setpoints.",
@@ -105,6 +115,8 @@
         "description": "Update your Victron and EPEX Spot entities. Fields marked required must be configured. Optional fields can be left empty. The expected units are shown in each label.",
         "data": {
           "battery_soc_entity": "Battery SOC sensor (required, %)",
+          "gx_minimum_soc_entity": "Victron ESS minimum SOC (optional, %)",
+          "soc_recovery_offset": "SOC recovery start offset (percentage points)",
           "grid_setpoint_entity": "AC power setpoint (required, W)",
           "epex_spot_entity": "EPEX import price sensor (ct/kWh or EUR/kWh)",
           "max_grid_feed_in_entity": "Max grid feed-in entity (required, W)",
@@ -127,6 +139,8 @@
         },
         "data_description": {
           "battery_soc_entity": "Choose the sensor that shows the battery charge level (0-100%). Used to keep the battery within your charge limits.",
+          "gx_minimum_soc_entity": "Select the entity reporting the minimum SOC configured on your GX to enable recovery charging in Auto and Manual. Leave empty to disable recovery.",
+          "soc_recovery_offset": "Start recovery this many percentage points below the GX minimum (1–4, default 2). Charge at Charging Power until SOC reaches the live minimum.",
           "grid_setpoint_entity": "Choose the permanent Victron ESS AC power setpoint in watts (W). It stays at your Idle Setpoint as a fallback when active control stops.",
           "epex_spot_entity": "Choose the EPEX Spot price sensor in ct/kWh or EUR/kWh. It must include future prices in its attributes for automatic scheduling.",
           "max_grid_feed_in_entity": "Choose the Victron ESS setting for maximum power sent to the grid, in watts (W). Used to limit feed-in based on electricity prices.",
@@ -151,6 +165,8 @@
     },
     "error": {
       "entity_not_found": "Entity not found. Make sure it exists.",
+      "invalid_soc_recovery_offset": "Enter a whole number from 1 to 4.",
+      "soc_percentage_required": "Select an entity reporting the configured Victron ESS minimum SOC in percent.",
       "number_required": "Select a number entity.",
       "distinct_setpoints": "Select different entities for the permanent AC power setpoint and RAM AC grid setpoint.",
       "distinct_feed_in_limit": "Select a Max Grid Feed-in number different from both grid setpoints.",

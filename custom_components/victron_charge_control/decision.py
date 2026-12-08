@@ -81,7 +81,7 @@ def update_soc_hysteresis(
 
 @dataclass(frozen=True)
 class ActionDemand:
-    """Current control settings and active slots, independent of the SOC reading."""
+    """Current control settings, recovery demand and active slots."""
 
     mode: str
     pv_charge: bool
@@ -91,6 +91,7 @@ class ActionDemand:
     min_soc: float
     hysteresis: float
     has_solar_surplus: bool
+    recovery_target: float | None = None
 
     def evaluate(
         self, soc: float | None, previous: SocHysteresisState,
@@ -102,6 +103,8 @@ class ActionDemand:
             soc, max_soc=self.max_soc, min_soc=self.min_soc, hysteresis=self.hysteresis,
             has_solar_surplus=self.has_solar_surplus, state=previous,
         )
+        if self.recovery_target is not None:
+            return (ACTION_IDLE if latches.charge_blocked_by_soc else ACTION_CHARGE), latches
         if self.pv_charge and not latches.charge_blocked_by_soc:
             return ACTION_PV_CHARGE, latches
         if self.charge and not latches.charge_blocked_by_soc:

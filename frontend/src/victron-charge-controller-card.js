@@ -3435,8 +3435,12 @@ class VictronChargeControllerCard extends LitElement {
         </ha-card>`;
     }
 
-    const action  = this._val('sensor', 'desired_action') || 'idle';
+    const actionSensor = this._state('sensor', 'desired_action');
+    const action = actionSensor?.state || 'idle';
+    const recoveryTarget = actionSensor?.attributes?.soc_recovery_target;
     const actMeta = ACTION_META[action] || ACTION_META.idle;
+    const actionLabel = action === 'charge' && Number.isFinite(recoveryTarget)
+      ? `SOC recovery charging to ${recoveryTarget}%` : actMeta.label;
     const feedInStatus = this._val('sensor', 'grid_feed_in_status') || 'default';
     const feedInMeta = FEED_IN_META[feedInStatus] || FEED_IN_META.default;
     const view = normalizeView(this.config.view);
@@ -3460,7 +3464,7 @@ class VictronChargeControllerCard extends LitElement {
               </div>
               <div class="header-badge" data-action=${action}>
                 <ha-icon .icon=${actMeta.icon}></ha-icon>
-                <span>${actMeta.label}</span>
+                <span>${actionLabel}</span>
               </div>
             </div>
           </div>
