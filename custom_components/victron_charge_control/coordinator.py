@@ -167,6 +167,13 @@ class PowerReport:
         return consumed is None or self.reported > consumed
 
 
+@dataclass(frozen=True)
+class _UnacknowledgedRamCommand:
+    previous: float | None
+    target: float
+    action: str
+
+
 def _configured_tariffs(data: Mapping[str, Any]) -> dict[str, list[str]]:
     """Represent the effective market sources and formulas in the schedule Store."""
     buy = data[CONF_EPEX_SPOT_ENTITY]
@@ -333,8 +340,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._site_grid_report: PowerReport | None = None
         self._site_load_w: float | None = None
         self._entry_charge_offset_w = 0.0
-        self._commanded_charge_w: float | None = None
-        self._return_to_zero: tuple[datetime, float | None] | None = None
+        self._unsettled_grid_targets: tuple[float, float] | None = None
+        self._pending_neutral_confirmation: tuple[datetime, float | None] | None = None
         self._battery_power_control_enabled = False
         self._battery_feedback_status = "disabled"
         self._battery_feedback: tuple[float, float] | None = None
@@ -439,7 +446,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._last_setpoint_settings: SetpointSettings | None = None
         self._setpoint_write_pending = False
         self._ram_report_at_write: datetime | None = None
-        self._ram_write_uncertain = False
+        self._unacknowledged_ram_command: _UnacknowledgedRamCommand | None = None
+        self._last_ram_action: str | None = None
         self._last_ram_write: float | None = None
         self._last_applied_permanent: float | None = None
         self._last_permanent_write: float | None = None
@@ -543,7 +551,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def grid_import_limit_enabled(self, enabled: bool) -> None:
         if self._grid_import_limit_enabled != enabled:
             self._grid_import_limit_enabled = enabled
-            self._reset_site_estimate()
+            report = self._site_grid_report
+            if (
+                self._site_load_w is None or report is None
+                or not timedelta(0) <= dt_util.utcnow() - report.reported <= _MAX_POWER_REPORT_AGE
+            ):
+                self._reset_site_estimate()
             self._setpoint_write_pending = True
 
     @property
@@ -586,49 +599,124 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def _reset_site_estimate(self) -> None:
         self._site_grid_report = None
         self._site_load_w = None
-        self._commanded_charge_w = None
         self._entry_charge_offset_w = 0.0
+        self._unsettled_grid_targets = None
+
+    @property
+    def _ram_write_uncertain(self) -> bool:
+        return self._unacknowledged_ram_command is not None
+
+    def _meter_ram_command(self) -> float | None:
+        """A new readback supersedes a cached write; an unchanged echo cannot resolve a timeout."""
+        entity = self._ac_grid_setpoint_entity
+        state = self.hass.states.get(entity)
+        if state is None:
+            return None
+        if state.last_reported == self._ram_report_at_write and self._last_applied_setpoint is not None:
+            failed = self._unacknowledged_ram_command
+            if failed is not None:
+                return failed.target if failed.target == failed.previous else None
+            return self._last_applied_setpoint
+        if (
+            state.state in ("unknown", "null") and self._last_ram_action == ACTION_IDLE
+            and not self._ram_write_uncertain
+        ):
+            # An inactive RAM target expires to the permanent net target.
+            permanent = self._get_entity_float(self._grid_setpoint_entity)
+            if permanent == self._last_applied_setpoint:
+                return permanent
+        current = self._get_entity_float(entity)
+        return current if current is not None and math.isfinite(current) else None
 
     def _neutral_site_baseline(self, command: float | None, report: PowerReport) -> bool:
         """A neutral write can precede the previous battery contribution disappearing."""
         if command != 0 or self._ram_write_uncertain:
             return False
-        if self._return_to_zero is None:
+        if self._pending_neutral_confirmation is None:
             return True
-        changed_at, before = self._return_to_zero
+        changed_at, before = self._pending_neutral_confirmation
         crossed_zero = before is not None and (before < 0 < report.watts or before > 0 > report.watts)
         return report.reported > changed_at and (report.watts == 0 or crossed_zero)
 
-    def _sample_site_load(self) -> PowerReport | None:
+    def _held_charge_offset(self, command: float | None) -> float:
+        """Continue an established positive charge request when the load is unknown."""
+        previous_action = self._last_ram_action if command == self._last_applied_setpoint else None
+        attempted = self._unacknowledged_ram_command
+        if attempted is not None and (command is None or command == attempted.target):
+            command, previous_action = attempted.target, attempted.action
+        if command is not None and command > 0 and previous_action in (None, ACTION_CHARGE):
+            return command - self.charge_power
+        return 0.0
+
+    def _updated_site_load(
+        self, site_load: float, previous: float, measured: float, target: float,
+    ) -> float | None:
+        """Subtract the inverter response that is consistent with the commanded net target."""
+        low, high = sorted((previous, target))
+        if self._unsettled_grid_targets is not None:
+            pending_low, pending_high = self._unsettled_grid_targets
+            superseded = (measured < low and pending_low < low) or (measured > high and pending_high > high)
+            if superseded:
+                # A superseded command can reach the meter after its replacement.
+                self._unsettled_grid_targets = None
+                return None
+            if previous < target <= measured or previous > target >= measured:
+                self._unsettled_grid_targets = None
+        response = max(low, min(measured, high))
+        battery_w = response - site_load
+        estimate = measured - battery_w
+        return estimate if math.isfinite(estimate) else None
+
+    def _sample_site_load(self, command: float | None) -> PowerReport | None:
         """Estimate changes in site load after accounting for the inverter response."""
         report = self._power_report(self._grid_power_entity)
         prior = self._site_grid_report
-        # Keep the last observation through an outage. A successful idle request
-        # may still be ramping down when the meter returns.
+        divergent_command = (
+            command is not None and self._last_applied_setpoint is not None
+            and command != self._last_applied_setpoint
+        )
+        if divergent_command or (command is None and report != prior):
+            self._reset_site_estimate()
+            prior = None
+        # Keep a trustworthy observation through an outage. The site meter can
+        # return before the inverter has finished moving to the idle target.
         if report is None or report == prior:
             return report
         self._site_grid_report = report
-        if prior is None or (self._site_load_w is None and self._last_applied_setpoint == 0):
-            command = self._last_applied_setpoint
-            if command is None:
-                command = self._get_entity_float(self._ac_grid_setpoint_entity)
-            if self._neutral_site_baseline(command, report):
+        if self._site_load_w is None:
+            if not divergent_command and self._neutral_site_baseline(command, report):
                 self._site_load_w = report.watts
-                self._commanded_charge_w = 0.0
             elif prior is None:
-                # The meter includes an unknown charge or discharge. Keep a positive
-                # command or start Charge at its configured power after export.
-                held = command if command is not None and 0 < command < math.inf else self.charge_power
-                self._entry_charge_offset_w = held - self.charge_power
-        elif self._site_load_w is not None and self._commanded_charge_w is not None:
-            # Credit only the part of a requested change seen at the meter. A report
-            # during the ramp may still contain all or part of the old battery power.
-            expected = self._site_load_w + self._commanded_charge_w
-            low, high = sorted((prior.watts, expected))
-            response = max(low, min(report.watts, high))
-            battery_w = response - self._site_load_w
-            self._site_load_w = report.watts - battery_w
+                self._entry_charge_offset_w = self._held_charge_offset(command)
+        elif prior is not None and command is not None:
+            self._site_load_w = self._updated_site_load(self._site_load_w, prior.watts, report.watts, command)
+            if self._site_load_w is None:
+                self._unsettled_grid_targets = None
+                self._entry_charge_offset_w = self._held_charge_offset(command)
         return report
+
+    def _record_site_command(
+        self, previous: float | None, target: float, action: str | None,
+        applied: bool | None, *, tracking: bool,
+    ) -> None:
+        """Advance the meter model only across observable actuator history."""
+        if not tracking:
+            # Turning the switch off can leave the same physical command in effect.
+            if previous != self._last_applied_setpoint or (applied is not None and target != previous):
+                self._reset_site_estimate()
+            return
+        if applied is False and target != previous:
+            self._reset_site_estimate()
+        if not applied or (action not in (None, ACTION_CHARGE, ACTION_IDLE) and self._site_load_w is None):
+            return
+        # Reports received during the service belong to the preceding net target.
+        self._sample_site_load(previous)
+        if action != ACTION_CHARGE:
+            self._entry_charge_offset_w = 0.0
+        if self._site_load_w is not None and target != previous:
+            # Retain the extremes until a meter report observes the newest target.
+            low, high = self._unsettled_grid_targets or (target, target)
+            self._unsettled_grid_targets = (min(low, target), max(high, target))
 
     @property
     def _current_grid_pair(self) -> tuple[float, float] | None:
@@ -646,15 +734,15 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self.estimated_charge_w = None
         if not self.grid_import_limit_enabled or action != ACTION_CHARGE:
             self.grid_import_limit_status = "inactive" if self.grid_import_limit_enabled else "disabled"
-            if self.grid_import_limit_enabled and action == ACTION_IDLE:
-                # The last active command may still be visible on a quick restart.
-                self._sample_site_load()
-            else:
+            if self.grid_import_limit_enabled and (action == ACTION_IDLE or self._site_load_w is not None):
+                # The same meter and RAM target also describe inverter motion between charges.
+                self._sample_site_load(self._meter_ram_command())
+            elif self.grid_import_limit_enabled or self._site_load_w is None:
                 self._reset_site_estimate()
             return
 
         previously_unavailable = self.grid_import_limit_status == "grid_meter_unavailable"
-        report = self._sample_site_load()
+        report = self._sample_site_load(self._meter_ram_command())
         self._setpoint_write_pending |= previously_unavailable != (report is None)
         if report is None:
             self.estimated_charge_w = 0.0
@@ -1045,11 +1133,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         grid_entity = data.get(CONF_GRID_POWER_ENTITY) or None
         ram_changed = data[CONF_AC_GRID_SETPOINT_ENTITY] != self._ac_grid_setpoint_entity
         if ram_changed:
-            self._return_to_zero = None
+            self._pending_neutral_confirmation = None
+            self._last_ram_action = None
             self._last_applied_setpoint = None
             self._last_ram_write = None
             self._ram_report_at_write = None
-            self._ram_write_uncertain = False
+            self._unacknowledged_ram_command = None
             self._setpoint_write_pending = True
         grid_changed = (
             grid_entity != self._grid_power_entity or ram_changed
@@ -2229,16 +2318,16 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         battery_entity = self._ac_grid_setpoint_entity
         grid_entity = self._grid_power_entity
         limiter_enabled = self.grid_import_limit_enabled
-        charge_allowance = self.estimated_charge_w
         meter_only = limiter_enabled and action == ACTION_CHARGE and self._current_grid_pair is None
         battery_clearing = self._battery_clear_pending
         battery_write = self.battery_power_control_enabled and self._battery_action == action and (
             self._battery_feedback_status in ("waiting", "active")
             or self.feedback_source == "grid_and_battery"
         )
-        previous_command = self._last_applied_setpoint
-        if previous_command is None and target_setpoint == 0:
-            previous_command = self._get_entity_float(battery_entity)
+        previous_command = self._meter_ram_command()
+        zero_needs_confirmation = (
+            self._ram_write_uncertain or previous_command != 0 or self._last_applied_setpoint not in (None, 0)
+        )
         same_command = not self._ram_write_uncertain and target_setpoint == self._last_applied_setpoint
         needs_settling = not same_command or target_setpoint != self._battery_baseline
         applied = await actuation_apply_setpoint(
@@ -2260,26 +2349,24 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             # This completion belongs to the old actuator.
             return False
         self._setpoint_write_pending = applied is False or limiter_enabled != self.grid_import_limit_enabled
+        self._record_site_command(
+            previous_command, target_setpoint, action, applied,
+            tracking=limiter_enabled and self.grid_import_limit_enabled and grid_entity == self._grid_power_entity,
+        )
         if applied is not None:
             # Even a timed-out command may have reached the device. Only feedback
             # reported after its completion can resolve that uncertainty.
             self._ram_report_at_write = self._last_reported(battery_entity)
-            self._ram_write_uncertain = not applied
-        if (
-            limiter_enabled and self.grid_import_limit_enabled and action in (ACTION_CHARGE, ACTION_IDLE)
-            and grid_entity == self._grid_power_entity and (applied or (applied is None and same_command))
-        ):
-            # A change in the allowance can keep exactly the same net target. A
-            # different target skipped by deadband, or a failed write, cannot fund it.
-            self._sample_site_load()
-            self._commanded_charge_w = charge_allowance if action == ACTION_CHARGE else 0.0
-            if action == ACTION_IDLE:
-                self._entry_charge_offset_w = 0.0
+            self._unacknowledged_ram_command = None if applied else _UnacknowledgedRamCommand(
+                previous_command, target_setpoint, action or ACTION_IDLE,
+            )
+        if applied or (applied is None and same_command):
+            self._last_ram_action = action or ACTION_IDLE
         if applied:
             if target_setpoint != 0:
-                self._return_to_zero = None
-            elif previous_command is not None and previous_command != 0:
-                self._return_to_zero = (dt_util.utcnow(), self.grid_power)
+                self._pending_neutral_confirmation = None
+            elif zero_needs_confirmation:
+                self._pending_neutral_confirmation = (dt_util.utcnow(), self.grid_power)
             if battery_generation == self._battery_generation:
                 if battery_write:
                     if needs_settling:
@@ -2845,7 +2932,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             else:
                 # Keep the confirmed idle value when inactive RAM expires to unknown.
                 self._last_applied_setpoint = setpoint
-                self._ram_write_uncertain = False
+                self._last_ram_action = ACTION_IDLE
+                self._unacknowledged_ram_command = None
                 self._setpoint_write_pending = False
             self._ram_refresh_due = False
         self._setpoint_write_pending |= active_deferred
