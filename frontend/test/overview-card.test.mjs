@@ -63,6 +63,55 @@ test('Overview distinguishes recovery charging from a regular charge slot', () =
   assert.doesNotMatch(card.render(), /SOC recovery/);
 });
 
+test('Overview explains a missing GX minimum alongside a scheduled charge and clears it when recovery resumes', () => {
+  const { card, states, prefix } = setup();
+  const actionId = `sensor.${prefix}_desired_action`;
+  const pauseReason = /SOC recovery paused — GX minimum SOC unavailable/;
+  const pausedAttributes = { soc_recovery_pause_reason: 'gx_minimum_unavailable' };
+  const showAction = (state, attributes) => {
+    card.hass = { ...card.hass, states: { ...states, [actionId]: { state, attributes } } };
+    return card.render();
+  };
+
+  const idle = showAction('idle', { ...pausedAttributes, soc_recovery_target: null });
+  assert.match(idle, /<span>Idle<\/span>/);
+  assert.match(idle, pauseReason);
+
+  const scheduledCharge = showAction('charge', pausedAttributes);
+  assert.match(scheduledCharge, /<span>Charging<\/span>/);
+  assert.match(scheduledCharge, pauseReason);
+  assert.doesNotMatch(scheduledCharge, /SOC recovery charging/);
+
+  const resumed = showAction('charge', { soc_recovery_target: 20 });
+  assert.match(resumed, /SOC recovery charging to 20%/);
+  assert.doesNotMatch(resumed, pauseReason);
+});
+
+test('Overview explains a missing battery SOC during startup until recovery resumes or control turns Off', () => {
+  const { card, states, prefix } = setup();
+  const actionId = `sensor.${prefix}_desired_action`;
+  const modeId = `select.${prefix}_control_mode`;
+  const pauseReason = /SOC recovery paused — battery SOC unavailable/;
+  const paused = { state: 'idle', attributes: { soc_recovery_pause_reason: 'battery_soc_unavailable' } };
+  const charging = { state: 'charge', attributes: { soc_recovery_target: 20, soc_recovery_pause_reason: null } };
+  const render = (action, mode = 'auto') => {
+    card.hass = { ...card.hass, states: {
+      ...states, [actionId]: action, [modeId]: { state: mode, attributes: {} },
+    } };
+    return card.render();
+  };
+
+  assert.match(render(paused), pauseReason);
+
+  const resumed = render(charging);
+  assert.match(resumed, /SOC recovery charging to 20%/);
+  assert.doesNotMatch(resumed, pauseReason);
+
+  const off = render(paused, 'off');
+  assert.match(off, /<span>Idle<\/span>/);
+  assert.doesNotMatch(off, pauseReason);
+});
+
 test('directional price labels show signed ct/kWh and unavailable rates', () => {
   const { card, states, prefix } = setup();
   const sensor = states[`sensor.${prefix}_current_price`];
