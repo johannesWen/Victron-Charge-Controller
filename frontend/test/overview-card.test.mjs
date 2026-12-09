@@ -114,6 +114,29 @@ test('Overview explains a missing battery SOC during startup until recovery resu
   assert.doesNotMatch(off, /SOC recovery/);
 });
 
+test('Overview distinguishes recovery pauses at the import ceiling and during a grid meter outage', () => {
+  const { card, states, prefix } = setup({ mode: 'manual' });
+  const actionId = `sensor.${prefix}_desired_action`;
+  const render = (state, target, reason = null) => {
+    card.hass = { ...card.hass, states: { ...states, [actionId]: { state, attributes: {
+      soc_recovery_target: target, soc_recovery_pause_reason: reason,
+    } } } };
+    return card.render();
+  };
+
+  assert.match(render('charge', 20), /SOC recovery charging to 20%/);
+  assert.match(render('idle', 20, 'import_limit_reached'), /SOC recovery to 20% paused — grid import limit reached/);
+  assert.match(render('idle', 20, 'grid_meter_unavailable'), /SOC recovery to 20% paused — grid meter unavailable/);
+
+  const resumed = render('charge', 20);
+  assert.match(resumed, /SOC recovery charging to 20%/);
+  assert.doesNotMatch(resumed, /SOC recovery to 20% paused/);
+
+  const completed = render('pv_charge', null);
+  assert.match(completed, /<span>PV Charging<\/span>/);
+  assert.doesNotMatch(completed, /SOC recovery/);
+});
+
 test('directional price labels show signed ct/kWh and unavailable rates', () => {
   const { card, states, prefix } = setup();
   const sensor = states[`sensor.${prefix}_current_price`];

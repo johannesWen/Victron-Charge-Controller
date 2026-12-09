@@ -33,6 +33,8 @@ const ACTION_META = {
 const RECOVERY_PAUSE_REASONS = new Map([
   ['gx_minimum_unavailable', 'GX minimum SOC unavailable'],
   ['battery_soc_unavailable', 'battery SOC unavailable'],
+  ['import_limit_reached', 'grid import limit reached'],
+  ['grid_meter_unavailable', 'grid meter unavailable'],
 ]);
 
 const FEED_IN_META = {

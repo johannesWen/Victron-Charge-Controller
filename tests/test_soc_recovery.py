@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import UTC, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
@@ -1540,6 +1540,7 @@ async def test_meter_pauses_recovery_without_losing_live_target_or_charge_permis
             status = hass.states.get(ACTION)
             assert status.state == "idle"
             assert status.attributes["soc_recovery_target"] == 20
+            assert status.attributes["soc_recovery_pause_reason"] == reason
             assert status.attributes["soc_recovery_paused_by_max_soc"] is False
             assert hass.states.get(meter).attributes["limit_status"] == reason
             assert float(hass.states.get(RAM).state) == watts
@@ -1550,6 +1551,7 @@ async def test_meter_pauses_recovery_without_losing_live_target_or_charge_permis
         await coord.async_refresh()
         assert hass.states.get(ACTION).state == "charge"
         assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 20
+        assert hass.states.get(ACTION).attributes["soc_recovery_pause_reason"] is None
         assert 0 < float(hass.states.get(RAM).state) <= 5000
 
         hass.states.async_set(grid, "unavailable", {"unit_of_measurement": "W", "device_class": "power"})
@@ -1564,6 +1566,64 @@ async def test_meter_pauses_recovery_without_losing_live_target_or_charge_permis
         assert hass.states.get(ACTION).attributes["soc_recovery_target"] is None
         assert hass.states.get(meter).attributes["limit_status"] == "inactive"
         assert float(hass.states.get(RAM).state) == 0
+
+
+async def test_grid_only_recovery_retains_priority_until_independent_charge_reaches_target(start_hass, monkeypatch):
+    grid = "sensor.site_grid"
+    meter = "switch.victron_charge_control_measured_grid_import_limit"
+    surplus = "sensor.surplus"
+    power = {"unit_of_measurement": "W", "device_class": "power"}
+    now = schedule_test_start(monkeypatch)
+    monkeypatch.setattr(dt_util, "now", lambda zone=None: now.astimezone(zone or dt_util.DEFAULT_TIME_ZONE))
+    monkeypatch.setattr(dt_util, "utcnow", lambda: now.astimezone(UTC))
+    async with start_hass(
+        0, 0, "5", pricing={
+            "gx_minimum_soc_entity": GX, "grid_power_entity": grid, "solar_surplus_entity": surplus,
+        },
+        extra_states={GX: ("20", {"unit_of_measurement": "%"}), grid: ("4000", power), surplus: ("2000", power)},
+    ) as (hass, coord):
+        await select_mode(hass, "manual")
+        await number(coord, "max_grid_setpoint").async_set_native_value(5000)
+        await number(coord, "pv_charge_share").async_set_native_value(50)
+        await hass.services.async_call("switch", "turn_on", {"entity_id": meter}, blocking=True)
+        hass.states.async_set(SOC, "18")
+        await hass.services.async_call("victron_charge_control", "set_hour_action", {
+            "hour": now.hour, "action": "pv_charge",
+        }, blocking=True)
+
+        for soc, grid_w, ram_w, charge_w, reason in (
+            (18, 4000, 5000, 1000, None),
+            (19, 5000, 5000, 1000, None),  # The first 1 kW charge reaches the meter.
+            (19, 6500, 5000, 0, "import_limit_reached"),  # Household demand increases by 1.5 kW.
+            (19, 5500, 5000, 0, "import_limit_reached"),
+            (19, 1000, 4500, 3000, None),  # Headroom returns while still at 19%.
+            (19, 4500, 4500, 3000, None),
+            (19, "unavailable", 0, 0, "grid_meter_unavailable"),
+            (19, 1500, 4500, 3000, None),  # Fresh metering resumes recovery at 19%.
+            (19, 4500, 4500, 3000, None),
+            (19, 9000, 5000, 0, "import_limit_reached"),
+            (14, 6500, 5000, 0, "import_limit_reached"),  # Even with native ESS recharge in the meter reading.
+        ):
+            now += timedelta(seconds=5)
+            hass.states.async_set(SOC, str(soc))
+            hass.states.async_set(grid, str(grid_w), power)
+            await coord.async_refresh()
+
+            status = hass.states.get(ACTION)
+            assert status.state == ("idle" if reason else "charge")
+            assert status.attributes["soc_recovery_target"] == 20
+            assert status.attributes["soc_recovery_pause_reason"] == reason
+            assert hass.states.get(meter).attributes["estimated_charge_w"] == charge_w
+            assert float(hass.states.get(RAM).state) == ram_w
+
+        # An independent charge supplies the last SOC increase and releases the PV slot.
+        hass.states.async_set(SOC, "20")
+        await coord.async_refresh()
+        status = hass.states.get(ACTION)
+        assert status.state == "pv_charge"
+        assert status.attributes["soc_recovery_target"] is None
+        assert status.attributes["soc_recovery_pause_reason"] is None
+        assert float(hass.states.get(RAM).state) == -1000
 
 
 @pytest.mark.parametrize("battery_first", [False, True], ids=["grid-first", "battery-first"])
