@@ -798,6 +798,20 @@ async def test_unknown_checkpoint_keeps_schedule_edits_at_idle(
         plan_read_error.clear()
 
 
+async def test_unknown_checkpoint_keeps_idle_inside_active_setpoint_limits(restart_hass, plan_read_error):
+    plan_read_error.set()
+    async with restart_hass(
+        0, 0, "5", pricing={"gx_minimum_soc_entity": GX},
+        extra_states={GX: ("20", {"unit_of_measurement": "%"})},
+    ) as (hass, coord):
+        await number(coord, "idle_setpoint").async_set_native_value(300)
+        await number(coord, "max_grid_setpoint").async_set_native_value(100)
+        await select_mode(hass, "manual")
+        await coord.async_refresh()
+        assert hass.states.get(ACTION).state == "idle"
+        assert float(hass.states.get(RAM).state) == 100
+
+
 @pytest.mark.parametrize("missing", [(GX,), (GX, "number.grid_setpoint"), (GX, SOC, "number.grid_setpoint")])
 @pytest.mark.parametrize("ready_at", [1, 45])
 async def test_restored_max_soc_pause_confirms_charge_after_startup_inputs_arrive(
@@ -1517,7 +1531,8 @@ async def test_gx_target_reached_during_a_ram_write_corrects_the_command(start_h
 
 
 @pytest.mark.parametrize("mode", ["auto", "manual"])
-async def test_meter_pauses_recovery_without_losing_live_target_or_charge_permission(start_hass, mode):
+@pytest.mark.parametrize("idle", [0, 20])
+async def test_meter_pauses_recovery_without_losing_live_target_or_charge_permission(start_hass, mode, idle):
     grid = "sensor.site_grid"
     meter = "switch.victron_charge_control_measured_grid_import_limit"
     async with start_hass(
@@ -1527,13 +1542,14 @@ async def test_meter_pauses_recovery_without_losing_live_target_or_charge_permis
             grid: ("6000", {"unit_of_measurement": "W", "device_class": "power"}),
         },
     ) as (hass, coord):
+        await number(coord, "idle_setpoint").async_set_native_value(idle)
         await number(coord, "max_grid_setpoint").async_set_native_value(5000)
         await hass.services.async_call("switch", "turn_on", {"entity_id": meter}, blocking=True)
         await select_mode(hass, mode)
         hass.states.async_set(SOC, "18")
-        for reading, watts, reason in (
-            ("6000", 5000, "import_limit_reached"),
-            ("unavailable", 0, "grid_meter_unavailable"),
+        for reading, reason in (
+            ("6000", "import_limit_reached"),
+            ("unavailable", "grid_meter_unavailable"),
         ):
             hass.states.async_set(grid, reading, {"unit_of_measurement": "W", "device_class": "power"})
             await coord.async_refresh()
@@ -1543,7 +1559,7 @@ async def test_meter_pauses_recovery_without_losing_live_target_or_charge_permis
             assert status.attributes["soc_recovery_pause_reason"] == reason
             assert status.attributes["soc_recovery_paused_by_max_soc"] is False
             assert hass.states.get(meter).attributes["limit_status"] == reason
-            assert float(hass.states.get(RAM).state) == watts
+            assert float(hass.states.get(RAM).state) == idle
 
         hass.states.async_set(SOC, "19")
         # Net export beyond the fallback's settling range establishes new headroom.
@@ -1565,7 +1581,7 @@ async def test_meter_pauses_recovery_without_losing_live_target_or_charge_permis
         await coord.async_refresh()
         assert hass.states.get(ACTION).attributes["soc_recovery_target"] is None
         assert hass.states.get(meter).attributes["limit_status"] == "inactive"
-        assert float(hass.states.get(RAM).state) == 0
+        assert float(hass.states.get(RAM).state) == idle
 
 
 async def test_grid_only_recovery_retains_priority_until_independent_charge_reaches_target(start_hass, monkeypatch):
@@ -1594,15 +1610,16 @@ async def test_grid_only_recovery_retains_priority_until_independent_charge_reac
         for soc, grid_w, ram_w, charge_w, reason in (
             (18, 4000, 5000, 1000, None),
             (19, 5000, 5000, 1000, None),  # The first 1 kW charge reaches the meter.
-            (19, 6500, 5000, 0, "import_limit_reached"),  # Household demand increases by 1.5 kW.
-            (19, 5500, 5000, 0, "import_limit_reached"),
-            (19, 1000, 4500, 3000, None),  # Headroom returns while still at 19%.
+            (19, 6500, 0, 0, "import_limit_reached"),  # Household demand increases by 1.5 kW.
+            (19, 5500, 0, 0, "import_limit_reached"),
+            (19, 0, 0, 0, "import_limit_reached"),  # The inverter has reached the idle target.
+            (19, -4000, 4500, 3000, None),  # 4 kW of demand disappears while SOC is still at 19%.
             (19, 4500, 4500, 3000, None),
             (19, "unavailable", 0, 0, "grid_meter_unavailable"),
             (19, 1500, 4500, 3000, None),  # Fresh metering resumes recovery at 19%.
             (19, 4500, 4500, 3000, None),
-            (19, 9000, 5000, 0, "import_limit_reached"),
-            (14, 6500, 5000, 0, "import_limit_reached"),  # Even with native ESS recharge in the meter reading.
+            (19, 9000, 0, 0, "import_limit_reached"),
+            (14, 6500, 0, 0, "import_limit_reached"),  # Even with native ESS recharge in the meter reading.
         ):
             now += timedelta(seconds=5)
             hass.states.async_set(SOC, str(soc))
