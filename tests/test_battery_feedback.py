@@ -3,6 +3,7 @@ from tests.slots import utc_slot
 """Battery feedback sampling, successful-write baselines, and safe fallbacks."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -31,8 +32,8 @@ RAM = "number.ac_grid_setpoint"
 BASE = datetime(2026, 11, 3, 12, tzinfo=timezone.utc)
 
 
-@pytest.fixture
-async def feedback(mock_hass):
+@asynccontextmanager
+async def simulated_power_control(mock_hass, initial_mode):
     states = {
         "sensor.battery_soc": MockState("50"),
         RAM: MockState("0"),
@@ -64,7 +65,7 @@ async def feedback(mock_hass):
     entry = MockConfigEntry(data={**MOCK_CONFIG_DATA, CONF_BATTERY_POWER_ENTITY: BATTERY})
     coord = VictronChargeControlCoordinator(mock_hass, entry)
     coord.action_confirm_seconds = 0
-    coord.control_mode = MODE_FORCE_CHARGE
+    coord.control_mode = initial_mode
     coord.max_grid_setpoint = 10000
     coord.min_grid_setpoint = -10000
 
@@ -93,6 +94,12 @@ async def feedback(mock_hass):
         await coord.async_shutdown()
         await clock.drain()
         assert all(not listener[2] for listener in listeners)
+
+
+@pytest.fixture
+async def feedback(mock_hass):
+    async with simulated_power_control(mock_hass, MODE_FORCE_CHARGE) as result:
+        yield result
 
 
 async def settled(feedback, value="2000", unit="W"):

@@ -7,6 +7,7 @@
 | Discharge Allowed | Switch | Allow scheduled discharge in Auto and Manual, including solar-only export during a Discharge slot. Force Discharge works independently of this switch. |
 | Disable Discharge | Switch | Prevent battery discharge during Charge slots and Force Charge. See [Disable Discharge](../operating-guides/disable-discharge.md). |
 | Battery Power Control | Switch | Target measured battery watts during Charge and full Discharge; defaults off and restores after restart. See [Battery Power Control](../operating-guides/battery-power-control.md). |
+| Measured Grid Import Limit | Switch | Use the site meter to limit scheduled grid charging and Force Charge. Defaults off and restores after restart. See [Measured grid import limit](grid-setpoints.md#measured-grid-import-limit). |
 | Relative Auto Mode | Switch | Use signed price deltas with Charge and Discharge Duration budgets; defaults off and restores without replanning. See [Relative Auto Mode](../operating-guides/relative-auto-mode.md). |
 | Grid Consumer | Switch | Enable the load adjustment described in [Grid Consumer](../operating-guides/grid-consumer.md). |
 | Grid Feed-in Control Enabled | Switch | Enables price-based grid feed-in limiting. |

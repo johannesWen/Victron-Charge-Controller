@@ -309,3 +309,41 @@ async def test_gx_target_reached_during_a_ram_write_corrects_the_command(start_h
         assert ram_writes == [3000, 0]
         assert hass.states.get(ACTION).state == "idle"
         assert hass.states.get(ACTION).attributes.get("soc_recovery_target") is None
+
+
+@pytest.mark.parametrize("mode", ["auto", "manual"])
+async def test_meter_pauses_recovery_without_losing_live_target_or_charge_permission(start_hass, mode):
+    grid = "sensor.site_grid"
+    meter = "switch.victron_charge_control_measured_grid_import_limit"
+    async with start_hass(
+        0, 0, "5", pricing={"gx_minimum_soc_entity": GX, "grid_power_entity": grid},
+        extra_states={
+            GX: ("20", {"unit_of_measurement": "%"}),
+            grid: ("6000", {"unit_of_measurement": "W", "device_class": "power"}),
+        },
+    ) as (hass, coord):
+        await number(coord, "max_grid_setpoint").async_set_native_value(5000)
+        await hass.services.async_call("switch", "turn_on", {"entity_id": meter}, blocking=True)
+        await select_mode(hass, mode)
+        hass.states.async_set(SOC, "18")
+        for reading, watts, reason in (
+            ("6000", 5000, "import_limit_reached"),
+            ("unavailable", 0, "grid_meter_unavailable"),
+        ):
+            hass.states.async_set(grid, reading, {"unit_of_measurement": "W", "device_class": "power"})
+            await coord.async_refresh()
+            status = hass.states.get(ACTION)
+            assert status.state == "idle"
+            assert status.attributes["soc_recovery_target"] == 20
+            assert status.attributes["soc_recovery_paused_by_max_soc"] is False
+            assert hass.states.get(meter).attributes["limit_status"] == reason
+            assert float(hass.states.get(RAM).state) == watts
+
+        await hass.services.async_call("switch", "turn_off", {
+            "entity_id": "switch.victron_charge_control_charge_allowed",
+        }, blocking=True)
+        hass.states.async_set(grid, "0", {"unit_of_measurement": "W", "device_class": "power"})
+        await coord.async_refresh()
+        assert hass.states.get(ACTION).attributes["soc_recovery_target"] is None
+        assert hass.states.get(meter).attributes["limit_status"] == "inactive"
+        assert float(hass.states.get(RAM).state) == 0
