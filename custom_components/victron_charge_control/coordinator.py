@@ -103,6 +103,7 @@ from .epex import (
     normalize_price_eur_per_kwh,
     parse_epex_start_time,
     price_reference_bounds,
+    soc_from_state,
     price_timeline,
 )
 from .schedule import (
@@ -228,6 +229,7 @@ class _SocObservations:
     active: bool | None = None
     charge_blocked: bool | None = None
     awaiting_restart: bool | None = None
+    cutoff_known: bool = False
     released_at: datetime | None = None
     without_recovery: _ChargeCandidate | None = None
     with_recovery: _ChargeCandidate | None = None
@@ -237,7 +239,10 @@ class _SocObservations:
         return self.with_recovery if stored_active else self.without_recovery
 
     def recently_released(self, now: datetime, confirm_seconds: float) -> bool:
-        return self.released_at is not None and (now - self.released_at).total_seconds() < confirm_seconds
+        return (
+            self.cutoff_known and self.released_at is not None
+            and (now - self.released_at).total_seconds() < confirm_seconds
+        )
 
     def observe(
         self, *, intent: bool | None, charge_block: bool | None, ordinary: str | None,
@@ -247,9 +252,11 @@ class _SocObservations:
             self.active = intent
         if charge_block is not None:
             if charge_block:
+                self.cutoff_known = True
                 self.awaiting_restart = True
                 self.released_at = None
-            elif self.charge_blocked:
+            elif self.charge_blocked is not False:
+                # The Store may later confirm a cutoff that preceded the first sample.
                 self.released_at = now
             self.charge_blocked = charge_block
         if self.charge_blocked is not False:
@@ -2126,7 +2133,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         ``_suspend_save`` attribute in ``__init__``.
         """
         if self._controls_ready and (not self._plan_store_ready or self._soc_observations.awaiting_restart):
-            self._observe_soc(self._get_battery_soc())
+            self._observe_soc(*self._soc_readings())
         if self._suspend_save:
             return
         self._queue_schedule_save()
@@ -2222,7 +2229,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
           replan hours and the control mode into the coordinator; the
           Store load must not wipe them.
         """
-        self._observe_soc(self._get_battery_soc())
+        self._observe_soc(*self._soc_readings())
         self._store_load_attempt = self.hass.loop.time()
         try:
             data = await self._store.async_load()
@@ -2235,7 +2242,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             return
 
         stored = _RecoveryCheckpoint.from_plan(data)
-        before_plan = self._observe_soc(self._get_battery_soc()).candidate(stored.active)
+        before_plan = self._observe_soc(*self._soc_readings()).candidate(stored.active)
         self._apply_stored_plan(data)
         self._store_load_failed = False
         if not self._plan_store_ready:
@@ -2472,7 +2479,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             if self._plan_store_ready:
                 self._update_recovery_checkpoint()
             self._soc_recovery_dirty = True
-        self._observe_soc(self._get_battery_soc())
+        self._observe_soc(*self._soc_readings())
         try:
             await self.async_request_refresh()
         finally:
@@ -2484,54 +2491,52 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def _restore_recovery(self, stored: _RecoveryCheckpoint, before_plan: _ChargeCandidate | None) -> None:
         """Merge the checkpoint with subsequent observations, including on shutdown."""
         observed = self._soc_observations
+        observed.cutoff_known |= stored.max_soc_stop is not None
         if observed.charge_blocked is None:
             observed.charge_blocked = stored.max_soc_stop == "paused_by_max_soc"
-        soc = self._get_battery_soc()
-        self._observe_soc(soc)
+        soc, target = self._soc_readings()
+        self._observe_soc(soc, target)
         active = stored.active if observed.active is None else observed.active
         self._charge_blocked_by_soc = observed.charge_blocked
-        awaiting = (
-            stored.max_soc_stop is not None if observed.awaiting_restart is None else observed.awaiting_restart
-        )
+        if observed.awaiting_restart is None:
+            observed.awaiting_restart = stored.max_soc_stop is not None
         candidate = observed.candidate(stored.active)
         restored_request = candidate is not None and candidate != before_plan
-        if restored_request and observed.recently_released(dt_util.now(), self.action_confirm_seconds):
-            awaiting = True
-        if awaiting:
-            self._apply_charge_confirmation(observed, candidate)
-            if not self._charge_blocked_by_soc and observed.released_at is None:
-                observed.released_at = candidate.since if candidate is not None else dt_util.now()
+        self._apply_charge_confirmation(observed, candidate, request_changed=restored_request)
+        if observed.awaiting_restart and not self._charge_blocked_by_soc and observed.released_at is None:
+            observed.released_at = candidate.since if candidate is not None else dt_util.now()
         # The stored initial intent is now known. Both histories continue from this candidate.
         observed.active = active
-        observed.awaiting_restart = awaiting
         observed.with_recovery = observed.without_recovery = candidate
         self._soc_recovery_checkpoint = stored
         self._update_recovery_checkpoint()
-        if awaiting and restored_request:
+        if observed.awaiting_restart and restored_request:
             # The restored plan supplied this request. A later real control edit can still confirm it.
-            self._last_action_demand = self._action_demand(*self._recovery_status(soc))
+            self._last_action_demand = self._action_demand(*self._recovery_status(soc, target))
 
-    def _recovery_sample(self, soc: float | None) -> tuple[float | None, bool | None]:
-        """Return the GX target and any decisive change to recovery intent."""
-        if not self.charge_allowed or not self._gx_minimum_soc_entity:
-            return None, False
-        reference = self.hass.states.get(self._gx_minimum_soc_entity)
+    def _soc_readings(self) -> tuple[float | None, float | None]:
         target = None
-        if reference is not None and reference.attributes.get("unit_of_measurement") in (None, "%"):
-            target = get_battery_soc(self.hass, self._gx_minimum_soc_entity)
+        if self._gx_minimum_soc_entity:
+            target = soc_from_state(self.hass.states.get(self._gx_minimum_soc_entity), check_unit=True)
+        return self._get_battery_soc(), target
+
+    def _recovery_intent(self, soc: float | None, target: float | None) -> bool | None:
+        """Return any decisive change to recovery intent for this pair of readings."""
+        if not self.charge_allowed or not self._gx_minimum_soc_entity:
+            return False
         if soc is None or target is None:
-            return target, None
+            return None
         if soc >= target:
-            return target, False
+            return False
         if self.control_mode in (MODE_AUTO, MODE_MANUAL) and (
             Decimal(str(target)) - Decimal(str(soc)) >= self._soc_recovery_offset
         ):
-            return target, True
-        return target, None
+            return True
+        return None
 
-    def _observe_soc(self, soc: float | None) -> _SocObservations:
+    def _observe_soc(self, soc: float | None, target: float | None) -> _SocObservations:
         observed = self._soc_observations
-        target, intent = self._recovery_sample(soc)
+        intent = self._recovery_intent(soc, target)
         now = dt_util.now()
         ordinary = self._action_demand(None, None, now=now)
         active = observed.active if intent is None else intent
@@ -2549,9 +2554,14 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         return observed
 
     def _apply_charge_confirmation(
-        self, observed: _SocObservations, candidate: _ChargeCandidate | None,
+        self, observed: _SocObservations, candidate: _ChargeCandidate | None, *, request_changed: bool,
     ) -> None:
         """Replace an interrupted charge or pending timer with its latest eligible interval."""
+        if request_changed and observed.recently_released(dt_util.now(), self.action_confirm_seconds):
+            # Confirmation of the previous source cannot authorize this request.
+            observed.awaiting_restart = True
+        if not observed.awaiting_restart:
+            return
         if (
             candidate is not None or self._last_published_action in _CHARGING_ACTIONS
             or self._pending_action in _CHARGING_ACTIONS
@@ -2565,11 +2575,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._pending_action = candidate.action
             self._pending_action_since = candidate.since
 
-    def _recovery_status(self, soc: float | None) -> tuple[float | None, str | None]:
+    def _recovery_status(self, soc: float | None, target: float | None) -> tuple[float | None, str | None]:
         """Resolve the live target or an interruption to an unfinished recovery."""
         if not self._plan_store_ready:
             return None, None
-        target, intent = self._recovery_sample(soc)
+        intent = self._recovery_intent(soc, target)
         active = self._soc_observations.active if intent is None else intent
         return self._recovery_inputs(soc, target, bool(active))
 
@@ -2598,18 +2608,18 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         now = now or dt_util.now()
         scheduled = self.control_mode in (MODE_AUTO, MODE_MANUAL)
         has_solar = self._solar_surplus_entity is not None
-        export_slots_allowed = scheduled and pause_reason is None
         return ActionDemand(
             mode=self.control_mode,
             recovery_allowed=scheduled and self.charge_allowed,
             recovery_target=recovery_target if scheduled else None,
+            recovery_paused=scheduled and pause_reason is not None,
             # PV slots use the existing surplus independently of grid-charge permission.
-            pv_charge=export_slots_allowed and has_solar and active_slot(self._pv_charge_hours, now),
+            pv_charge=scheduled and has_solar and active_slot(self._pv_charge_hours, now),
             charge=self.control_mode == MODE_FORCE_CHARGE or (
                 scheduled and self.charge_allowed and active_slot(self._charge_hours, now)
             ),
             discharge=self.control_mode == MODE_FORCE_DISCHARGE or (
-                export_slots_allowed and self.discharge_allowed and active_slot(self._discharge_hours, now)
+                scheduled and self.discharge_allowed and active_slot(self._discharge_hours, now)
             ),
             max_soc=self.max_soc, min_soc=self.min_soc, hysteresis=self.soc_hysteresis,
             has_solar_surplus=has_solar,
@@ -2628,16 +2638,21 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     def _determine_action(self, *, publish: bool = False) -> str:
         """Evaluate settings and safety together using one SOC sample."""
-        soc = self._get_battery_soc()
-        observed = self._observe_soc(soc)
-        self._soc_recovery_target, self._soc_recovery_pause_reason = self._recovery_status(soc)
+        soc, target = self._soc_readings()
+        observed = self._observe_soc(soc, target)
+        self._soc_recovery_target, self._soc_recovery_pause_reason = self._recovery_status(soc, target)
         demand = self._action_demand(self._soc_recovery_target, self._soc_recovery_pause_reason)
         previous = self._soc_latches()
         starting_latches = previous
         if observed.charge_blocked is not None:
             starting_latches = replace(previous, charge_blocked_by_soc=observed.charge_blocked)
-        if publish and observed.awaiting_restart:
-            self._apply_charge_confirmation(observed, observed.without_recovery)
+        if publish:
+            candidate = observed.without_recovery
+            source_changed = (
+                candidate is not None and self._last_published_action in _CHARGING_ACTIONS
+                and candidate.action != self._last_published_action
+            )
+            self._apply_charge_confirmation(observed, candidate, request_changed=source_changed)
         action, latches = demand.evaluate(soc, starting_latches)
         self._charge_blocked_by_soc = latches.charge_blocked_by_soc
         self._discharge_blocked_by_soc = latches.discharge_blocked_by_soc
@@ -2680,9 +2695,15 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             last = demand
         immediate = last is None
         if last is not None and demand != last:
-            # During a Max SOC restart, compare controls using the same GX demand.
-            if demand.recovery_target is not None and last.recovery_allowed and recovering_from_max:
-                last = replace(last, recovery_target=demand.recovery_target)
+            # A change in the GX target, including completion, is a sensor transition.
+            if (
+                recovering_from_max and action in _CHARGING_ACTIONS
+                and last.recovery_allowed and demand.recovery_allowed
+            ):
+                last = replace(last, recovery_target=demand.recovery_target, recovery_paused=demand.recovery_paused)
+            if (last.max_soc, last.hysteresis) == (demand.max_soc, demand.hysteresis):
+                # A release and a return inside the band can both precede this control tick.
+                previous = replace(previous, charge_blocked_by_soc=self._charge_blocked_by_soc)
             old_action, old_latches = last.evaluate(soc, previous)
             force_selected = demand.mode != last.mode and demand.mode in (
                 MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE,
@@ -3193,8 +3214,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     def _setpoint_inputs(self) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
         """Control settings and live inputs whose changes invalidate an in-flight decision."""
-        soc = self._get_battery_soc()
-        demand = self._action_demand(*self._recovery_status(soc))
+        soc, target = self._soc_readings()
+        demand = self._action_demand(*self._recovery_status(soc, target))
         unsafe = self._get_unsafe_entities()
         observed = self._soc_observations
         required = (
@@ -3553,13 +3574,21 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             entities_to_watch.append(self._solar_surplus_entity)
         if self._gx_minimum_soc_entity:
             entities_to_watch.append(self._gx_minimum_soc_entity)
+        soc, target = self._soc_readings()
 
         @callback
         def _state_changed(event: Any) -> None:
             """Handle state changes of tracked entities."""
-            if event.data["entity_id"] in (self._battery_soc_entity, self._gx_minimum_soc_entity):
-                # Retain each cutoff and release even when control ticks coalesce.
-                self._observe_soc(self._get_battery_soc())
+            nonlocal soc, target
+            entity_id = event.data["entity_id"]
+            if entity_id in (self._battery_soc_entity, self._gx_minimum_soc_entity):
+                # The registry can already contain a later reading while HA dispatches queued events.
+                state = event.data["new_state"]
+                if entity_id == self._battery_soc_entity:
+                    soc = soc_from_state(state)
+                if entity_id == self._gx_minimum_soc_entity:
+                    target = soc_from_state(state, check_unit=True)
+                self._observe_soc(soc, target)
             self.hass.async_create_task(self.async_request_refresh())
 
         self._unsub_listeners.append(
@@ -3644,7 +3673,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             async with self._control_lock:
                 await self._async_reconcile_discharge(shutdown=True)
                 if self._plan_store_ready:
-                    self._observe_soc(self._get_battery_soc())
+                    self._observe_soc(*self._soc_readings())
                     self._update_recovery_checkpoint()
                 await self._ensure_idle_fallback()
                 self._idle_correction_pending = True

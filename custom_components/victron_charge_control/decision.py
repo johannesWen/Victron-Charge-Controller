@@ -99,13 +99,14 @@ class ActionDemand:
     has_solar_surplus: bool
     recovery_target: float | None = None
     recovery_allowed: bool = False
+    recovery_paused: bool = False
 
     @property
     def charging_action(self) -> str | None:
         """Charge requested by these controls before applying the upper SOC latch."""
         if self.recovery_target is not None:
             return ACTION_CHARGE
-        if self.pv_charge:
+        if self.pv_charge and not self.recovery_paused:
             return ACTION_PV_CHARGE
         return ACTION_CHARGE if self.charge else None
 
@@ -124,7 +125,7 @@ class ActionDemand:
             return charging, latches
         if self.recovery_target is not None:
             return ACTION_IDLE, latches
-        if self.discharge and not latches.discharge_blocked_by_soc:
+        if self.discharge and not self.recovery_paused and not latches.discharge_blocked_by_soc:
             return ACTION_DISCHARGE, latches
         return ACTION_IDLE, latches
 
