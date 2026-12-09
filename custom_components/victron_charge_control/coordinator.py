@@ -12,7 +12,7 @@ import math
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -2540,10 +2540,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             return True
         return None
 
-    def _observe_soc(self, soc: float | None, target: float | None) -> _SocObservations:
+    def _observe_soc(
+        self, soc: float | None, target: float | None, *, observed_at: datetime | None = None,
+    ) -> _SocObservations:
         observed = self._soc_observations
         intent = self._recovery_intent(soc, target)
-        now = dt_util.now()
+        now = (observed_at or dt_util.now()).astimezone(UTC)
         ordinary = self._action_demand(None, None, now=now)
         active = observed.active if intent is None else intent
         recovering = ordinary
@@ -3592,7 +3594,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                     soc = soc_from_state(state)
                 if entity_id == self._gx_minimum_soc_entity:
                     target = soc_from_state(state, check_unit=True)
-                self._observe_soc(soc, target)
+                self._observe_soc(soc, target, observed_at=event.time_fired)
             self.hass.async_create_task(self.async_request_refresh())
 
         self._unsub_listeners.append(

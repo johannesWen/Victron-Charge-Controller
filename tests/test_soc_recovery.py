@@ -2,16 +2,19 @@
 
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
-from homeassistant.core import CoreState
+from homeassistant.core import CoreState, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
@@ -28,9 +31,10 @@ SOC = "sensor.battery_soc"
 ACTION = "sensor.victron_charge_control_desired_action"
 
 
-def schedule_test_start():
-    """Keep simulated confirmation intervals inside the selected schedule hour."""
-    return dt_util.now().replace(minute=10, second=0, microsecond=0)
+def schedule_test_start(monkeypatch):
+    """Keep HA event timestamps and control ticks on one clock inside the selected local hour."""
+    monkeypatch.setattr("homeassistant.core.time", Mock(wraps=time, time=lambda: dt_util.now().timestamp()))
+    return dt_util.now(dt_util.DEFAULT_TIME_ZONE).replace(minute=10, second=0, microsecond=0)
 
 
 @pytest.fixture
@@ -294,7 +298,7 @@ async def reconfigure_gx(hass, coord, reference):
 async def test_removing_gx_keeps_max_soc_protection_for_an_existing_charge_request(
     restart_hass, saved_max_soc_pause, plan_read_error, monkeypatch, mode, read_fails,
 ):
-    start = now = schedule_test_start()
+    start = now = schedule_test_start(monkeypatch)
     monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
     async with restart_hass(0, 0, "5", extra_states=saved_max_soc_pause) as (hass, coord):
         if mode == "manual":
@@ -390,7 +394,7 @@ async def remove_gx_with_unreadable_charge_plan(hass, coord, plan_read_error, ac
 async def test_restoring_a_charge_slot_after_gx_removal_confirms_the_newly_available_demand(
     restart_hass, saved_max_soc_pause, plan_read_error, monkeypatch,
 ):
-    start = now = schedule_test_start()
+    start = now = schedule_test_start(monkeypatch)
     monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
     async with restart_hass(0, 0, "5", extra_states=saved_max_soc_pause) as (hass, coord):
         coord = await remove_gx_with_unreadable_charge_plan(hass, coord, plan_read_error)
@@ -417,7 +421,7 @@ async def test_restored_charge_source_confirms_independently_of_an_operator_sele
     restart_hass, saved_max_soc_pause, plan_read_error, monkeypatch,
     temporary, temporary_watts, saved, saved_watts, observe_cutoff,
 ):
-    start = now = schedule_test_start()
+    start = now = schedule_test_start(monkeypatch)
     monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
     async with restart_hass(0, 0, "5", extra_states=saved_max_soc_pause) as (hass, coord):
         await number(coord, "pv_charge_share").async_set_native_value(50)
@@ -451,7 +455,7 @@ async def test_restored_charge_source_confirms_independently_of_an_operator_sele
 async def test_reapplied_charge_slot_confirms_from_latest_release_during_stalled_restore(
     restart_hass, saved_max_soc_pause, plan_read_error, monkeypatch, retry_fails, slot, charging_watts,
 ):
-    start = now = schedule_test_start()
+    start = now = schedule_test_start(monkeypatch)
     monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
     async with restart_hass(0, 0, "5", extra_states=saved_max_soc_pause) as (hass, coord):
         await number(coord, "pv_charge_share").async_set_native_value(50)
@@ -482,7 +486,7 @@ async def test_reapplied_charge_slot_confirms_from_latest_release_during_stalled
 async def test_live_slot_edit_during_restore_only_confirms_a_charge_already_eligible(
     restart_hass, saved_max_soc_pause, plan_read_error, monkeypatch, edit_after_release,
 ):
-    start = now = schedule_test_start()
+    start = now = schedule_test_start(monkeypatch)
     monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
     async with restart_hass(0, 0, "5", extra_states=saved_max_soc_pause) as (hass, coord):
         coord = await remove_gx_with_unreadable_charge_plan(hass, coord, plan_read_error)
@@ -508,7 +512,7 @@ async def test_live_slot_edit_during_restore_only_confirms_a_charge_already_elig
 async def test_overlapping_pv_slot_confirms_after_restarting_with_a_released_max_soc_stop(
     restart_hass, saved_max_soc_pause, monkeypatch,
 ):
-    start = now = schedule_test_start()
+    start = now = schedule_test_start(monkeypatch)
     monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
     async with restart_hass(0, 0, "5", extra_states=saved_max_soc_pause) as (hass, coord):
         await number(coord, "pv_charge_share").async_set_native_value(50)
@@ -534,7 +538,7 @@ async def test_overlapping_pv_slot_confirms_after_restarting_with_a_released_max
 async def test_recovery_completion_during_a_max_soc_restart_confirms_the_existing_pv_slot(
     restart_hass, saved_max_soc_pause, monkeypatch, during_restart,
 ):
-    start = now = schedule_test_start()
+    start = now = schedule_test_start(monkeypatch)
     monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
     async with restart_hass(0, 0, "5", extra_states=saved_max_soc_pause) as (hass, coord):
         await hass.services.async_call(DOMAIN, "set_hour_action", {
@@ -576,12 +580,17 @@ async def test_recovery_completion_during_a_max_soc_restart_confirms_the_existin
     ("charge", 3000, "97", "92", True), ("pv_charge", -1000, "92", "97", True),
     ("charge", 3000, "97", "96", False), ("pv_charge", -1000, "92", "91", False),
 ])
-@pytest.mark.parametrize("finish_write_at", [None, 11, 35], ids=["individual", "batched", "late_batch"])
+@pytest.mark.parametrize(("interrupt_at", "return_at", "callback_delay", "finish_write_at", "resumes_at"), [
+    (1, 10, 0, None, 40), (1, 10, 0, 11, 40), (1, 10, 0, 35, 40),
+    (29.9, 35, 0, 36, 65), (29.9, 35, 0.15, 36, 65), (30, 35, 0.15, 36, None),
+], ids=["individual", "batched", "late_batch", "prompt_before_deadline", "delayed_before_deadline", "at_deadline"])
 async def test_max_soc_restart_requires_uninterrupted_demand_across_control_ticks(
-    restart_hass, saved_max_soc_pause, monkeypatch, source, watts, target, intermediate, interrupted, finish_write_at,
+    restart_hass, saved_max_soc_pause, monkeypatch, source, watts, target, intermediate, interrupted,
+    interrupt_at, return_at, callback_delay, finish_write_at, resumes_at,
 ):
-    start = now = schedule_test_start()
-    monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
+    monkeypatch.setattr(dt_util, "DEFAULT_TIME_ZONE", ZoneInfo("Asia/Kolkata"))
+    start = now = schedule_test_start(monkeypatch)
+    monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now.astimezone(time_zone) if time_zone else now)
     percent = {"unit_of_measurement": "%"}
     async with restart_hass(0, 0, "5", extra_states=saved_max_soc_pause) as (hass, coord):
         await number(coord, "pv_charge_share").async_set_native_value(50)
@@ -604,7 +613,7 @@ async def test_max_soc_restart_requires_uninterrupted_demand_across_control_tick
         assert hass.states.get(ACTION).state == source
         assert float(hass.states.get(RAM).state) == watts
 
-        readings = ((1, intermediate), (10, target))
+        readings = ((interrupt_at, intermediate), (return_at, target))
         if finish_write_at is None:
             for seconds, value in readings:
                 now = start + timedelta(seconds=seconds)
@@ -612,13 +621,29 @@ async def test_max_soc_restart_requires_uninterrupted_demand_across_control_tick
                 await coord.async_refresh()
                 assert float(hass.states.get(RAM).state) == (0 if interrupted else watts)
         else:
+            received = []
+
+            @callback
+            def receive_reading(event):
+                received.append((event.time_fired, dt_util.now()))
+
+            @callback
+            def emit_reading(event):
+                nonlocal now
+                now = start + timedelta(seconds=event.data["seconds"])
+                # HA records the state change now and dispatches it after this callback returns.
+                hass.states.async_set(GX, event.data["value"], percent)
+                now += timedelta(seconds=callback_delay)
+
+            async_track_state_change_event(hass, GX, receive_reading)
+            hass.bus.async_listen("test_gx_reading", emit_reading)
+
             async def set_number(call):
                 nonlocal now
                 entity_id = call.data["entity_id"]
                 if entity_id == PERMANENT:
                     for seconds, value in readings:
-                        now = start + timedelta(seconds=seconds)
-                        hass.states.async_set(GX, value, percent)
+                        hass.bus.async_fire("test_gx_reading", {"seconds": seconds, "value": value})
                         await asyncio.sleep(0)
                     now = start + timedelta(seconds=finish_write_at)
                 hass.states.async_set(entity_id, str(call.data["value"]))
@@ -627,13 +652,17 @@ async def test_max_soc_restart_requires_uninterrupted_demand_across_control_tick
             hass.states.async_set(PERMANENT, "25")
             await coord.async_refresh()
             assert now == start + timedelta(seconds=finish_write_at)
+            assert received == [
+                (start + timedelta(seconds=seconds), start + timedelta(seconds=seconds + callback_delay))
+                for seconds, _ in readings
+            ]
 
-        first_check = finish_write_at or 10
-        for seconds in (first_check, 39.9, 40):
+        first_check = finish_write_at or return_at
+        for seconds in (first_check, return_at + 29.9, return_at + 30):
             if seconds != first_check:  # Inspect the completed control tick before requesting another one.
                 now = start + timedelta(seconds=seconds)
                 await coord.async_refresh()
-            waiting = interrupted and seconds < 40
+            waiting = interrupted and resumes_at is not None and seconds < resumes_at
             assert hass.states.get(ACTION).state == ("idle" if waiting else source)
             assert float(hass.states.get(RAM).state) == (0 if waiting else watts)
 
@@ -642,7 +671,7 @@ async def test_max_soc_restart_requires_uninterrupted_demand_across_control_tick
 async def test_established_charge_slots_observe_cutoffs_between_control_ticks(
     restart_hass, saved_max_soc_pause, monkeypatch, slot, charging_watts,
 ):
-    start = now = schedule_test_start()
+    start = now = schedule_test_start(monkeypatch)
     monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
     async with restart_hass(0, 0, "5", extra_states=saved_max_soc_pause) as (hass, coord):
         await number(coord, "pv_charge_share").async_set_native_value(50)
@@ -671,7 +700,7 @@ async def test_established_charge_slots_observe_cutoffs_between_control_ticks(
 async def test_live_and_restored_charge_slots_start_immediately_without_a_max_soc_stop(
     restart_hass, plan_read_error, monkeypatch, slot, watts, delayed_read,
 ):
-    now = schedule_test_start()
+    now = schedule_test_start(monkeypatch)
     monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
     states = {"sensor.surplus": ("2000", {"device_class": "power", "unit_of_measurement": "W"})}
     async with restart_hass(
@@ -693,7 +722,7 @@ async def test_live_and_restored_charge_slots_start_immediately_without_a_max_so
 
 @pytest.mark.parametrize("read_fails", [False, True])
 async def test_restored_recovery_preserves_upper_soc_hysteresis(
-    restart_hass, saved_max_soc_pause, plan_read_error, read_fails,
+    restart_hass, saved_max_soc_pause, plan_read_error, read_fails, monkeypatch,
 ):
     if read_fails:
         plan_read_error.set()
@@ -709,7 +738,7 @@ async def test_restored_recovery_preserves_upper_soc_hysteresis(
         assert status.attributes["soc_recovery_target"] == 97
         assert status.attributes["soc_recovery_paused_by_max_soc"] is True
         assert float(hass.states.get(RAM).state) == 0
-        start = schedule_test_start()
+        start = schedule_test_start(monkeypatch)
         with patch.object(dt_util, "now", return_value=start) as now:
             for seconds, soc, paused, action, watts in (
                 (0, "93", True, "idle", 0), (1, "92", False, "idle", 0),
@@ -729,7 +758,7 @@ async def test_restored_recovery_preserves_upper_soc_hysteresis(
 async def test_first_soc_below_restored_max_soc_pause_waits_for_confirmation(
     restart_hass, saved_max_soc_pause, monkeypatch, startup,
 ):
-    initial = schedule_test_start()
+    initial = schedule_test_start(monkeypatch)
     now = initial
     monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
     states = {**saved_max_soc_pause, SOC: ("92", {})}
@@ -775,7 +804,7 @@ async def test_restored_max_soc_pause_confirms_charge_after_startup_inputs_arriv
     restart_hass, saved_max_soc_pause, monkeypatch, missing, ready_at,
 ):
     states = {**saved_max_soc_pause, SOC: ("92", {}), "number.grid_setpoint": ("0", {})}
-    boot = now = schedule_test_start()
+    boot = now = schedule_test_start(monkeypatch)
     monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
     async with restart_hass(
         0, 0, "5", extra_states={**states, **dict.fromkeys(missing, ("unavailable", {}))},
@@ -894,7 +923,7 @@ async def test_shutdown_persists_an_upper_cutoff_seen_between_control_ticks(rest
 async def test_storage_retry_keeps_max_soc_release_and_its_confirmation_back_inside_the_band(
     restart_hass, saved_max_soc_pause, plan_read_error, monkeypatch, mode, retry_at,
 ):
-    boot = now = schedule_test_start()
+    boot = now = schedule_test_start(monkeypatch)
     monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
     plan_read_error.set()
     async with restart_hass(0, 0, "5", extra_states=saved_max_soc_pause) as (hass, coord):
@@ -958,7 +987,7 @@ async def test_storage_retry_honors_max_soc_confirmation_for_a_regular_charge_sl
     restart_hass, plan_read_error, monkeypatch,
 ):
     states = {GX: ("20", {"unit_of_measurement": "%"}), SOC: ("94", {})}
-    boot = now = schedule_test_start()
+    boot = now = schedule_test_start(monkeypatch)
     monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
     async with restart_hass(
         0, 0, "5", pricing={"gx_minimum_soc_entity": GX}, extra_states=states,
@@ -1056,7 +1085,7 @@ async def test_store_read_merges_interleaved_measurements_and_operator_edits(
 async def test_force_charge_confirms_from_latest_release_during_a_stalled_store_retry(
     restart_hass, saved_max_soc_pause, plan_read_error, monkeypatch, peak_soc, restart_at, retry_fails,
 ):
-    start = now = schedule_test_start()
+    start = now = schedule_test_start(monkeypatch)
     monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
     plan_read_error.set()
     async with restart_hass(0, 0, "5", extra_states=saved_max_soc_pause) as (hass, coord):
@@ -1086,7 +1115,7 @@ async def test_force_charge_confirms_from_latest_release_during_a_stalled_store_
 async def test_force_charge_obeys_max_soc_reports_between_control_ticks_during_restore(
     restart_hass, saved_max_soc_pause, plan_read_error, monkeypatch, retry_before_control_tick,
 ):
-    boot = now = schedule_test_start()
+    boot = now = schedule_test_start(monkeypatch)
     monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
     plan_read_error.set()
     async with restart_hass(0, 0, "5", extra_states=saved_max_soc_pause) as (hass, coord):
@@ -1243,7 +1272,7 @@ async def test_recovery_keeps_each_reading_queued_during_a_permanent_setpoint_wr
 
 
 async def test_live_recovery_confirms_release_observed_between_control_ticks(start_hass, monkeypatch):
-    start = now = schedule_test_start()
+    start = now = schedule_test_start(monkeypatch)
     monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
     async with start_hass(
         0, 0, "5", pricing={CONF_GX_MINIMUM_SOC_ENTITY: GX},
@@ -1291,7 +1320,7 @@ async def test_live_recovery_confirms_release_observed_between_control_ticks(sta
 @pytest.mark.parametrize("offset", [2, 4])
 @pytest.mark.parametrize(("slot", "slot_watts"), [("idle", 0), ("discharge", -3000)])
 async def test_sensor_driven_recovery_restart_confirms_after_max_soc(
-    start_hass, offset, slot, slot_watts,
+    start_hass, offset, slot, slot_watts, monkeypatch,
 ):
     async with start_hass(
         0, 0, "5", pricing={"gx_minimum_soc_entity": GX, "soc_recovery_offset": offset},
@@ -1299,7 +1328,7 @@ async def test_sensor_driven_recovery_restart_confirms_after_max_soc(
     ) as (hass, coord):
         hass.states.async_set(SOC, "91")
         await select_mode(hass, "manual")
-        start = schedule_test_start()
+        start = schedule_test_start(monkeypatch)
         await hass.services.async_call("victron_charge_control", "set_hour_action", {
             "hour": start.hour, "action": slot,
         }, blocking=True)
@@ -1321,7 +1350,7 @@ async def test_sensor_driven_recovery_restart_confirms_after_max_soc(
                 assert float(hass.states.get(RAM).state) == watts
 
 
-async def test_recovery_idles_pv_export_while_awaiting_charge_restart(start_hass):
+async def test_recovery_idles_pv_export_while_awaiting_charge_restart(start_hass, monkeypatch):
     async with start_hass(
         0, 0, "5", pricing={
             "gx_minimum_soc_entity": GX, "soc_recovery_offset": 4,
@@ -1335,7 +1364,7 @@ async def test_recovery_idles_pv_export_while_awaiting_charge_restart(start_hass
         hass.states.async_set(SOC, "91")
         await select_mode(hass, "manual")
         await number(coord, "pv_charge_share").async_set_native_value(50)
-        start = schedule_test_start()
+        start = schedule_test_start(monkeypatch)
         with patch.object(dt_util, "now", return_value=start) as now:
             for seconds, soc, action, watts, target in (
                 (0, 91, "charge", 3000, 95),
