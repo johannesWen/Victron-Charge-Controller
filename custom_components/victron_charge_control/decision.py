@@ -32,6 +32,16 @@ class SocHysteresisState:
     discharge_solar_only: bool
 
 
+def charge_block_transition(soc: float | None, max_soc: float, hysteresis: float) -> bool | None:
+    """Return a definitive Max SOC stop or release. Inside the band, retain the latch."""
+    if soc is not None:
+        if soc >= max_soc:
+            return True
+        if soc < max_soc - hysteresis:
+            return False
+    return None
+
+
 def update_soc_hysteresis(
     soc: float,
     *,
@@ -50,12 +60,8 @@ def update_soc_hysteresis(
     strictly above the upper threshold. The lower cutoff takes priority
     when hysteresis is zero. Flags retain their values between thresholds.
     """
-    if soc >= max_soc:
-        charge_blocked = True
-    elif soc < max_soc - hysteresis:
-        charge_blocked = False
-    else:
-        charge_blocked = state.charge_blocked_by_soc
+    crossing = charge_block_transition(soc, max_soc, hysteresis)
+    charge_blocked = state.charge_blocked_by_soc if crossing is None else crossing
 
     stop_soc = max(0.0, min_soc - hysteresis) if has_solar_surplus else min_soc
     if soc <= stop_soc:
@@ -93,6 +99,16 @@ class ActionDemand:
     has_solar_surplus: bool
     recovery_target: float | None = None
     recovery_allowed: bool = False
+    recovery_paused: bool = False
+
+    @property
+    def charging_action(self) -> str | None:
+        """Charge requested by these controls before applying the upper SOC latch."""
+        if self.recovery_target is not None:
+            return ACTION_CHARGE
+        if self.pv_charge and not self.recovery_paused:
+            return ACTION_PV_CHARGE
+        return ACTION_CHARGE if self.charge else None
 
     def evaluate(
         self, soc: float | None, previous: SocHysteresisState,
@@ -104,13 +120,12 @@ class ActionDemand:
             soc, max_soc=self.max_soc, min_soc=self.min_soc, hysteresis=self.hysteresis,
             has_solar_surplus=self.has_solar_surplus, state=previous,
         )
+        charging = self.charging_action
+        if charging is not None and not latches.charge_blocked_by_soc:
+            return charging, latches
         if self.recovery_target is not None:
-            return (ACTION_IDLE if latches.charge_blocked_by_soc else ACTION_CHARGE), latches
-        if self.pv_charge and not latches.charge_blocked_by_soc:
-            return ACTION_PV_CHARGE, latches
-        if self.charge and not latches.charge_blocked_by_soc:
-            return ACTION_CHARGE, latches
-        if self.discharge and not latches.discharge_blocked_by_soc:
+            return ACTION_IDLE, latches
+        if self.discharge and not self.recovery_paused and not latches.discharge_blocked_by_soc:
             return ACTION_DISCHARGE, latches
         return ACTION_IDLE, latches
 

@@ -715,6 +715,7 @@ class TestVictronCCSwitch:
         entry = MockConfigEntry()
         desc = SWITCHES[0]  # charge_allowed
         switch = VictronCCSwitch(coordinator, entry, desc)
+        await coordinator._async_load_schedule()
         coordinator.charge_allowed = True
         coordinator.async_request_refresh = AsyncMock()
         switch.async_write_ha_state = MagicMock()

@@ -199,7 +199,9 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
         if key in ("charge_allowed", "discharge_allowed"):
             # Publish the permission even if the refresh has to wait on a device.
             self.async_write_ha_state()
-            await self.coordinator.async_request_refresh()
+            await self.coordinator.async_refresh_operator_control(
+                cancel_recovery=key == "charge_allowed" and not enabled,
+            )
             return
         if key == "relative_auto_mode" and self.coordinator.control_mode == MODE_AUTO:
             self.coordinator.calculate_auto_schedule()

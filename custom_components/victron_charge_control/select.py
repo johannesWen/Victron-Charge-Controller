@@ -10,7 +10,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CONTROL_MODES, DOMAIN, MODE_AUTO, MODE_OFF
+from .const import CONTROL_MODES, DOMAIN, MODE_AUTO, MODE_FORCE_DISCHARGE, MODE_OFF
 from .coordinator import VictronChargeControlCoordinator
 
 
@@ -59,7 +59,9 @@ class ControlModeSelect(CoordinatorEntity[VictronChargeControlCoordinator], Sele
         # Recalculate schedule when switching to auto
         if changed and option == MODE_AUTO:
             self.coordinator.calculate_auto_schedule()
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_refresh_operator_control(
+            cancel_recovery=option in (MODE_OFF, MODE_FORCE_DISCHARGE),
+        )
         self.async_write_ha_state()
 
     async def async_added_to_hass(self) -> None:
