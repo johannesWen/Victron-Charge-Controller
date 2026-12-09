@@ -244,6 +244,10 @@ class _SocObservations:
             and (now - self.released_at).total_seconds() < confirm_seconds
         )
 
+    def charge_request_changed(self, now: datetime, confirm_seconds: float) -> None:
+        if self.recently_released(now, confirm_seconds):
+            self.awaiting_restart = True
+
     def observe(
         self, *, intent: bool | None, charge_block: bool | None, ordinary: str | None,
         recovering: str | None, now: datetime,
@@ -2502,7 +2506,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             observed.awaiting_restart = stored.max_soc_stop is not None
         candidate = observed.candidate(stored.active)
         restored_request = candidate is not None and candidate != before_plan
-        self._apply_charge_confirmation(observed, candidate, request_changed=restored_request)
+        if restored_request:
+            observed.charge_request_changed(dt_util.now(), self.action_confirm_seconds)
+        self._apply_charge_confirmation(observed, candidate)
         if observed.awaiting_restart and not self._charge_blocked_by_soc and observed.released_at is None:
             observed.released_at = candidate.since if candidate is not None else dt_util.now()
         # The stored initial intent is now known. Both histories continue from this candidate.
@@ -2549,17 +2555,20 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             recovering=recovering.charging_action if soc is not None else None,
             now=now,
         )
+        # A request can end and return before the next control tick publishes an action.
+        candidate = observed.without_recovery
+        if self._last_published_action in _CHARGING_ACTIONS and (
+            candidate is None or candidate.action != self._last_published_action
+        ):
+            observed.charge_request_changed(now, self.action_confirm_seconds)
         if observed.charge_blocked is not False:
             observed.controls_before_release = ordinary
         return observed
 
     def _apply_charge_confirmation(
-        self, observed: _SocObservations, candidate: _ChargeCandidate | None, *, request_changed: bool,
+        self, observed: _SocObservations, candidate: _ChargeCandidate | None,
     ) -> None:
         """Replace an interrupted charge or pending timer with its latest eligible interval."""
-        if request_changed and observed.recently_released(dt_util.now(), self.action_confirm_seconds):
-            # Confirmation of the previous source cannot authorize this request.
-            observed.awaiting_restart = True
         if not observed.awaiting_restart:
             return
         if (
@@ -2647,12 +2656,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if observed.charge_blocked is not None:
             starting_latches = replace(previous, charge_blocked_by_soc=observed.charge_blocked)
         if publish:
-            candidate = observed.without_recovery
-            source_changed = (
-                candidate is not None and self._last_published_action in _CHARGING_ACTIONS
-                and candidate.action != self._last_published_action
-            )
-            self._apply_charge_confirmation(observed, candidate, request_changed=source_changed)
+            self._apply_charge_confirmation(observed, observed.without_recovery)
         action, latches = demand.evaluate(soc, starting_latches)
         self._charge_blocked_by_soc = latches.charge_blocked_by_soc
         self._discharge_blocked_by_soc = latches.discharge_blocked_by_soc

@@ -572,6 +572,72 @@ async def test_recovery_completion_during_a_max_soc_restart_confirms_the_existin
             assert float(hass.states.get(RAM).state) == watts
 
 
+@pytest.mark.parametrize(("source", "watts", "target", "intermediate", "interrupted"), [
+    ("charge", 3000, "97", "92", True), ("pv_charge", -1000, "92", "97", True),
+    ("charge", 3000, "97", "96", False), ("pv_charge", -1000, "92", "91", False),
+])
+@pytest.mark.parametrize("finish_write_at", [None, 11, 35], ids=["individual", "batched", "late_batch"])
+async def test_max_soc_restart_requires_uninterrupted_demand_across_control_ticks(
+    restart_hass, saved_max_soc_pause, monkeypatch, source, watts, target, intermediate, interrupted, finish_write_at,
+):
+    start = now = schedule_test_start()
+    monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
+    percent = {"unit_of_measurement": "%"}
+    async with restart_hass(0, 0, "5", extra_states=saved_max_soc_pause) as (hass, coord):
+        await number(coord, "pv_charge_share").async_set_native_value(50)
+        pv_slot = {"hour": now.hour, "action": "pv_charge"}
+        if source == "charge":
+            await hass.services.async_call(DOMAIN, "set_hour_action", pv_slot, blocking=True)
+        hass.states.async_set(GX, target, percent)
+        hass.states.async_set(SOC, "92")
+        await coord.async_refresh()
+        assert float(hass.states.get(RAM).state) == 0
+
+        now = start + timedelta(seconds=0.5)
+        if source == "charge":
+            await select_mode(hass, "force_charge")
+            await coord.async_refresh()
+            await select_mode(hass, "manual")
+        else:
+            await hass.services.async_call(DOMAIN, "set_hour_action", pv_slot, blocking=True)
+        await coord.async_refresh()
+        assert hass.states.get(ACTION).state == source
+        assert float(hass.states.get(RAM).state) == watts
+
+        readings = ((1, intermediate), (10, target))
+        if finish_write_at is None:
+            for seconds, value in readings:
+                now = start + timedelta(seconds=seconds)
+                hass.states.async_set(GX, value, percent)
+                await coord.async_refresh()
+                assert float(hass.states.get(RAM).state) == (0 if interrupted else watts)
+        else:
+            async def set_number(call):
+                nonlocal now
+                entity_id = call.data["entity_id"]
+                if entity_id == PERMANENT:
+                    for seconds, value in readings:
+                        now = start + timedelta(seconds=seconds)
+                        hass.states.async_set(GX, value, percent)
+                        await asyncio.sleep(0)
+                    now = start + timedelta(seconds=finish_write_at)
+                hass.states.async_set(entity_id, str(call.data["value"]))
+
+            hass.services.async_register("number", "set_value", set_number)
+            hass.states.async_set(PERMANENT, "25")
+            await coord.async_refresh()
+            assert now == start + timedelta(seconds=finish_write_at)
+
+        first_check = finish_write_at or 10
+        for seconds in (first_check, 39.9, 40):
+            if seconds != first_check:  # Inspect the completed control tick before requesting another one.
+                now = start + timedelta(seconds=seconds)
+                await coord.async_refresh()
+            waiting = interrupted and seconds < 40
+            assert hass.states.get(ACTION).state == ("idle" if waiting else source)
+            assert float(hass.states.get(RAM).state) == (0 if waiting else watts)
+
+
 @pytest.mark.parametrize(("slot", "charging_watts"), [("charge", 3000), ("pv_charge", -1000)])
 async def test_established_charge_slots_observe_cutoffs_between_control_ticks(
     restart_hass, saved_max_soc_pause, monkeypatch, slot, charging_watts,
