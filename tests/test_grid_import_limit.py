@@ -152,6 +152,23 @@ async def test_stale_grid_pauses_and_identical_meter_report_resumes(feedback, li
     assert float(states[RAM].state) == 4000
 
 
+async def test_unknown_load_stays_paused_when_meter_returns_at_the_ceiling(feedback, limiter):
+    coord, _, clock, report, states, _ = feedback
+    coord.idle_setpoint = 25
+    coord.max_grid_setpoint = 5000
+    coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == 3000
+    await limiter.async_turn_on()
+    assert limiter.extra_state_attributes["limit_status"] == "grid_meter_unavailable"
+    await clock.advance(1)
+    report("5000", source=GRID)
+    await clock.drain()
+    assert limiter.extra_state_attributes["limit_status"] == "import_limit_reached"
+    assert coord.data.desired_action == "idle"
+    assert float(states[RAM].state) == coord.idle_setpoint
+
+
 @pytest.mark.parametrize("mode", [MODE_FORCE_CHARGE, MODE_MANUAL, MODE_AUTO])
 async def test_charging_tracks_battery_then_limits_from_grid_alone(feedback, limiter, mode):
     coord, battery_switch, clock, report, states, _ = feedback

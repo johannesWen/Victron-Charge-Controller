@@ -66,5 +66,5 @@ The switch exposes the current meter reading in `grid_power_w` and the estimated
 | `disabled` / `inactive` | The switch is off, or there is no eligible grid charge. |
 | `active` / `limited` | The estimate allows full or partial Charge Power. Actual battery power can differ, including during a ramp. |
 | `battery_contribution_unknown` | The meter cannot identify a single charging allowance. The controller applies any available site-load bounds and leaves `estimated_charge_w` empty. |
-| `import_limit_reached` | Estimated site demand consumes the allowance, or import is above the ceiling with no reliable site load estimate. Desired Action shows Idle and the controller requests the configured Idle Setpoint within the active limits. |
+| `import_limit_reached` | Estimated site demand consumes the allowance, or the meter shows import above the ceiling with no reliable site load estimate. A returning reading at the ceiling keeps an existing pause in this case. Desired Action shows Idle and the controller requests the configured Idle Setpoint within the active limits. |
 | `grid_meter_unavailable` | The reading is missing, invalid or more than 120 seconds old. Desired Action shows Idle and the controller requests the configured Idle Setpoint within the active limits. Charging resumes when a usable reading returns. |

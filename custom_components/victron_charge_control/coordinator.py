@@ -1059,10 +1059,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             grid_w, battery_w = pair
             self._site_load = _SiteLoad.estimated(grid_w - battery_w)
         ceiling = self.max_grid_setpoint
+        was_paused = self._grid_charge_paused or self._grid_headroom_pause_at is not None
         site = self._site_load
         if site is None:
-            # An unknown battery contribution cannot justify holding a charge over the ceiling.
-            if report.watts > ceiling and self._grid_headroom_pause_at is None:
+            # At the ceiling, a returning meter alone cannot establish headroom.
+            no_headroom = report.watts > ceiling or (was_paused and report.watts == ceiling)
+            if no_headroom and self._grid_headroom_pause_at is None:
                 self._grid_headroom_pause_at = dt_util.utcnow()
             if self._grid_headroom_pause_at is not None:
                 self.estimated_charge_w = 0.0
@@ -1073,7 +1075,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         headroom = ceiling - site.watts.low
         if site.battery is not None:
             self.estimated_site_load_range_w = (site.watts.low, site.watts.high)
-            if self._grid_headroom_pause_at is not None and site.watts.high >= ceiling:
+            if was_paused and site.watts.high >= ceiling:
                 # Falling import during the idle transition can be the inverter response alone.
                 headroom = 0.0
             elif headroom > 0 and (
@@ -3475,7 +3477,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         safety_idle = self.control_mode == MODE_OFF or self._get_battery_soc() is None
         if safety_idle:
             action, setpoint = ACTION_IDLE, idle_fallback
-        active = self.control_mode != MODE_OFF and (
+        active = not safety_idle and (
             action != ACTION_IDLE or setpoint != self.idle_setpoint
         )
         active_deferred = active and not fallback_ready
