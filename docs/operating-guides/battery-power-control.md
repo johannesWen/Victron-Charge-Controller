@@ -13,14 +13,14 @@ During regular Charge and full Discharge, including Force Charge and Force Disch
 Charge Power and Discharge Power become desired battery watts while feedback is active.
 Feedback does not apply to PV Charge, solar-only discharge at Min SOC, Idle, or Off.
 
-## Force modes with a grid meter
+## Paired grid and battery feedback
 
 Select **Grid power sensor** during setup, Configure or Reconfigure. Choose a separate meter that measures
 net active power at the grid connection across the same phases as the controlled grid setpoint.
 The meter must report W or kW, with **positive power for grid import and negative power for export**.
 A household load meter, an energy counter and the requested grid setpoint measure different quantities.
 
-During Force Charge and full Force Discharge the controller uses this calculation.
+Force Charge and full Force Discharge use the following calculation. With **Measured Grid Import Limit** enabled, scheduled charging and SOC recovery use it too, up to **Max Grid Setpoint**.
 
 `grid target = measured grid watts + desired signed battery watts − measured battery watts`
 
@@ -30,12 +30,9 @@ battery power stays at 100 W, it requests 3,500 W. A battery with limited charge
 continue to miss the target. For discharge, a −2,000 W target, 400 W of grid import and −100 W
 of battery power give a −1,500 W grid request.
 
-## Scheduled actions and installations without a grid meter
+## Battery-only feedback
 
-Scheduled Charge and full Discharge use battery-only feedback. Clearing the grid sensor field
-in Configure or Reconfigure also restores battery-only feedback for the Force modes.
-
-When **Measured Grid Import Limit** is enabled, scheduled Charge uses the grid meter and battery feedback shows `inactive`. Force Charge can still use a settled pair of reports, and a newer grid reading updates the charging allowance while the controller waits for the battery. See [Measured grid import limit](../reference/grid-setpoints.md#measured-grid-import-limit).
+With **Measured Grid Import Limit** off, scheduled charging and SOC recovery use battery-only feedback. Scheduled full Discharge also uses battery-only feedback. Clearing the grid sensor field in Configure or Reconfigure restores battery-only feedback for the Force modes.
 
 `grid target = applied grid watts + desired signed battery watts − measured battery watts`
 
@@ -58,10 +55,9 @@ write. Repeating a RAM command at the same setpoint leaves the settling interval
 Home Assistant’s `last_reported` timestamp advances even when a meter reports the same value again.
 
 In paired mode the grid and battery report timestamps must be at most 12 seconds apart.
-Either meter can report first. While the timestamps are within this window, the controller
-holds the last fresh correction until both meters have reported again.
-Stale, invalid or mismatched readings clear the correction. The controller applies the normal
-grid target, including solar and Grid Consumer adjustments, until a fresh settled pair arrives.
+Either meter can report first. With **Measured Grid Import Limit** enabled during charging, a new grid reading updates the allowance immediately. If the battery report is delayed, invalid or stale, the grid meter continues to limit charging until a fresh, settled pair arrives. Loss of the grid reading pauses grid charging. See [Measured grid import limit](../reference/grid-setpoints.md#measured-grid-import-limit).
+
+With measured limiting off, paired feedback holds its last fresh correction while waiting for the second meter within the pairing window. Stale, invalid or mismatched readings restore the normal grid target, including solar and Grid Consumer adjustments.
 The switch tooltip shows the current status. You can turn the switch off during a sensor outage.
 
 Use a sensor that reports current battery power promptly. The freshness check detects missing

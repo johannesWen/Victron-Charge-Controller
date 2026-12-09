@@ -788,7 +788,10 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     @grid_import_limit_enabled.setter
     def grid_import_limit_enabled(self, enabled: bool) -> None:
         if self._grid_import_limit_enabled != enabled:
+            previous_source = self.feedback_source
             self._grid_import_limit_enabled = enabled
+            if self.feedback_source != previous_source:
+                self._reset_battery_feedback()
             report = self._site_grid_report
             if (
                 self._site_load is None or report is None
@@ -977,7 +980,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     @property
     def _current_grid_pair(self) -> tuple[float, float] | None:
-        """Only apply a Force Charge correction paired with the current grid sample."""
+        """Only apply a charging correction paired with the current grid sample."""
         if (
             self._battery_feedback is not None and self._site_grid_report is not None
             and self._site_grid_report == self._power_report(self._grid_power_entity)
@@ -1034,7 +1037,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if self._battery_action is None:
             return None
         if self._grid_power_entity and (
-            (self.control_mode == MODE_FORCE_CHARGE and self._battery_action == ACTION_CHARGE)
+            (self._battery_action == ACTION_CHARGE and (
+                self.grid_import_limit_enabled or self.control_mode == MODE_FORCE_CHARGE
+            ))
             or (self.control_mode == MODE_FORCE_DISCHARGE and self._battery_action == ACTION_DISCHARGE)
         ):
             return "grid_and_battery"
@@ -1065,9 +1070,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     def _sample_battery_feedback(self, action: str) -> None:
         eligible = self.battery_power_control_enabled and self.control_mode != MODE_OFF and (
-            (action == ACTION_CHARGE and (
-                not self.grid_import_limit_enabled or self.control_mode == MODE_FORCE_CHARGE
-            ))
+            action == ACTION_CHARGE
             or (action == ACTION_DISCHARGE and not self._discharge_solar_only)
         )
         context = action if eligible else None

@@ -150,9 +150,13 @@ async def test_stale_grid_pauses_and_identical_meter_report_resumes(feedback, li
     assert float(states[RAM].state) == 4000
 
 
-async def test_existing_force_feedback_and_grid_only_reductions(feedback, limiter):
+@pytest.mark.parametrize("mode", [MODE_FORCE_CHARGE, MODE_MANUAL, MODE_AUTO])
+async def test_charging_tracks_battery_then_limits_from_grid_alone(feedback, limiter, mode):
     coord, battery_switch, clock, report, states, _ = feedback
+    coord.control_mode = mode
     coord.max_grid_setpoint = 5000
+    if mode != MODE_FORCE_CHARGE:
+        coord.set_charge_hours([utc_slot("2026-11-03", 12)])
     coord.update_entity_references({
         **MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID, CONF_BATTERY_POWER_ENTITY: BATTERY,
     })
@@ -165,6 +169,7 @@ async def test_existing_force_feedback_and_grid_only_reductions(feedback, limite
     await clock.drain()
     # 1.5 kW measured net load plus 3 kW desired battery charging.
     assert float(states[RAM].state) == 4500
+    assert battery_switch.extra_state_attributes["feedback_source"] == "grid_and_battery"
     assert battery_switch.extra_state_attributes["feedback_status"] == "active"
     await clock.advance(1)
     report("6500", source=GRID)
@@ -173,6 +178,13 @@ async def test_existing_force_feedback_and_grid_only_reductions(feedback, limite
     # This range allows anything from zero to 1.5 kW of charge at the ceiling.
     assert limiter.extra_state_attributes["estimated_site_load_range_w"] == (3500, 6000)
     assert float(states[RAM].state) == 5000
+    assert battery_switch.extra_state_attributes["feedback_status"] == "waiting"
+    # This battery reading follows the changed 5 kW write, but the grid report preceded it.
+    await clock.advance(5)
+    report("3000", source=BATTERY)
+    await clock.drain()
+    assert float(states[RAM].state) == 5000
+    assert battery_switch.extra_state_attributes["feedback_status"] == "fallback"
     report("unavailable", source=BATTERY)
     await clock.drain()
     assert limiter.extra_state_attributes["estimated_charge_w"] is None
@@ -183,10 +195,52 @@ async def test_existing_force_feedback_and_grid_only_reductions(feedback, limite
     await clock.drain()
     assert float(states[RAM].state) == 5000
     assert limiter.extra_state_attributes["estimated_charge_w"] == 500
+    assert battery_switch.extra_state_attributes["feedback_status"] == "active"
     assert limiter.extra_state_attributes["estimated_site_load_range_w"] is None
 
+    # Another 600 W of site demand exhausts the last 500 W of charge allowance.
+    await clock.advance(1)
+    report("5600", source=GRID)
+    await clock.drain()
+    assert limiter.extra_state_attributes["estimated_charge_w"] == 0
+    assert coord.data.desired_action == "idle"
+    assert float(states[RAM].state) == 5000
+    assert battery_switch.extra_state_attributes["feedback_status"] == "waiting"
 
-async def test_scheduled_limit_works_independently_of_battery_feedback(feedback, limiter):
+
+async def test_stale_battery_leaves_meter_limiting_until_the_grid_report_expires(feedback, limiter):
+    coord, battery_switch, clock, report, states, _ = feedback
+    coord.control_mode = MODE_MANUAL
+    coord.set_charge_hours([utc_slot("2026-11-03", 12)])
+    coord.max_grid_setpoint = 5000
+    coord.update_entity_references({
+        **MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID, CONF_BATTERY_POWER_ENTITY: BATTERY,
+    })
+    report("2000", source=GRID)
+    await limiter.async_turn_on()
+    await battery_switch.async_turn_on()
+    await clock.advance(5)
+    report("3500", source=BATTERY)
+    await clock.drain()
+    await clock.advance(1)
+    report("5000", source=GRID)
+    await clock.drain()
+
+    await clock.advance(119)
+    assert float(states[RAM].state) == 4500
+    assert battery_switch.extra_state_attributes["feedback_status"] == "active"
+    await clock.advance(0.001)
+    await coord.async_request_refresh()
+    assert battery_switch.extra_state_attributes["feedback_status"] == "fallback"
+    assert coord.data.desired_action == "charge"
+    assert float(states[RAM].state) == 4500
+    await clock.advance(1)
+    await coord.async_request_refresh()
+    assert limiter.extra_state_attributes["limit_status"] == "grid_meter_unavailable"
+    assert float(states[RAM].state) == coord.idle_setpoint
+
+
+async def test_scheduled_charge_switches_between_paired_and_battery_only_feedback(feedback, limiter):
     coord, battery_switch, clock, report, states, _ = feedback
     coord.control_mode = MODE_MANUAL
     coord.set_charge_hours([utc_slot("2026-11-03", 12)])
@@ -199,14 +253,30 @@ async def test_scheduled_limit_works_independently_of_battery_feedback(feedback,
     await battery_switch.async_turn_on()
     await clock.drain()
     assert float(states[RAM].state) == 3100
-    assert battery_switch.extra_state_attributes["feedback_status"] == "inactive"
+    assert battery_switch.extra_state_attributes["feedback_status"] == "waiting"
+    await clock.advance(5)
+    report("1500", source=GRID)
+    report("500", source=BATTERY)
+    await clock.drain()
+    assert float(states[RAM].state) == 4000
     await limiter.async_turn_off()
     assert float(states[RAM].state) == 3000
+    assert battery_switch.extra_state_attributes["feedback_source"] == "battery_only"
     assert battery_switch.extra_state_attributes["feedback_status"] == "waiting"
     await clock.advance(5)
     report("1000", source=BATTERY)
     await coord.async_request_refresh()
     assert float(states[RAM].state) == 5000
+
+    await limiter.async_turn_on()
+    assert battery_switch.extra_state_attributes["feedback_source"] == "grid_and_battery"
+    assert battery_switch.extra_state_attributes["feedback_status"] == "waiting"
+    await clock.advance(5)
+    report("2000", source=GRID)
+    report("500", source=BATTERY)
+    await clock.drain()
+    assert float(states[RAM].state) == 4500
+    assert battery_switch.extra_state_attributes["feedback_status"] == "active"
 
 
 async def test_disable_within_deadband_restores_legacy_target(feedback, limiter):
