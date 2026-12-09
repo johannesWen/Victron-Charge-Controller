@@ -528,6 +528,18 @@ async def test_meter_pauses_recovery_without_losing_live_target_or_charge_permis
             assert hass.states.get(meter).attributes["limit_status"] == reason
             assert float(hass.states.get(RAM).state) == watts
 
+        hass.states.async_set(SOC, "19")
+        # Net export beyond the fallback's settling range establishes new headroom.
+        hass.states.async_set(grid, "-6000", {"unit_of_measurement": "W", "device_class": "power"})
+        await coord.async_refresh()
+        assert hass.states.get(ACTION).state == "charge"
+        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 20
+        assert 0 < float(hass.states.get(RAM).state) <= 5000
+
+        hass.states.async_set(grid, "unavailable", {"unit_of_measurement": "W", "device_class": "power"})
+        await coord.async_refresh()
+        assert hass.states.get(ACTION).state == "idle"
+
         await hass.services.async_call("switch", "turn_off", {
             "entity_id": "switch.victron_charge_control_charge_allowed",
         }, blocking=True)
