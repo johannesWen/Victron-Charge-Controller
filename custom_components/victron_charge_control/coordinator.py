@@ -2864,6 +2864,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             charge_power=charge_power,
         )
         if applied is not None:
+            # A deadband skip leaves the settled RAM baseline usable for the next pair.
+            if battery_generation == self._battery_generation and self._battery_feedback is not None:
+                self._battery_target = target_setpoint
             # Even a timed-out command may have reached the device. Only feedback
             # reported after its completion can resolve that uncertainty.
             self._ram_report_at_write = self._last_reported(battery_entity)
@@ -3364,8 +3367,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             setpoint = self._compute_setpoint(
                 action, is_reduced=is_reduced, calculation=calculation, settings=settings,
             )
-            if self._battery_feedback is not None:
-                self._battery_target = setpoint
             previous = self._last_setpoint_settings
             if previous_action != action:
                 self._setpoint_write_pending = True

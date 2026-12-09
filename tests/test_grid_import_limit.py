@@ -9,7 +9,7 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from custom_components.victron_charge_control.const import (
-    CONF_BATTERY_POWER_ENTITY, CONF_GRID_POWER_ENTITY, MODE_AUTO, MODE_FORCE_CHARGE,
+    CONF_GRID_POWER_ENTITY, MODE_AUTO, MODE_FORCE_CHARGE,
     MODE_FORCE_DISCHARGE, MODE_MANUAL, MODE_OFF,
 )
 from custom_components.victron_charge_control.coordinator import VictronChargeControlCoordinator
@@ -18,8 +18,7 @@ from custom_components.victron_charge_control.switch import SWITCHES, VictronCCS
 from .conftest import MOCK_CONFIG_DATA, MockConfigEntry, MockState
 from .slots import utc_slot
 from .test_battery_feedback import BATTERY, RAM, simulated_power_control
-
-GRID = "sensor.site_grid"
+from .test_grid_power_feedback import GRID, METER_CONFIG
 
 
 @pytest.fixture
@@ -157,9 +156,7 @@ async def test_charging_tracks_battery_then_limits_from_grid_alone(feedback, lim
     coord.max_grid_setpoint = 5000
     if mode != MODE_FORCE_CHARGE:
         coord.set_charge_hours([utc_slot("2026-11-03", 12)])
-    coord.update_entity_references({
-        **MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID, CONF_BATTERY_POWER_ENTITY: BATTERY,
-    })
+    coord.update_entity_references(METER_CONFIG)
     report("1000", source=GRID)
     await limiter.async_turn_on()
     await battery_switch.async_turn_on()
@@ -208,14 +205,60 @@ async def test_charging_tracks_battery_then_limits_from_grid_alone(feedback, lim
     assert battery_switch.extra_state_attributes["feedback_status"] == "waiting"
 
 
+@pytest.fixture
+async def paired_scheduled_charge(feedback, limiter):
+    coord, battery_switch, clock, report, states, _ = feedback
+    coord.control_mode = MODE_MANUAL
+    coord.set_charge_hours([utc_slot("2026-11-03", 12)])
+    coord.max_grid_setpoint = 5000
+    coord.idle_setpoint = 25
+    coord.setpoint_deadband = 100
+    coord.update_entity_references(METER_CONFIG)
+    report("1000", source=GRID)
+    await limiter.async_turn_on()
+    await battery_switch.async_turn_on()
+    await clock.advance(5)
+    report("4500", source=GRID)
+    report("3000", source=BATTERY)
+    await clock.drain()
+    assert float(states[RAM].state) == 4500
+    assert battery_switch.extra_state_attributes["feedback_source"] == "grid_and_battery"
+    assert battery_switch.extra_state_attributes["feedback_status"] == "active"
+    return feedback
+
+
+async def test_scheduled_charge_accepts_pair_after_meter_adjustment_within_deadband(paired_scheduled_charge):
+    coord, battery_switch, clock, report, states, _ = paired_scheduled_charge
+
+    await clock.advance(6)
+    report("4550", source=GRID)
+    await clock.drain()
+    assert coord.data.target_setpoint == 4550
+    assert float(states[RAM].state) == 4500
+    await clock.advance(2)
+    report("1000", source=BATTERY)
+    await clock.drain()
+    assert float(states[RAM].state) == 5000
+    assert battery_switch.extra_state_attributes["feedback_status"] == "active"
+
+
+async def test_grid_outage_pauses_active_paired_scheduled_charge(paired_scheduled_charge, limiter):
+    coord, battery_switch, clock, report, states, _ = paired_scheduled_charge
+    await clock.advance(1)
+    report("unavailable", source=GRID)
+    await clock.drain()
+    assert battery_switch.extra_state_attributes["power_w"] == 3000
+    assert limiter.extra_state_attributes["limit_status"] == "grid_meter_unavailable"
+    assert coord.data.desired_action == "idle"
+    assert float(states[RAM].state) == 25
+
+
 async def test_stale_battery_leaves_meter_limiting_until_the_grid_report_expires(feedback, limiter):
     coord, battery_switch, clock, report, states, _ = feedback
     coord.control_mode = MODE_MANUAL
     coord.set_charge_hours([utc_slot("2026-11-03", 12)])
     coord.max_grid_setpoint = 5000
-    coord.update_entity_references({
-        **MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID, CONF_BATTERY_POWER_ENTITY: BATTERY,
-    })
+    coord.update_entity_references(METER_CONFIG)
     report("2000", source=GRID)
     await limiter.async_turn_on()
     await battery_switch.async_turn_on()
@@ -244,9 +287,7 @@ async def test_scheduled_charge_switches_between_paired_and_battery_only_feedbac
     coord, battery_switch, clock, report, states, _ = feedback
     coord.control_mode = MODE_MANUAL
     coord.set_charge_hours([utc_slot("2026-11-03", 12)])
-    coord.update_entity_references({
-        **MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID, CONF_BATTERY_POWER_ENTITY: BATTERY,
-    })
+    coord.update_entity_references(METER_CONFIG)
     coord.setpoint_deadband = 2000
     report("100", source=GRID)
     await limiter.async_turn_on()
@@ -359,9 +400,7 @@ async def test_toggling_limit_during_force_discharge_preserves_feedback(feedback
     coord, battery_switch, clock, report, states, _ = feedback
     coord.control_mode = MODE_FORCE_DISCHARGE
     coord.discharge_power = 2000
-    coord.update_entity_references({
-        **MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID, CONF_BATTERY_POWER_ENTITY: BATTERY,
-    })
+    coord.update_entity_references(METER_CONFIG)
     report("400", source=GRID)
     await battery_switch.async_turn_on()
     await clock.advance(5)
@@ -499,9 +538,7 @@ async def test_safe_meter_fluctuation_respects_deadband_until_ram_refresh(feedba
     coord, battery_switch, clock, report, states, _ = feedback
     coord.setpoint_deadband = 500
     coord.max_grid_setpoint = 5000
-    config = {**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID}
-    if with_battery:
-        config[CONF_BATTERY_POWER_ENTITY] = BATTERY
+    config = METER_CONFIG if with_battery else {**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID}
     coord.update_entity_references(config)
     report("1000", source=GRID)
     await limiter.async_turn_on()
