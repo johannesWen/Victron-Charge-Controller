@@ -1564,3 +1564,38 @@ async def test_meter_pauses_recovery_without_losing_live_target_or_charge_permis
         assert hass.states.get(ACTION).attributes["soc_recovery_target"] is None
         assert hass.states.get(meter).attributes["limit_status"] == "inactive"
         assert float(hass.states.get(RAM).state) == 0
+
+
+@pytest.mark.parametrize("battery_first", [False, True], ids=["grid-first", "battery-first"])
+@pytest.mark.parametrize("separation,expected,status", [(12, 4500, "active"), (12.001, 5000, "fallback")])
+async def test_recovery_uses_a_settled_pair_within_twelve_seconds(
+    start_hass, monkeypatch, battery_first, separation, expected, status,
+):
+    grid, battery = "sensor.site_grid", "sensor.battery_power"
+    feedback = "switch.victron_charge_control_battery_power_control"
+    power = {"unit_of_measurement": "W", "device_class": "power"}
+    now = dt_util.utcnow()
+    monkeypatch.setattr(dt_util, "utcnow", lambda: now)
+    monkeypatch.setattr("homeassistant.core.time", Mock(wraps=time, time=lambda: now.timestamp()))
+    async with start_hass(
+        0, 0, "5", pricing={"gx_minimum_soc_entity": GX, "grid_power_entity": grid, "battery_power_entity": battery},
+        extra_states={GX: ("20", {"unit_of_measurement": "%"}), grid: ("2000", power), battery: ("0", power)},
+    ) as (hass, coord):
+        await number(coord, "max_grid_setpoint").async_set_native_value(5000)
+        for switch in ("switch.victron_charge_control_measured_grid_import_limit", feedback):
+            await hass.services.async_call("switch", "turn_on", {"entity_id": switch}, blocking=True)
+        await select_mode(hass, "manual")
+        hass.states.async_set(SOC, "18")
+        await coord.async_refresh()
+        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 20
+        assert float(hass.states.get(RAM).state) == 5000
+
+        readings = [(grid, "5000"), (battery, "3500")]
+        if battery_first:
+            readings.reverse()
+        for delay, (entity, value) in zip((5, separation), readings, strict=True):
+            now += timedelta(seconds=delay)
+            hass.states.async_set(entity, value, power)
+            await coord.async_refresh()
+        assert hass.states.get(feedback).attributes["feedback_status"] == status
+        assert float(hass.states.get(RAM).state) == expected

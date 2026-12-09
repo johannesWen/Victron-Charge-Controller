@@ -409,6 +409,27 @@ for (const [status, message] of [
   assert.ok(card._renderBatteryPowerControl().includes(message));
 });
 
+for (const [limitStatus, message] of [
+  ['active', 'The grid meter continues to limit charging.'],
+  ['limited', 'The grid meter continues to limit charging.'],
+  ['battery_contribution_unknown', 'The grid meter continues to limit charging.'],
+  ['import_limit_reached', 'Grid charging is paused at the import limit.'],
+  ['grid_meter_unavailable', 'Grid charging is paused until the grid meter reports again.'],
+  ['inactive', 'The controller uses the normal grid target.'],
+  ['disabled', 'The controller uses the normal grid target.'],
+]) test(`Paired fallback tooltip explains the ${limitStatus} import limit state`, () => {
+  const { card, templates, states, prefix } = setup();
+  states[`switch.${prefix}_battery_power_control`] = { state: 'on', attributes: {
+    source_entity: 'sensor.battery', feedback_status: 'fallback', feedback_source: 'grid_and_battery',
+  } };
+  states[`switch.${prefix}_measured_grid_import_limit`] = {
+    state: limitStatus === 'disabled' ? 'off' : 'on', attributes: { limit_status: limitStatus },
+  };
+  card.render();
+  const toggle = switches(templates).find(node => binding(node, 'aria-label') === 'Battery Power Control');
+  assert.ok(binding(toggle, 'title').includes(message), binding(toggle, 'title'));
+});
+
 for (const sign of [1, -1]) test(`Overview includes signed battery feedback and clamps (${sign})`, () => {
   const { card, states, prefix } = setup();
   const sensor = states[`sensor.${prefix}_target_setpoint`];

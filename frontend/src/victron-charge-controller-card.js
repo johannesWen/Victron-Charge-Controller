@@ -199,9 +199,9 @@ const SETTINGS_HELP = {
     'Uses the measured battery power to adjust the grid target. Charge Power becomes the power you want going into the battery. Discharge Power becomes the power you want coming out of it. It also works in Force modes.',
     'Example: Charge Power is 3000 W, the grid target is 3000 W, but only 2000 W reaches the battery. The controller asks for 1000 W more from the grid, making the new target 4000 W. Grid and device limits can reduce that request.',
     'Choose Battery power sensor during integration setup, Configure or Reconfigure. It must report W or kW: positive when charging and negative when discharging. 1000 W is 1 kW. The switch starts off and keeps your choice after a restart.',
-    'For Force Charge and full Force Discharge, you can also select a Grid power sensor measuring net active power at the controlled grid connection and across the same phases. Import is positive and export is negative. With this meter the grid target is measured grid power plus desired battery power minus measured battery power. The grid and battery report timestamps must be at most 12 seconds apart.',
+    'Select a Grid power sensor measuring net power across all controlled phases to use paired feedback in Force Charge and full Force Discharge. With Measured Grid Import Limit on, scheduled charging and SOC recovery also use paired feedback. Import is positive and export is negative. With this meter the grid target is measured grid power plus desired battery power minus measured battery power. The grid and battery report timestamps must be at most 12 seconds apart.',
     'Household loads and solar power are already included in the measured result. While this control is active, it replaces the separate solar surplus and Grid Consumer adjustments. PV Charge, solar-only discharge near Min SOC, Idle and Off keep their usual behavior.',
-    'At startup, the controller uses the normal grid target until battery readings are ready. It uses each new reading once and waits 5 seconds after changing the grid target before adjusting again. If a reading is invalid, unavailable or older than 120 seconds, it returns to normal grid control, including the usual solar and Grid Consumer adjustments.',
+    'Battery feedback starts when settled readings are ready. It uses each new reading once and waits 5 seconds after changing the grid target before adjusting again. If a reading is invalid, unavailable or older than 120 seconds, battery feedback falls back. With Measured Grid Import Limit on, the grid meter continues to limit charging while battery feedback is unavailable. Grid charging pauses if the meter is unavailable.',
     'Use a sensor that updates promptly. A sensor that repeatedly sends an old measurement can look fresh. Delayed readings can make the requested power rise and fall repeatedly. You can turn the switch off during a sensor outage. Battery level limits, grid limits and reduced feed-in limits still apply; the battery may not reach the requested power.',
   ],
   charge_allowed: [
@@ -1203,6 +1203,16 @@ class VictronChargeControllerCard extends LitElement {
   _renderBatteryPowerControl(showDisableDischarge = true) {
     const state = this._state('switch', 'battery_power_control');
     const paired = state?.attributes?.feedback_source === 'grid_and_battery';
+    const limitStatus = this._state('switch', 'measured_grid_import_limit')?.attributes?.limit_status;
+    const gridFallback = {
+      active: 'The grid meter continues to limit charging.',
+      limited: 'The grid meter continues to limit charging.',
+      battery_contribution_unknown: 'The grid meter continues to limit charging.',
+      import_limit_reached: 'Grid charging is paused at the import limit.',
+      grid_meter_unavailable: 'Grid charging is paused until the grid meter reports again.',
+      disabled: 'The controller uses the normal grid target.',
+      inactive: 'The controller uses the normal grid target.',
+    }[limitStatus];
     const configured = Boolean(state?.attributes?.source_entity);
     const disabled = !configured || !['on', 'off'].includes(state?.state);
     const message = !configured
@@ -1215,7 +1225,8 @@ class VictronChargeControllerCard extends LitElement {
             : 'Waiting for a baseline or settled battery reading before the next feedback adjustment.',
           active: paired ? 'Measured grid and battery power are controlling the grid target.'
             : 'Battery feedback is active; Charge / Discharge Power targets battery watts.',
-          fallback: paired ? 'Grid and battery reports cannot be paired. The controller uses the normal grid target until fresh, matching readings arrive.'
+          fallback: paired ? ['Grid and battery reports cannot be paired.', gridFallback,
+            'Battery feedback resumes when fresh, matching readings arrive.'].filter(Boolean).join(' ')
             : 'Battery power is invalid, unavailable or stale; grid-only control is active with the existing offsets. Feedback resumes when ready.',
         }[state.attributes.feedback_status] || '') : '';
     return this._renderTogglePair([

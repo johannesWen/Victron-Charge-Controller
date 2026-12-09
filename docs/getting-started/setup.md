@@ -22,7 +22,7 @@ Select these entities during setup. Leave optional fields empty if you do not us
 | Grid feed-in energy sensor | No | Total grid export in kWh, for [revenue tracking](../operating-guides/cost-and-energy-tracking.md). |
 | Grid consumer power sensor | No | Load in W or kW, such as an electric vehicle charger. See [Grid Consumer](../operating-guides/grid-consumer.md). |
 | Battery power sensor | No | Battery power in W or kW: positive charging, negative discharging. See [Battery Power Control](../operating-guides/battery-power-control.md). |
-| Grid power sensor | No | Net active power in W or kW across all controlled phases. Import is positive and export is negative. Used by Measured Grid Import Limit during charging and by Battery Power Control in the two Force modes. |
+| Grid power sensor | No | Net active power in W or kW across all controlled phases. Import is positive and export is negative. Battery Power Control uses this meter in the two Force modes and during scheduled charging or SOC recovery when Measured Grid Import Limit is on. The import limit also works with the grid meter alone. |
 | Solar surplus sensor | No | Spare solar power in watts, for [solar charging and export](../operating-guides/battery-and-solar-control.md). |
 | DC coupled PV feed in switch | No | Controls DC solar export in [reduced feed-in mode](../reference/grid-setpoints.md#grid-and-feed-in-limits). Example: GX Device - DC-coupled PV - feed in excess. |
 
