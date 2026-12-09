@@ -3444,16 +3444,16 @@ class VictronChargeControllerCard extends LitElement {
 
     const actionSensor = this._state('sensor', 'desired_action');
     const action = actionSensor?.state || 'idle';
-    const recoveryTarget = actionSensor?.attributes?.soc_recovery_target;
-    const recoveryPauseReason = modeEntity.state === 'off' ? undefined
-      : RECOVERY_PAUSE_REASONS.get(actionSensor?.attributes?.soc_recovery_pause_reason);
+    const recovery = ['auto', 'manual'].includes(modeEntity.state) ? actionSensor?.attributes : undefined;
+    const recoveryTarget = recovery?.soc_recovery_target;
+    const recoveryPauseReason = RECOVERY_PAUSE_REASONS.get(recovery?.soc_recovery_pause_reason);
     const actMeta = ACTION_META[action] || ACTION_META.idle;
     let actionLabel = actMeta.label;
     if (!recoveryPauseReason && Number.isFinite(recoveryTarget)) {
       if (action === 'charge') {
         actionLabel = `SOC recovery charging to ${recoveryTarget}%`;
       } else {
-        const status = actionSensor.attributes.soc_recovery_paused_by_max_soc
+        const status = recovery.soc_recovery_paused_by_max_soc
           ? 'paused by Max SOC' : 'awaiting restart';
         actionLabel = `SOC recovery to ${recoveryTarget}% ${status}`;
       }
@@ -3486,7 +3486,7 @@ class VictronChargeControllerCard extends LitElement {
               ${recoveryPauseReason ? html`
                 <div class="header-badge" data-recovery="paused">
                   <ha-icon icon="mdi:pause-circle-outline"></ha-icon>
-                  <span>SOC recovery paused — ${recoveryPauseReason}</span>
+                  <span>SOC recovery${Number.isFinite(recoveryTarget) ? ` to ${recoveryTarget}%` : ''} paused — ${recoveryPauseReason}</span>
                 </div>
               ` : nothing}
             </div>

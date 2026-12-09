@@ -91,8 +91,10 @@ test('Overview explains a missing battery SOC during startup until recovery resu
   const { card, states, prefix } = setup();
   const actionId = `sensor.${prefix}_desired_action`;
   const modeId = `select.${prefix}_control_mode`;
-  const pauseReason = /SOC recovery paused — battery SOC unavailable/;
-  const paused = { state: 'idle', attributes: { soc_recovery_pause_reason: 'battery_soc_unavailable' } };
+  const pauseReason = /SOC recovery to 20% paused — battery SOC unavailable/;
+  const paused = { state: 'idle', attributes: {
+    soc_recovery_target: 20, soc_recovery_pause_reason: 'battery_soc_unavailable',
+  } };
   const charging = { state: 'charge', attributes: { soc_recovery_target: 20, soc_recovery_pause_reason: null } };
   const render = (action, mode = 'auto') => {
     card.hass = { ...card.hass, states: {
@@ -109,7 +111,7 @@ test('Overview explains a missing battery SOC during startup until recovery resu
 
   const off = render(paused, 'off');
   assert.match(off, /<span>Idle<\/span>/);
-  assert.doesNotMatch(off, pauseReason);
+  assert.doesNotMatch(off, /SOC recovery/);
 });
 
 test('directional price labels show signed ct/kWh and unavailable rates', () => {

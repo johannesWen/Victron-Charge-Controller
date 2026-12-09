@@ -835,27 +835,27 @@ const e=globalThis,t=e.ShadowRoot&&(void 0===e.ShadyCSS||e.ShadyCSS.nativeShadow
               </span>
             </div>
           </div>
-        </ha-card>`;const t=this._state("sensor","desired_action"),i=t?.state||"idle",r=t?.attributes?.soc_recovery_target,a="off"===e.state?void 0:Ie.get(t?.attributes?.soc_recovery_pause_reason),s=We[i]||We.idle;let o=s.label;if(!a&&Number.isFinite(r))if("charge"===i)o=`SOC recovery charging to ${r}%`;else{o=`SOC recovery to ${r}% ${t.attributes.soc_recovery_paused_by_max_soc?"paused by Max SOC":"awaiting restart"}`}const n=this._val("sensor","grid_feed_in_status")||"default",l=Oe[n]||Oe.default,c=_e(this.config.view),d="overview"===c?"Overview":"plan"===c?"Plan":"history"===c?"History":"Settings";return L`
+        </ha-card>`;const t=this._state("sensor","desired_action"),i=t?.state||"idle",r=["auto","manual"].includes(e.state)?t?.attributes:void 0,a=r?.soc_recovery_target,s=Ie.get(r?.soc_recovery_pause_reason),o=We[i]||We.idle;let n=o.label;if(!s&&Number.isFinite(a))if("charge"===i)n=`SOC recovery charging to ${a}%`;else{n=`SOC recovery to ${a}% ${r.soc_recovery_paused_by_max_soc?"paused by Max SOC":"awaiting restart"}`}const l=this._val("sensor","grid_feed_in_status")||"default",c=Oe[l]||Oe.default,d=_e(this.config.view),h="overview"===d?"Overview":"plan"===d?"Plan":"history"===d?"History":"Settings";return L`
       <ha-card>
         <div class="card-header">
           <div class="header-title">
-            <ha-icon .icon=${"plan"===c?"mdi:calendar":"history"===c?"mdi:chart-bar":"overview"===c?"mdi:view-dashboard":"mdi:battery-charging-wireless"}></ha-icon>
-            <span>${d}</span>
+            <ha-icon .icon=${"plan"===d?"mdi:calendar":"history"===d?"mdi:chart-bar":"overview"===d?"mdi:view-dashboard":"mdi:battery-charging-wireless"}></ha-icon>
+            <span>${h}</span>
           </div>
           <div class="header-center">
             <div class="header-badges">
-              <div class="header-badge" data-feed-in=${n}>
-                <ha-icon .icon=${l.icon}></ha-icon>
-                <span>${l.label}</span>
+              <div class="header-badge" data-feed-in=${l}>
+                <ha-icon .icon=${c.icon}></ha-icon>
+                <span>${c.label}</span>
               </div>
               <div class="header-badge" data-action=${i}>
-                <ha-icon .icon=${s.icon}></ha-icon>
-                <span>${o}</span>
+                <ha-icon .icon=${o.icon}></ha-icon>
+                <span>${n}</span>
               </div>
-              ${a?L`
+              ${s?L`
                 <div class="header-badge" data-recovery="paused">
                   <ha-icon icon="mdi:pause-circle-outline"></ha-icon>
-                  <span>SOC recovery paused — ${a}</span>
+                  <span>SOC recovery${Number.isFinite(a)?` to ${a}%`:""} paused — ${s}</span>
                 </div>
               `:j}
             </div>
@@ -874,10 +874,10 @@ const e=globalThis,t=e.ShadowRoot&&(void 0===e.ShadyCSS||e.ShadyCSS.nativeShadow
           </div>
         </div>
         <div class="card-content">
-          ${"overview"===c?this._renderOverviewView():"plan"===c?this._renderPlanView():"history"===c?this._renderHistoryView():this._renderControlsView()}
+          ${"overview"===d?this._renderOverviewView():"plan"===d?this._renderPlanView():"history"===d?this._renderHistoryView():this._renderControlsView()}
         </div>
       </ha-card>
-      ${this._renderHelpDialog(c,d)}
+      ${this._renderHelpDialog(d,h)}
       ${this._renderPlanPicker()}
     `}_renderHelpDialog(e,t){if(!this._helpOpen)return j;const i=this._helpTopic,r=i?this._relativeAutoMode()&&Ne[i.key]||Re[i.key]:null,a=r?"string"==typeof r[0]?[{heading:"How it works",items:r}]:r:Be[e],s=i?["charge_price_threshold","discharge_price_threshold"].includes(i.key)?this._priceThresholdLabel(i.key.split("_")[0]):i.label:`Help – ${t}`,o=null!=i?.unit?this._sliderLimits(i.key):null;return L`
       <div

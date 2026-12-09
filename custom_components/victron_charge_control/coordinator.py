@@ -413,7 +413,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._soc_recovery_offset = entry.data.get(CONF_SOC_RECOVERY_OFFSET, DEFAULT_SOC_RECOVERY_OFFSET)
         self._soc_recovery_target: float | None = None
         self._soc_recovery_pause_reason: str | None = None
-        self._soc_recovery_active = False
+        self._soc_recovery_checkpoint: str | None = None
         self._soc_recovery_dirty = False
         self._grid_setpoint_entity: str = entry.data[CONF_GRID_SETPOINT_ENTITY]
         self._ac_grid_setpoint_entity: str = entry.data[CONF_AC_GRID_SETPOINT_ENTITY]
@@ -491,6 +491,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self.max_soc: float = DEFAULT_MAX_SOC
         self.soc_hysteresis: float = DEFAULT_SOC_HYSTERESIS
         self._charge_blocked_by_soc: bool = False
+        self._max_soc_seen_before_restore = False
         # Conservative startup: release each discharge latch only once
         # its recovery threshold has been observed with a valid SOC.
         self._discharge_blocked_by_soc: bool = True
@@ -1992,7 +1993,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 payload["fixed_plan_base"] = [serialize_slots(slots) for slots in self._fixed_plan_base_snapshot]
                 payload["fixed_plan_applied"] = serialize_slots(self._fixed_plan_applied_slots)
             payload["discharge_release_entity"] = self._discharge_release_entity
-            recovery = self._recovery_checkpoint()
+            recovery = self._soc_recovery_checkpoint
             if recovery is not None:
                 payload["soc_recovery"] = recovery
             verify = verify or self._soc_recovery_dirty
@@ -2000,6 +2001,10 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 payload["auto_plan_tariffs"] = self._planned_tariffs
             try:
                 await self._store.async_save(payload)
+                # During stopping, Store buffers the payload for final_write and
+                # async_load would only read that buffer back.
+                if verify and self.hass.state is CoreState.stopping:
+                    return False
                 # HA Store logs some disk failures without raising them.
                 if verify and await self._store.async_load() != payload:
                     _LOGGER.warning("Charge control state was not persisted — retrying")
@@ -2007,7 +2012,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             except Exception:  # noqa: BLE001
                 _LOGGER.warning("Failed to persist charge plan to Store", exc_info=True)
                 return False
-            if self._recovery_checkpoint() == recovery:
+            if self._soc_recovery_checkpoint == recovery:
                 self._soc_recovery_dirty = False
             return True
 
@@ -2122,17 +2127,24 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         try:
             data = await self._store.async_load()
         except Exception:  # noqa: BLE001
+            if self._gx_minimum_soc_entity and not self._store_load_failed:
+                # Even explicit Force Charge must respect a potentially saved Max SOC stop.
+                self._charge_blocked_by_soc = True
             self._store_load_failed = True
             _LOGGER.warning("Failed to load charge plan from Store", exc_info=True)
             return
 
+        recovery = data.get("soc_recovery") if isinstance(data, dict) else None
+        if self._store_load_failed and self._gx_minimum_soc_entity:
+            # Replace the assumed stop with the cutoff observed during the outage.
+            self._charge_blocked_by_soc = self._max_soc_seen_before_restore
+        if recovery == "paused_by_max_soc":
+            self._charge_blocked_by_soc = True
         self._store_load_failed = False
         self._plan_store_ready = True
+        # A cancellation during a read failure supersedes the stored intent.
         if not self._soc_recovery_dirty:
-            recovery = data.get("soc_recovery") if isinstance(data, dict) else None
-            self._soc_recovery_active = recovery in ("active", "paused_by_max_soc")
-            if recovery == "paused_by_max_soc":
-                self._charge_blocked_by_soc = True
+            self._soc_recovery_checkpoint = recovery if recovery in ("active", "paused_by_max_soc") else None
         release_entity = data.get("discharge_release_entity") if isinstance(data, dict) else None
         if isinstance(release_entity, str) and release_entity.startswith("number."):
             self._discharge_release_entity = release_entity
@@ -2354,9 +2366,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     async def async_refresh_operator_control(self, *, cancel_recovery: bool) -> None:
         """Apply an operator edit, remembering cancellation even between two ticks."""
         if cancel_recovery and self._gx_minimum_soc_entity and (
-            self._soc_recovery_active or not self._plan_store_ready
+            self._soc_recovery_checkpoint or not self._plan_store_ready
         ):
-            self._soc_recovery_active = False
+            self._soc_recovery_checkpoint = None
             self._soc_recovery_dirty = True
         try:
             await self.async_request_refresh()
@@ -2366,26 +2378,20 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             ):
                 raise HomeAssistantError("Could not persist SOC recovery cancellation")
 
-    def _recovery_checkpoint(self) -> str | None:
-        """Only an unfinished recovery needs its charging hysteresis on restart."""
-        if self._soc_recovery_active:
-            return "paused_by_max_soc" if self._charge_blocked_by_soc else "active"
-        return None
-
     def _recovery_status(self, soc: float | None) -> tuple[float | None, str | None]:
         """Resolve the live target or an interruption to an unfinished recovery."""
-        if not self.charge_allowed or not self._gx_minimum_soc_entity:
+        if not self._plan_store_ready or not self.charge_allowed or not self._gx_minimum_soc_entity:
             return None, None
         reference = self.hass.states.get(self._gx_minimum_soc_entity)
         target = None
         if reference is not None and reference.attributes.get("unit_of_measurement") in (None, "%"):
             target = get_battery_soc(self.hass, self._gx_minimum_soc_entity)
         if target is None:
-            return None, "gx_minimum_unavailable" if self._soc_recovery_active else None
+            return None, "gx_minimum_unavailable" if self._soc_recovery_checkpoint else None
         if soc is None:
-            return None, "battery_soc_unavailable" if self._soc_recovery_active else None
+            return (target, "battery_soc_unavailable") if self._soc_recovery_checkpoint else (None, None)
         if soc < target and (
-            self._soc_recovery_active or (
+            self._soc_recovery_checkpoint or (
                 self.control_mode in (MODE_AUTO, MODE_MANUAL)
                 and Decimal(str(target)) - Decimal(str(soc)) >= self._soc_recovery_offset
             )
@@ -2393,10 +2399,18 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             return target, None
         return None, None
 
+    @property
+    def _awaiting_recovery_restore(self) -> bool:
+        """Scheduled control must wait to learn whether recovery preempts its slots."""
+        return bool(
+            self._gx_minimum_soc_entity and not self._plan_store_ready
+            and self.control_mode in (MODE_AUTO, MODE_MANUAL)
+        )
+
     def _action_demand(self, recovery_target: float | None, pause_reason: str | None) -> ActionDemand:
         """Resolve recovery and schedule demand before applying SOC protection."""
         now = dt_util.now()
-        scheduled = self.control_mode in (MODE_AUTO, MODE_MANUAL)
+        scheduled = self.control_mode in (MODE_AUTO, MODE_MANUAL) and not self._awaiting_recovery_restore
         has_solar = self._solar_surplus_entity is not None
         export_slots_allowed = scheduled and pause_reason is None
         return ActionDemand(
@@ -2418,18 +2432,28 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def _determine_action(self, *, publish: bool = False) -> str:
         """Evaluate settings and safety together using one SOC sample."""
         soc = self._get_battery_soc()
-        previous_recovery = self._recovery_checkpoint()
         self._soc_recovery_target, self._soc_recovery_pause_reason = self._recovery_status(soc)
-        self._soc_recovery_active = (
-            self._soc_recovery_target is not None or self._soc_recovery_pause_reason is not None
-        )
         demand = self._action_demand(self._soc_recovery_target, self._soc_recovery_pause_reason)
         previous = self._soc_latches()
         action, latches = demand.evaluate(soc, previous)
         self._charge_blocked_by_soc = latches.charge_blocked_by_soc
+        if self._store_load_failed and soc is not None and soc >= self.max_soc:
+            self._max_soc_seen_before_restore = True
         self._discharge_blocked_by_soc = latches.discharge_blocked_by_soc
         self._discharge_solar_only = latches.discharge_solar_only
-        changed = previous_recovery != self._recovery_checkpoint()
+        if publish:
+            action = self._publish_demand(demand, soc, previous, action)
+
+        checkpoint = None
+        if self._soc_recovery_target is not None or self._soc_recovery_pause_reason is not None:
+            # Keep the stop durable until a confirmed charge can replace idle.
+            paused = self._charge_blocked_by_soc or (
+                (previous.charge_blocked_by_soc or self._soc_recovery_checkpoint == "paused_by_max_soc")
+                and action != ACTION_CHARGE
+            )
+            checkpoint = "paused_by_max_soc" if paused else "active"
+        changed = checkpoint != self._soc_recovery_checkpoint
+        self._soc_recovery_checkpoint = checkpoint
         self._soc_recovery_dirty |= changed
         # The first decision may start or complete recovery while RestoreEntity
         # saves are still suppressed. Queue each transition behind older writes.
@@ -2437,15 +2461,26 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             changed or not self._schedule_save_tasks
         ):
             self._queue_schedule_save()
-        if not publish:
-            return action
+        return action
 
-        if previous.charge_blocked_by_soc and not latches.charge_blocked_by_soc:
+    def _publish_demand(
+        self, demand: ActionDemand, soc: float | None, previous: SocHysteresisState, action: str,
+    ) -> str:
+        """Apply restart confirmation to sensor changes and immediate operator edits."""
+        if self._awaiting_recovery_restore:
+            self._last_action_demand = None
+            return self._resolve_published_action(ACTION_IDLE, immediate=True)
+        if previous.charge_blocked_by_soc and not self._charge_blocked_by_soc:
             self._charge_restart_confirm_until = dt_util.now() + timedelta(seconds=self.action_confirm_seconds)
 
         # Compare controls against the same sample and latches. An unrelated edit
         # coinciding with SOC recovery must preserve its confirmation timer.
         last = self._last_action_demand
+        if last is None and previous.charge_blocked_by_soc and action == ACTION_CHARGE:
+            # A restored Max SOC pause is a confirmed idle decision, even if the
+            # first live sample already clears the hysteresis threshold.
+            self._last_published_action = ACTION_IDLE
+            last = demand
         immediate = last is None
         if last is not None and demand != last:
             # During a Max SOC restart, compare controls using the same GX demand.
@@ -2463,7 +2498,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             immediate = action != old_action or charge_selected or (force_selected and action != ACTION_IDLE)
             if (
                 action == ACTION_DISCHARGE
-                and latches.discharge_solar_only != old_latches.discharge_solar_only
+                and self._discharge_solar_only != old_latches.discharge_solar_only
             ):
                 self._setpoint_write_pending = True
         if last is not None or not self._get_unsafe_entities():
@@ -3091,8 +3126,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         action = self._determine_action(publish=True)
         self._sample_battery_feedback(action)
         self._update_grid_import_limit(action)
-        if self.control_mode == MODE_OFF:
-            # OFF writes idle directly, bypassing the normal setpoint limits.
+        if self.control_mode == MODE_OFF or self._awaiting_recovery_restore:
+            # A safety idle bypasses active limits and Grid Consumer adjustments.
             setpoint = self.idle_setpoint
             if calculation is not None:
                 calculation.update(
