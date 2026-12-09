@@ -100,6 +100,15 @@ class ActionDemand:
     recovery_target: float | None = None
     recovery_allowed: bool = False
 
+    @property
+    def charging_action(self) -> str | None:
+        """Charge requested by these controls before applying the upper SOC latch."""
+        if self.recovery_target is not None:
+            return ACTION_CHARGE
+        if self.pv_charge:
+            return ACTION_PV_CHARGE
+        return ACTION_CHARGE if self.charge else None
+
     def evaluate(
         self, soc: float | None, previous: SocHysteresisState,
     ) -> tuple[str, SocHysteresisState]:
@@ -110,12 +119,11 @@ class ActionDemand:
             soc, max_soc=self.max_soc, min_soc=self.min_soc, hysteresis=self.hysteresis,
             has_solar_surplus=self.has_solar_surplus, state=previous,
         )
+        charging = self.charging_action
+        if charging is not None and not latches.charge_blocked_by_soc:
+            return charging, latches
         if self.recovery_target is not None:
-            return (ACTION_IDLE if latches.charge_blocked_by_soc else ACTION_CHARGE), latches
-        if self.pv_charge and not latches.charge_blocked_by_soc:
-            return ACTION_PV_CHARGE, latches
-        if self.charge and not latches.charge_blocked_by_soc:
-            return ACTION_CHARGE, latches
+            return ACTION_IDLE, latches
         if self.discharge and not latches.discharge_blocked_by_soc:
             return ACTION_DISCHARGE, latches
         return ACTION_IDLE, latches
