@@ -37,7 +37,15 @@ function setup({ mode = 'auto', charge = 'on', discharge = 'off', prefix = 'gara
   } } };
   states[`switch.${prefix}_grid_consumer`] = { state: 'on', attributes: { source_entity: 'sensor.ev_power' } };
   card.hass = { states, callService: (...args) => { calls.push(args); return Promise.resolve(); } };
-  return { card, editor: new context.Editor(), templates, calls, states, prefix };
+
+  function renderAction(state, attributes) {
+    card.hass = { ...card.hass, states: {
+      ...states, [`sensor.${prefix}_desired_action`]: { state, attributes },
+    } };
+    return card.render();
+  }
+
+  return { card, editor: new context.Editor(), templates, calls, states, prefix, renderAction };
 }
 
 function binding(node, name) {
@@ -64,54 +72,60 @@ test('Overview distinguishes recovery charging from a regular charge slot', () =
 });
 
 test('Overview explains a missing GX minimum alongside a scheduled charge and clears it when recovery resumes', () => {
-  const { card, states, prefix } = setup();
-  const actionId = `sensor.${prefix}_desired_action`;
+  const { renderAction } = setup();
   const pauseReason = /SOC recovery paused — GX minimum SOC unavailable/;
   const pausedAttributes = { soc_recovery_pause_reason: 'gx_minimum_unavailable' };
-  const showAction = (state, attributes) => {
-    card.hass = { ...card.hass, states: { ...states, [actionId]: { state, attributes } } };
-    return card.render();
-  };
 
-  const idle = showAction('idle', { ...pausedAttributes, soc_recovery_target: null });
+  const idle = renderAction('idle', { ...pausedAttributes, soc_recovery_target: null });
   assert.match(idle, /<span>Idle<\/span>/);
   assert.match(idle, pauseReason);
 
-  const scheduledCharge = showAction('charge', pausedAttributes);
+  const scheduledCharge = renderAction('charge', pausedAttributes);
   assert.match(scheduledCharge, /<span>Charging<\/span>/);
   assert.match(scheduledCharge, pauseReason);
   assert.doesNotMatch(scheduledCharge, /SOC recovery charging/);
 
-  const resumed = showAction('charge', { soc_recovery_target: 20 });
+  const resumed = renderAction('charge', { soc_recovery_target: 20 });
   assert.match(resumed, /SOC recovery charging to 20%/);
   assert.doesNotMatch(resumed, pauseReason);
 });
 
 test('Overview explains a missing battery SOC during startup until recovery resumes or control turns Off', () => {
-  const { card, states, prefix } = setup();
-  const actionId = `sensor.${prefix}_desired_action`;
-  const modeId = `select.${prefix}_control_mode`;
+  const { renderAction, states, prefix } = setup();
   const pauseReason = /SOC recovery to 20% paused — battery SOC unavailable/;
-  const paused = { state: 'idle', attributes: {
+  const pausedAttributes = {
     soc_recovery_target: 20, soc_recovery_pause_reason: 'battery_soc_unavailable',
-  } };
-  const charging = { state: 'charge', attributes: { soc_recovery_target: 20, soc_recovery_pause_reason: null } };
-  const render = (action, mode = 'auto') => {
-    card.hass = { ...card.hass, states: {
-      ...states, [actionId]: action, [modeId]: { state: mode, attributes: {} },
-    } };
-    return card.render();
   };
 
-  assert.match(render(paused), pauseReason);
+  assert.match(renderAction('idle', pausedAttributes), pauseReason);
 
-  const resumed = render(charging);
+  const resumed = renderAction('charge', { soc_recovery_target: 20, soc_recovery_pause_reason: null });
   assert.match(resumed, /SOC recovery charging to 20%/);
   assert.doesNotMatch(resumed, pauseReason);
 
-  const off = render(paused, 'off');
+  states[`select.${prefix}_control_mode`] = { state: 'off', attributes: {} };
+  const off = renderAction('idle', pausedAttributes);
   assert.match(off, /<span>Idle<\/span>/);
   assert.doesNotMatch(off, /SOC recovery/);
+});
+
+test('Overview distinguishes recovery pauses at the import ceiling and during a grid meter outage', () => {
+  const { renderAction } = setup({ mode: 'manual' });
+  const recoveryAttributes = { soc_recovery_target: 20, soc_recovery_pause_reason: null };
+
+  assert.match(renderAction('charge', recoveryAttributes), /SOC recovery charging to 20%/);
+  const atImportLimit = renderAction('idle', { ...recoveryAttributes, soc_recovery_pause_reason: 'import_limit_reached' });
+  assert.match(atImportLimit, /SOC recovery to 20% paused — grid import limit reached/);
+  const gridMeterOutage = renderAction('idle', { ...recoveryAttributes, soc_recovery_pause_reason: 'grid_meter_unavailable' });
+  assert.match(gridMeterOutage, /SOC recovery to 20% paused — grid meter unavailable/);
+
+  const resumed = renderAction('charge', recoveryAttributes);
+  assert.match(resumed, /SOC recovery charging to 20%/);
+  assert.doesNotMatch(resumed, /SOC recovery to 20% paused/);
+
+  const completed = renderAction('pv_charge', { soc_recovery_target: null, soc_recovery_pause_reason: null });
+  assert.match(completed, /<span>PV Charging<\/span>/);
+  assert.doesNotMatch(completed, /SOC recovery/);
 });
 
 test('directional price labels show signed ct/kWh and unavailable rates', () => {

@@ -3516,13 +3516,14 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
         scheduled = self.control_mode in (MODE_AUTO, MODE_MANUAL)
         recovery_target = self._soc_recovery_target if scheduled else None
+        recovery_pause_reason = self._soc_recovery_pause_reason if scheduled else None
+        grid_charge_paused = self.grid_import_limit_status in ("grid_meter_unavailable", "import_limit_reached")
+        if recovery_target is not None and recovery_pause_reason is None and grid_charge_paused:
+            recovery_pause_reason = self.grid_import_limit_status
         return ChargeControlData(
-            desired_action=(
-                ACTION_IDLE if self.grid_import_limit_status in ("grid_meter_unavailable", "import_limit_reached")
-                else action
-            ),
+            desired_action=ACTION_IDLE if grid_charge_paused else action,
             soc_recovery_target=recovery_target,
-            soc_recovery_pause_reason=self._soc_recovery_pause_reason if scheduled else None,
+            soc_recovery_pause_reason=recovery_pause_reason,
             soc_recovery_paused_by_max_soc=recovery_target is not None and self._charge_blocked_by_soc,
             target_setpoint=setpoint,
             setpoint_calculation=(
