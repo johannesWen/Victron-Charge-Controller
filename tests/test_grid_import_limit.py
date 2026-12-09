@@ -537,6 +537,19 @@ async def test_restoring_into_established_grid_only_charge(feedback, limiter, ex
         assert switch.extra_state_attributes["limit_status"] == status
         assert switch.extra_state_attributes["estimated_charge_w"] == (0 if action == "idle" else None)
         await clock.advance(1)
+    if action == "idle":
+        # A downward ramp can cross the ceiling while the prior charge is still settling.
+        for reading in ("5500", "4900", "unavailable", "4500", "4000"):
+            report(reading, source=GRID)
+            await coord.async_refresh()
+            assert float(states[RAM].state) == 0
+            assert coord.data.desired_action == "idle"
+            await clock.advance(1)
+        # Import remaining stable away from the idle target gives a new baseline.
+        report("4000", source=GRID)
+        await coord.async_refresh()
+        assert float(states[RAM].state) == 5000
+        assert switch.extra_state_attributes["estimated_charge_w"] == 1000
     await coord.async_shutdown()
 
 
@@ -860,6 +873,45 @@ async def test_force_charge_leaves_known_positive_idle_target(feedback, limiter,
         assert limiter.extra_state_attributes["estimated_charge_w"] == allowance
         await clock.advance(5)
         report(states[RAM].state, source=GRID)
+
+
+async def test_grid_only_charge_uses_settled_nonzero_idle_after_force_charge(feedback, limiter):
+    coord, _, clock, report, states, _ = feedback
+    coord.idle_setpoint = 25
+    coord.max_grid_setpoint = 5000
+    coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
+    report("4000", source=GRID)
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == 3000
+    coord.control_mode = MODE_OFF
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == 25
+    await limiter.async_turn_on()
+    await clock.advance(5)
+    report("4000", source=GRID)
+    coord.control_mode = MODE_FORCE_CHARGE
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == 5000
+    assert limiter.extra_state_attributes["estimated_charge_w"] == 1000
+
+
+async def test_idle_edit_does_not_count_an_in_flight_idle_reading_as_site_load(feedback, limiter):
+    coord, _, clock, report, states, _ = feedback
+    coord.control_mode = MODE_OFF
+    coord.idle_setpoint = 25
+    coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
+    await coord.async_request_refresh()
+    await clock.advance(1)
+    report("25", source=GRID)
+    coord.idle_setpoint = 125
+    await coord.async_request_refresh()
+    await clock.advance(1)
+    report("75", source=GRID)
+    await limiter.async_turn_on()
+    coord.control_mode = MODE_FORCE_CHARGE
+    await coord.async_request_refresh()
+    assert float(states[RAM].state) == 3000
+    assert limiter.extra_state_attributes["estimated_charge_w"] is None
 
 
 async def test_external_ram_change_during_meter_outage_discards_old_load_estimate(feedback, limiter):

@@ -798,18 +798,31 @@ async def test_unknown_checkpoint_keeps_schedule_edits_at_idle(
         plan_read_error.clear()
 
 
-async def test_unknown_checkpoint_keeps_idle_inside_active_setpoint_limits(restart_hass, plan_read_error):
+@pytest.mark.parametrize(("idle", "limit", "bounded_idle"), [
+    (300, "max_grid_setpoint", 100), (-300, "min_grid_setpoint", -100),
+])
+@pytest.mark.parametrize("permanent_write_fails", [False, True])
+async def test_unknown_checkpoint_keeps_idle_inside_active_setpoint_limits(
+    restart_hass, plan_read_error, idle, limit, bounded_idle, permanent_write_fails,
+):
     plan_read_error.set()
     async with restart_hass(
         0, 0, "5", pricing={"gx_minimum_soc_entity": GX},
         extra_states={GX: ("20", {"unit_of_measurement": "%"})},
     ) as (hass, coord):
-        await number(coord, "idle_setpoint").async_set_native_value(300)
-        await number(coord, "max_grid_setpoint").async_set_native_value(100)
+        if permanent_write_fails:
+            async def set_number(call):
+                if call.data["entity_id"] == PERMANENT:
+                    raise HomeAssistantError("Permanent grid setpoint unavailable")
+                hass.states.async_set(call.data["entity_id"], str(call.data["value"]))
+
+            hass.services.async_register("number", "set_value", set_number)
+        await number(coord, "idle_setpoint").async_set_native_value(idle)
+        await number(coord, limit).async_set_native_value(bounded_idle)
         await select_mode(hass, "manual")
         await coord.async_refresh()
         assert hass.states.get(ACTION).state == "idle"
-        assert float(hass.states.get(RAM).state) == 100
+        assert float(hass.states.get(RAM).state) == bounded_idle
 
 
 @pytest.mark.parametrize("missing", [(GX,), (GX, "number.grid_setpoint"), (GX, SOC, "number.grid_setpoint")])
@@ -1612,12 +1625,12 @@ async def test_grid_only_recovery_retains_priority_until_independent_charge_reac
             (19, 5000, 5000, 1000, None),  # The first 1 kW charge reaches the meter.
             (19, 6500, 0, 0, "import_limit_reached"),  # Household demand increases by 1.5 kW.
             (19, 5500, 0, 0, "import_limit_reached"),
-            (19, 0, 0, 0, "import_limit_reached"),  # The inverter has reached the idle target.
-            (19, -4000, 4500, 3000, None),  # 4 kW of demand disappears while SOC is still at 19%.
-            (19, 4500, 4500, 3000, None),
+            (19, 3500, 0, 0, "import_limit_reached"),  # A single falling report can still be inverter response.
+            (19, 3500, 5000, 1500, None),  # Headroom has returned at 19%, even though the site imports.
+            (19, 5000, 5000, 1500, None),
             (19, "unavailable", 0, 0, "grid_meter_unavailable"),
-            (19, 1500, 4500, 3000, None),  # Fresh metering resumes recovery at 19%.
-            (19, 4500, 4500, 3000, None),
+            (19, 3500, 5000, 1500, None),  # Fresh metering resumes recovery at 19%.
+            (19, 5000, 5000, 1500, None),
             (19, 9000, 0, 0, "import_limit_reached"),
             (14, 6500, 0, 0, "import_limit_reached"),  # Even with native ESS recharge in the meter reading.
         ):
