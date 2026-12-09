@@ -288,6 +288,7 @@ async def test_first_soc_below_restored_max_soc_pause_waits_for_confirmation(
         async with restart_hass(0, 0, "5", extra_states=states) as (hass, _):
             assert hass.states.get(ACTION).state == "idle"
             assert float(hass.states.get(RAM).state) == 0
+        states[SOC] = ("94", {})  # The observed release remains valid inside the band.
         initial = now = initial + timedelta(seconds=1)
     if startup == "permanent_setpoint_unavailable":
         states["number.grid_setpoint"] = ("unavailable", {})
@@ -317,6 +318,30 @@ async def test_unknown_checkpoint_keeps_schedule_edits_at_idle(
         assert hass.states.get(ACTION).state == "idle"
         assert float(hass.states.get(RAM).state) == 0
         plan_read_error.clear()
+
+
+@pytest.mark.parametrize("missing", [(GX,), (GX, "number.grid_setpoint"), (GX, SOC, "number.grid_setpoint")])
+@pytest.mark.parametrize("ready_at", [1, 45])
+async def test_restored_max_soc_pause_confirms_charge_after_startup_inputs_arrive(
+    restart_hass, saved_max_soc_pause, monkeypatch, missing, ready_at,
+):
+    states = {**saved_max_soc_pause, SOC: ("92", {}), "number.grid_setpoint": ("0", {})}
+    boot = now = dt_util.now()
+    monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
+    async with restart_hass(
+        0, 0, "5", extra_states={**states, **dict.fromkeys(missing, ("unavailable", {}))},
+    ) as (hass, coord):
+        assert float(hass.states.get(RAM).state) == 0
+        for seconds, expected_watts in ((ready_at, 0), (ready_at + 29, 0), (ready_at + 30, 3000)):
+            now = boot + timedelta(seconds=seconds)
+            if seconds == ready_at:
+                for entity_id in missing:
+                    hass.states.async_set(entity_id, *states[entity_id])
+            await coord.async_refresh()
+            status = hass.states.get(ACTION)
+            assert status.attributes["soc_recovery_target"] == 97
+            assert float(hass.states.get(RAM).state) == expected_watts
+            assert status.state == ("charge" if expected_watts else "idle")
 
 
 @pytest.mark.parametrize("reached_max_while_unreadable", [False, True])
@@ -376,6 +401,55 @@ async def test_cancellation_before_successful_restore_clears_intent_and_keeps_ma
         assert float(hass.states.get(RAM).state) == 0
 
 
+async def test_shutdown_only_store_retry_persists_a_max_soc_stop_seen_since_boot(
+    restart_hass, plan_read_error,
+):
+    states = {GX: ("97", {"unit_of_measurement": "%"}), SOC: ("94", {})}
+    async with restart_hass(
+        0, 0, "5", pricing={"gx_minimum_soc_entity": GX}, extra_states=states,
+    ) as (hass, coord):
+        await select_mode(hass, "manual")
+        await coord.async_refresh()
+        assert float(hass.states.get(RAM).state) == 3000
+    plan_read_error.set()
+    async with restart_hass(0, 0, "5", extra_states=states) as (hass, coord):
+        for soc in ("95", "94"):
+            hass.states.async_set(SOC, soc)
+            await coord.async_refresh()
+        plan_read_error.clear()
+
+    async with restart_hass(0, 0, "5", extra_states=states) as (hass, _):
+        assert hass.states.get(ACTION).attributes["soc_recovery_paused_by_max_soc"] is True
+        assert float(hass.states.get(RAM).state) == 0
+
+
+@pytest.mark.parametrize("mode", ["manual", "force_charge"])
+@pytest.mark.parametrize("retry_at", [10, 40])
+async def test_storage_retry_keeps_max_soc_release_and_its_confirmation_back_inside_the_band(
+    restart_hass, saved_max_soc_pause, plan_read_error, monkeypatch, mode, retry_at,
+):
+    boot = now = dt_util.now()
+    monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
+    plan_read_error.set()
+    async with restart_hass(0, 0, "5", extra_states=saved_max_soc_pause) as (hass, coord):
+        await select_mode(hass, mode)
+        for seconds, soc in ((0, "95"), (1, "92"), (retry_at - 1, "92"), (retry_at, "94")):
+            now = boot + timedelta(seconds=seconds)
+            hass.states.async_set(SOC, soc)
+            await coord.async_refresh()
+            watts = 3000 if mode == "force_charge" and seconds >= 31 else 0
+            assert float(hass.states.get(RAM).state) == watts
+        await retry_plan_read(hass, coord, plan_read_error)
+        if retry_at < 31:
+            now = boot + timedelta(seconds=30)
+            await coord.async_refresh()
+            assert float(hass.states.get(RAM).state) == 0
+            now = boot + timedelta(seconds=31)
+            await coord.async_refresh()
+        assert float(hass.states.get(RAM).state) == 3000
+        assert hass.states.get(ACTION).state == "charge"
+
+
 @pytest.mark.parametrize("final_write_fails", [False, True])
 async def test_stopping_cancellation_reports_buffered_write_and_survives_successful_final_write(
     restart_hass, monkeypatch, final_write_fails,
@@ -412,6 +486,149 @@ async def test_stopping_cancellation_reports_buffered_write_and_survives_success
         assert json.loads(path.read_text())["data"].get("soc_recovery") == (
             "active" if final_write_fails else None
         )
+
+
+async def test_storage_retry_honors_max_soc_confirmation_for_a_regular_charge_slot(
+    restart_hass, plan_read_error, monkeypatch,
+):
+    states = {GX: ("20", {"unit_of_measurement": "%"}), SOC: ("94", {})}
+    boot = now = dt_util.now()
+    monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
+    async with restart_hass(
+        0, 0, "5", pricing={"gx_minimum_soc_entity": GX}, extra_states=states,
+    ) as (hass, coord):
+        await select_mode(hass, "manual")
+        await hass.services.async_call("victron_charge_control", "set_hour_action", {
+            "hour": now.hour, "action": "charge",
+        }, blocking=True)
+        await coord.async_refresh()
+        assert float(hass.states.get(RAM).state) == 3000
+    plan_read_error.set()
+    async with restart_hass(0, 0, "5", extra_states=states) as (hass, coord):
+        for seconds, soc in ((0, "95"), (1, "92"), (2, "94")):
+            now = boot + timedelta(seconds=seconds)
+            hass.states.async_set(SOC, soc)
+            await coord.async_refresh()
+            assert float(hass.states.get(RAM).state) == 0
+        await retry_plan_read(hass, coord, plan_read_error)
+        assert hass.states.get(ACTION).attributes["soc_recovery_target"] is None
+        assert float(hass.states.get(RAM).state) == 0
+        now = boot + timedelta(seconds=32)
+        await coord.async_refresh()
+        assert float(hass.states.get(RAM).state) == 3000
+
+
+@pytest.mark.parametrize(("initial_soc", "events", "recovers"), [
+    ("18", ("20", "19"), False),
+    ("18", ("20", "18", "19"), True),
+    ("19", ("18", "19"), True),
+    ("18", ("20", "18", "19", "cancel"), False),
+    ("19", ("cancel", "18", "19"), True),
+])
+async def test_storage_retry_applies_completion_start_and_cancellation_in_observed_order(
+    restart_hass, plan_read_error, initial_soc, events, recovers,
+):
+    states = {GX: ("20", {"unit_of_measurement": "%"}), SOC: ("19", {})}
+    async with restart_hass(
+        0, 0, "5", pricing={"gx_minimum_soc_entity": GX},
+        extra_states={**states, SOC: (initial_soc, {})},
+    ) as (hass, coord):
+        await select_mode(hass, "manual")
+        await coord.async_refresh()
+        assert float(hass.states.get(RAM).state) == (3000 if initial_soc == "18" else 0)
+    plan_read_error.set()
+    async with restart_hass(0, 0, "5", extra_states=states) as (hass, coord):
+        for event in events:
+            if event == "cancel":
+                with pytest.raises(HomeAssistantError, match="persist SOC recovery cancellation"):
+                    await select_mode(hass, "off")
+                await select_mode(hass, "manual")
+            else:
+                hass.states.async_set(SOC, event)
+            await coord.async_refresh()
+            assert float(hass.states.get(RAM).state) == 0
+        await retry_plan_read(hass, coord, plan_read_error)
+        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == (20 if recovers else None)
+        assert float(hass.states.get(RAM).state) == (3000 if recovers else 0)
+
+    async with restart_hass(0, 0, "5", extra_states=states) as (hass, _):
+        assert float(hass.states.get(RAM).state) == (3000 if recovers else 0)
+
+
+@pytest.mark.parametrize(("events", "recovers"), [
+    ("completion", False), ("cancel", False), ("cancel_then_new_start", True),
+])
+async def test_store_read_merges_interleaved_measurements_and_operator_edits(
+    restart_hass, plan_read_error, monkeypatch, events, recovers,
+):
+    states = {GX: ("20", {"unit_of_measurement": "%"}), SOC: ("19", {})}
+    async with restart_hass(
+        0, 0, "5", pricing={"gx_minimum_soc_entity": GX}, extra_states={**states, SOC: ("18", {})},
+    ) as (hass, coord):
+        await select_mode(hass, "manual")
+        await coord.async_refresh()
+        assert float(hass.states.get(RAM).state) == 3000
+    plan_read_error.set()
+    async with restart_hass(0, 0, "5", extra_states=states) as (hass, coord):
+        reading, finish = asyncio.Event(), asyncio.Event()
+        load = coord._store.async_load
+
+        async def delayed_read():
+            reading.set()
+            await finish.wait()
+            return await load()
+
+        monkeypatch.setattr(coord._store, "async_load", delayed_read)
+        retry = asyncio.create_task(retry_plan_read(hass, coord, plan_read_error))
+        try:
+            await asyncio.wait_for(reading.wait(), 2)
+            if events == "completion":
+                hass.states.async_set(SOC, "20")
+            else:
+                permission = {"entity_id": "switch.victron_charge_control_charge_allowed"}
+                with pytest.raises(HomeAssistantError, match="persist SOC recovery cancellation"):
+                    await hass.services.async_call("switch", "turn_off", permission, blocking=True)
+                if events == "cancel_then_new_start":
+                    hass.states.async_set(SOC, "18")
+                await hass.services.async_call("switch", "turn_on", permission, blocking=True)
+            hass.states.async_set(SOC, "19")
+        finally:
+            finish.set()
+            await retry
+        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == (20 if recovers else None)
+        assert float(hass.states.get(RAM).state) == (3000 if recovers else 0)
+
+
+@pytest.mark.parametrize("retry_before_control_tick", [False, True])
+async def test_force_charge_obeys_max_soc_reports_between_control_ticks_during_restore(
+    restart_hass, saved_max_soc_pause, plan_read_error, monkeypatch, retry_before_control_tick,
+):
+    boot = now = dt_util.now()
+    monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
+    plan_read_error.set()
+    async with restart_hass(0, 0, "5", extra_states=saved_max_soc_pause) as (hass, coord):
+        hass.states.async_set(SOC, "92")
+        await select_mode(hass, "force_charge")
+        await coord.async_refresh()
+        now = boot + timedelta(seconds=30)
+        await coord.async_refresh()
+        assert float(hass.states.get(RAM).state) == 3000
+        hass.states.async_set(SOC, "95")
+        hass.states.async_set(SOC, "94")
+        if not retry_before_control_tick:
+            await coord.async_refresh()
+            assert float(hass.states.get(RAM).state) == 0
+        hass.states.async_set(SOC, "92")
+        hass.states.async_set(SOC, "94")
+        if retry_before_control_tick:
+            await retry_plan_read(hass, coord, plan_read_error)
+        else:
+            await coord.async_refresh()
+        assert float(hass.states.get(RAM).state) == 0
+        now = boot + timedelta(seconds=60)
+        await coord.async_refresh()
+        assert float(hass.states.get(RAM).state) == 3000
+        plan_read_error.clear()
 
 
 @pytest.mark.parametrize(("control", "action", "watts", "resumes"), [

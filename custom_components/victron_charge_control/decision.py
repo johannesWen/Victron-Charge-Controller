@@ -32,6 +32,16 @@ class SocHysteresisState:
     discharge_solar_only: bool
 
 
+def charge_block_transition(soc: float | None, max_soc: float, hysteresis: float) -> bool | None:
+    """Return a definitive Max SOC stop or release. Inside the band, retain the latch."""
+    if soc is not None:
+        if soc >= max_soc:
+            return True
+        if soc < max_soc - hysteresis:
+            return False
+    return None
+
+
 def update_soc_hysteresis(
     soc: float,
     *,
@@ -50,12 +60,8 @@ def update_soc_hysteresis(
     strictly above the upper threshold. The lower cutoff takes priority
     when hysteresis is zero. Flags retain their values between thresholds.
     """
-    if soc >= max_soc:
-        charge_blocked = True
-    elif soc < max_soc - hysteresis:
-        charge_blocked = False
-    else:
-        charge_blocked = state.charge_blocked_by_soc
+    crossing = charge_block_transition(soc, max_soc, hysteresis)
+    charge_blocked = state.charge_blocked_by_soc if crossing is None else crossing
 
     stop_soc = max(0.0, min_soc - hysteresis) if has_solar_surplus else min_soc
     if soc <= stop_soc:
