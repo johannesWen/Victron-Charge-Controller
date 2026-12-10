@@ -6,11 +6,14 @@ A setpoint is the power target sent to Victron.
 RAM is temporary memory.
 PV means power from solar panels.
 
-Select these entities during setup. Leave optional fields empty if you do not use them.
+Configure these fields during setup. Leave optional entity fields empty if you do not use them.
 
 | Field | Required | Purpose or example entity |
 | --- | --- | --- |
 | Battery SOC sensor | Yes | Battery charge percentage. Example: GX Device - DC battery charge. |
+| Victron ESS minimum SOC | No | Select the live GX minimum SOC to enable recovery charging in Auto and Manual when charging is allowed. |
+| SOC recovery start offset | No | Start recovery this many whole percentage points below the GX minimum. Choose 1–4 points. The default is 2. |
+| SOC recovery target offset | No | Finish recovery this many whole percentage points above the GX minimum. Choose 0–4 points. The default is 1. Choose 0 to finish at the minimum. Max SOC limits the buffer. If the GX minimum itself exceeds Max SOC, charging pauses at Max SOC. |
 | AC power setpoint | Yes | Permanent idle target in watts. Example: GX Device - AC power setpoint. |
 | AC grid setpoint | Yes | Temporary target in watts, stored in RAM. Example: GX Device - AC grid setpoint. |
 | EPEX import price sensor | Yes | Current and forecast prices for buying electricity in ct/kWh or EUR/kWh. Example: EPEX Spot Data - Market Price. |

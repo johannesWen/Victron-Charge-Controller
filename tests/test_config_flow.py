@@ -9,6 +9,7 @@ import pytest
 from homeassistant import loader
 from homeassistant.config_entries import ConfigEntries, ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import InvalidData
 from homeassistant.helpers import frame
 
 from custom_components import victron_charge_control as integration
@@ -137,6 +138,41 @@ async def test_recovery_setup_requires_a_soc_reference_and_whole_point_offset(fl
         "gx_minimum_soc_entity": "soc_percentage_required",
         "soc_recovery_offset": "invalid_soc_recovery_offset",
     }
+
+
+@pytest.mark.parametrize(("route", "initial", "edited"), [("options", 4, 0), ("reconfigure", 0, 4)])
+async def test_recovery_target_offset_in_setup_and_entry_edits(flow_hass, route, initial, edited):
+    hass, _ = flow_hass
+    key = "soc_recovery_target_offset"
+
+    async def submit(manager, form, suggested, new):
+        field = next(field for field in form["data_schema"].schema if field == key)
+        assert field.description["suggested_value"] == suggested
+        number = form["data_schema"].schema[field].serialize()["selector"]["number"]
+        assert (number["min"], number["max"], number["step"]) == (0, 4, 1)
+        for invalid in (-1, 5, False, True):
+            with pytest.raises(InvalidData):
+                await manager.async_configure(form["flow_id"], {**MOCK_CONFIG_DATA, key: invalid})
+        form = await manager.async_configure(form["flow_id"], {**MOCK_CONFIG_DATA, key: 1.5})
+        assert form["errors"] == {key: "invalid_soc_recovery_target_offset"}
+        return await manager.async_configure(form["flow_id"], {**MOCK_CONFIG_DATA, key: new})
+
+    manager = hass.config_entries.flow
+    form = await manager.async_init(DOMAIN, context={"source": "user"})
+    result = await submit(manager, form, 1, initial)
+    entry = result["result"]
+    await hass.async_block_till_done()
+    assert entry.data[key] == initial
+
+    for saved, new in ((initial, edited), (edited, initial)):
+        if route == "options":
+            manager = hass.config_entries.options
+            form = await manager.async_init(entry.entry_id)
+        else:
+            form = await manager.async_init(DOMAIN, context={"source": route, "entry_id": entry.entry_id})
+        await submit(manager, form, saved, new)
+        await hass.async_block_till_done()
+        assert entry.data[key] == new
 
 
 @pytest.mark.parametrize("route", ["options", "reconfigure"])
