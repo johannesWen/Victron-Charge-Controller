@@ -607,7 +607,7 @@ async def test_recovery_completion_during_a_max_soc_restart_confirms_the_existin
             assert float(hass.states.get(RAM).state) == watts
 
 
-@pytest.mark.parametrize(("source", "watts", "target", "intermediate", "interrupted"), [
+@pytest.mark.parametrize(("source", "watts", "gx_minimum", "intermediate", "interrupted"), [
     ("charge", 3000, "97", "91", True), ("pv_charge", -1000, "91", "97", True),
     ("charge", 3000, "97", "96", False), ("pv_charge", -1000, "91", "90", False),
 ])
@@ -616,7 +616,7 @@ async def test_recovery_completion_during_a_max_soc_restart_confirms_the_existin
     (29.9, 35, 0, 36, 65), (29.9, 35, 0.15, 36, 65), (30, 35, 0.15, 36, None),
 ], ids=["individual", "batched", "late_batch", "prompt_before_deadline", "delayed_before_deadline", "at_deadline"])
 async def test_max_soc_restart_requires_uninterrupted_demand_across_control_ticks(
-    restart_hass, saved_max_soc_pause, monkeypatch, source, watts, target, intermediate, interrupted,
+    restart_hass, saved_max_soc_pause, monkeypatch, source, watts, gx_minimum, intermediate, interrupted,
     interrupt_at, return_at, callback_delay, finish_write_at, resumes_at,
 ):
     monkeypatch.setattr(dt_util, "DEFAULT_TIME_ZONE", ZoneInfo("Asia/Kolkata"))
@@ -628,7 +628,7 @@ async def test_max_soc_restart_requires_uninterrupted_demand_across_control_tick
         pv_slot = {"hour": now.hour, "action": "pv_charge"}
         if source == "charge":
             await hass.services.async_call(DOMAIN, "set_hour_action", pv_slot, blocking=True)
-        hass.states.async_set(GX, target, percent)
+        hass.states.async_set(GX, gx_minimum, percent)
         hass.states.async_set(SOC, "92")
         await coord.async_refresh()
         assert float(hass.states.get(RAM).state) == 0
@@ -644,7 +644,7 @@ async def test_max_soc_restart_requires_uninterrupted_demand_across_control_tick
         assert hass.states.get(ACTION).state == source
         assert float(hass.states.get(RAM).state) == watts
 
-        readings = ((interrupt_at, intermediate), (return_at, target))
+        readings = ((interrupt_at, intermediate), (return_at, gx_minimum))
         if finish_write_at is None:
             for seconds, value in readings:
                 now = start + timedelta(seconds=seconds)
@@ -1322,16 +1322,16 @@ async def test_active_recovery_obeys_upper_soc_protection_and_hysteresis(start_h
         assert status.attributes["soc_recovery_paused_by_max_soc"] is False
 
 
-@pytest.mark.parametrize(("entity", "trigger_soc", "running_soc", "target", "readings", "remaining_target"), [
+@pytest.mark.parametrize(("entity", "trigger_soc", "running_soc", "gx_minimum", "readings", "remaining_target"), [
     (SOC, "92", "94", "97", ("95", "94"), 97),
     (GX, "18", "19", "20", ("18", "20"), None),
 ])
 async def test_recovery_keeps_each_reading_queued_during_a_permanent_setpoint_write(
-    start_hass, entity, trigger_soc, running_soc, target, readings, remaining_target,
+    start_hass, entity, trigger_soc, running_soc, gx_minimum, readings, remaining_target,
 ):
     percent = {"unit_of_measurement": "%"}
     async with start_hass(
-        0, 0, "5", pricing={CONF_GX_MINIMUM_SOC_ENTITY: GX}, extra_states={GX: (target, percent)},
+        0, 0, "5", pricing={CONF_GX_MINIMUM_SOC_ENTITY: GX}, extra_states={GX: (gx_minimum, percent)},
     ) as (hass, coord):
         await select_mode(hass, "manual")
         hass.states.async_set(SOC, trigger_soc)

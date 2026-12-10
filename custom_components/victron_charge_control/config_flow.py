@@ -76,26 +76,37 @@ OPTIONAL_DATA_KEYS = OPTIONAL_ENTITY_KEYS + FORMULA_KEYS + (
     CONF_SOC_RECOVERY_OFFSET, CONF_SOC_RECOVERY_TARGET_OFFSET,
 )
 
+RECOVERY_OFFSETS = (
+    (CONF_SOC_RECOVERY_OFFSET, DEFAULT_SOC_RECOVERY_OFFSET, 1),
+    (CONF_SOC_RECOVERY_TARGET_OFFSET, DEFAULT_SOC_RECOVERY_TARGET_OFFSET, 0),
+)
+MAX_RECOVERY_OFFSET = 4
+
+
+class _RecoveryOffsetSelector(selector.NumberSelector):
+    """Keep JSON booleans from being coerced into numeric offsets."""
+
+    def __call__(self, data: Any) -> float:
+        if isinstance(data, bool):
+            raise vol.Invalid("Expected a numeric recovery offset")
+        return super().__call__(data)
+
 
 def _recovery_fields(current: dict[str, Any]) -> dict:
-    return {
+    fields = {
         vol.Optional(
             CONF_GX_MINIMUM_SOC_ENTITY,
             description={"suggested_value": current.get(CONF_GX_MINIMUM_SOC_ENTITY)},
         ): selector.EntitySelector(
             selector.EntitySelectorConfig(domain=["number", "sensor", "input_number"]),
         ),
-        vol.Optional(
-            CONF_SOC_RECOVERY_OFFSET,
-            description={"suggested_value": current.get(CONF_SOC_RECOVERY_OFFSET, DEFAULT_SOC_RECOVERY_OFFSET)},
-        ): selector.NumberSelector(selector.NumberSelectorConfig(min=1, max=4, step=1)),
-        vol.Optional(
-            CONF_SOC_RECOVERY_TARGET_OFFSET,
-            description={"suggested_value": current.get(
-                CONF_SOC_RECOVERY_TARGET_OFFSET, DEFAULT_SOC_RECOVERY_TARGET_OFFSET,
-            )},
-        ): selector.NumberSelector(selector.NumberSelectorConfig(min=0, max=4, step=1)),
     }
+    for key, default, minimum in RECOVERY_OFFSETS:
+        field = vol.Optional(key, description={"suggested_value": current.get(key, default)})
+        fields[field] = _RecoveryOffsetSelector(
+            selector.NumberSelectorConfig(min=minimum, max=MAX_RECOVERY_OFFSET, step=1)
+        )
+    return fields
 
 
 def _pricing_fields(current: dict[str, Any]) -> dict:
@@ -177,11 +188,11 @@ def _replan_if_pricing_changed(entry: ConfigEntry, data: dict[str, Any]) -> None
 def _validate_entities(hass: Any, user_input: dict[str, Any]) -> dict[str, str]:
     """Validate entity references and normalize the submitted formula text."""
     errors: dict[str, str] = {}
-    for key, minimum in ((CONF_SOC_RECOVERY_OFFSET, 1), (CONF_SOC_RECOVERY_TARGET_OFFSET, 0)):
+    for key, _, minimum in RECOVERY_OFFSETS:
         if key not in user_input:
             continue
         offset = user_input[key]
-        if isinstance(offset, bool) or offset not in range(minimum, 5):
+        if isinstance(offset, bool) or offset not in range(minimum, MAX_RECOVERY_OFFSET + 1):
             errors[key] = f"invalid_{key}"
         else:
             user_input[key] = int(offset)

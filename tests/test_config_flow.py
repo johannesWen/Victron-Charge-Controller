@@ -148,7 +148,9 @@ async def test_recovery_target_offset_in_setup_and_entry_edits(flow_hass, route,
     async def submit(manager, form, suggested, new):
         field = next(field for field in form["data_schema"].schema if field == key)
         assert field.description["suggested_value"] == suggested
-        for invalid in (-1, 5):
+        number = form["data_schema"].schema[field].serialize()["selector"]["number"]
+        assert (number["min"], number["max"], number["step"]) == (0, 4, 1)
+        for invalid in (-1, 5, False, True):
             with pytest.raises(InvalidData):
                 await manager.async_configure(form["flow_id"], {**MOCK_CONFIG_DATA, key: invalid})
         form = await manager.async_configure(form["flow_id"], {**MOCK_CONFIG_DATA, key: 1.5})
