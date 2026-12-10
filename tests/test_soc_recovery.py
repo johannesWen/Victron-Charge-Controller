@@ -88,7 +88,7 @@ async def stalled_plan_retry(hass, coord, plan_read_error):
             await retry
 
 
-async def test_recovery_reaches_the_live_minimum_before_returning_to_idle(start_hass):
+async def test_recovery_with_no_saved_offset_charges_one_point_above_the_live_minimum(start_hass):
     async with start_hass(
         0, 0, "5", pricing={"gx_minimum_soc_entity": GX},
         extra_states={GX: ("20", {"unit_of_measurement": "%"})},
@@ -97,10 +97,10 @@ async def test_recovery_reaches_the_live_minimum_before_returning_to_idle(start_
         await select_mode(hass, "manual")
 
         for soc, action, watts, target in (
-            (19, "idle", 0, None),
-            (18, "charge", 3000, 20),
-            (19, "charge", 3000, 20),
-            (20, "idle", 0, None),
+            (18.1, "idle", 0, None),
+            (18, "charge", 3000, 21),
+            (20, "charge", 3000, 21),
+            (21, "idle", 0, None),
         ):
             hass.states.async_set(SOC, str(soc))
             await coord.async_refresh()
@@ -128,9 +128,10 @@ async def test_recovery_preempts_and_resumes_the_current_slot(start_hass, mode, 
         }, blocking=True)
         for soc, action, watts, target in (
             (19, slot, slot_watts, None),
-            (17, "charge", 3000, 20),
-            (20, slot, slot_watts, None),
-            (18, "charge", 3000, 20),
+            (17, "charge", 3000, 21),
+            (20, "charge", 3000, 21),
+            (21, slot, slot_watts, None),
+            (18, "charge", 3000, 21),
         ):
             hass.states.async_set(SOC, str(soc))
             await coord.async_refresh()
@@ -142,7 +143,7 @@ async def test_recovery_preempts_and_resumes_the_current_slot(start_hass, mode, 
 
 @pytest.mark.parametrize("underway", [True, False])
 async def test_restart_at_intermediate_soc_resumes_only_unfinished_recovery(restart_hass, underway):
-    states = {GX: ("20", {"unit_of_measurement": "%"}), SOC: ("19", {})}
+    states = {GX: ("20", {"unit_of_measurement": "%"}), SOC: ("20.5", {})}
     async with restart_hass(
         0, 0, "5", pricing={"gx_minimum_soc_entity": GX}, extra_states=states,
     ) as (hass, coord):
@@ -150,14 +151,14 @@ async def test_restart_at_intermediate_soc_resumes_only_unfinished_recovery(rest
         if underway:
             hass.states.async_set(SOC, "18")
             await coord.async_refresh()
-            hass.states.async_set(SOC, "19")
+            hass.states.async_set(SOC, "20.5")
         await coord.async_refresh()
         assert float(hass.states.get(RAM).state) == (3000 if underway else 0)
 
     async with restart_hass(0, 0, "5", extra_states=states) as (hass, _):
         status = hass.states.get(ACTION)
         assert status.state == ("charge" if underway else "idle")
-        assert status.attributes["soc_recovery_target"] == (20 if underway else None)
+        assert status.attributes["soc_recovery_target"] == (21 if underway else None)
         assert status.attributes["soc_recovery_pause_reason"] is None
         assert float(hass.states.get(RAM).state) == (3000 if underway else 0)
 
@@ -191,8 +192,38 @@ async def test_operator_cancellation_survives_immediate_reenable_and_restart(res
         assert float(hass.states.get(RAM).state) == 0
         hass.states.async_set(SOC, "18")
         await coord.async_refresh()
-        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 20
+        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 21
         assert float(hass.states.get(RAM).state) == 3000
+
+
+async def test_offset_edit_reloads_unfinished_recovery_at_the_new_target(restart_hass):
+    async with restart_hass(
+        0, 0, "5", pricing={"gx_minimum_soc_entity": GX},
+        extra_states={GX: ("20", {"unit_of_measurement": "%"}), SOC: ("18", {})},
+    ) as (hass, coord):
+        await select_mode(hass, "manual")
+        await coord.async_refresh()
+        hass.states.async_set(SOC, "20")
+        await coord.async_refresh()
+        entry = coord.config_entry
+        manager = hass.config_entries.options
+        for offset, target, watts in ((4, 24, 3000), (0, None, 0)):
+            form = await manager.async_init(entry.entry_id)
+            result = await manager.async_configure(
+                form["flow_id"], {**entry.data, "soc_recovery_target_offset": offset},
+            )
+            assert result["type"] == "create_entry"
+            await hass.async_block_till_done()
+            coord = hass.data[DOMAIN][entry.entry_id]
+            await coord.async_refresh()
+            assert hass.states.get(ACTION).attributes["soc_recovery_target"] == target
+            assert float(hass.states.get(RAM).state) == watts
+
+        for soc, target, watts in ((19, None, 0), (18, 20, 3000), (20, None, 0)):
+            hass.states.async_set(SOC, str(soc))
+            await coord.async_refresh()
+            assert hass.states.get(ACTION).attributes["soc_recovery_target"] == target
+            assert float(hass.states.get(RAM).state) == watts
 
 
 @pytest.mark.parametrize(("missing", "reason"), [
@@ -219,13 +250,13 @@ async def test_restart_waits_for_a_valid_measurement_before_resuming(restart_has
         assert status.state == "idle"
         assert status.attributes["mode"] == "manual"
         assert status.attributes["soc_recovery_pause_reason"] == reason
-        assert status.attributes["soc_recovery_target"] == (20 if missing == SOC else None)
+        assert status.attributes["soc_recovery_target"] == (21 if missing == SOC else None)
         assert float(hass.states.get(RAM).state) == 0
         hass.states.async_set(missing, *states[missing])
         await coord.async_refresh()
         status = hass.states.get(ACTION)
         assert status.state == "charge"
-        assert status.attributes["soc_recovery_target"] == 20
+        assert status.attributes["soc_recovery_target"] == 21
         assert status.attributes["soc_recovery_pause_reason"] is None
         assert float(hass.states.get(RAM).state) == 3000
 
@@ -249,7 +280,7 @@ async def test_battery_outage_requires_watchdog_reenable_before_recovery_resumes
             assert float(hass.states.get(RAM).state) == 0
         await select_mode(hass, "manual")
         await coord.async_refresh()
-        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 20
+        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 21
         assert float(hass.states.get(RAM).state) == 3000
 
 
@@ -523,7 +554,7 @@ async def test_overlapping_pv_slot_confirms_after_restarting_with_a_released_max
         await coord.async_refresh()
         assert float(hass.states.get(RAM).state) == 0
     now = start + timedelta(seconds=1)
-    states = {**saved_max_soc_pause, GX: ("94", {"unit_of_measurement": "%"})}
+    states = {**saved_max_soc_pause, GX: ("93", {"unit_of_measurement": "%"})}
     async with restart_hass(0, 0, "5", extra_states=states) as (hass, coord):
         for seconds, action, watts in ((1, "idle", 0), (30.9, "idle", 0), (31, "pv_charge", -1000)):
             now = start + timedelta(seconds=seconds)
@@ -549,7 +580,7 @@ async def test_recovery_completion_during_a_max_soc_restart_confirms_the_existin
     states = {**saved_max_soc_pause, SOC: ("92", {}), GX: ("92.5", {"unit_of_measurement": "%"})}
     async with restart_hass(0, 0, "5", extra_states=states) as (hass, coord):
         await number(coord, "pv_charge_share").async_set_native_value(50)
-        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 92.5
+        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 93.5
         assert float(hass.states.get(RAM).state) == 0
         now = start + timedelta(seconds=0.5)
         if during_restart == "gx_outage":
@@ -564,7 +595,7 @@ async def test_recovery_completion_during_a_max_soc_restart_confirms_the_existin
             await coord.async_refresh()
             assert float(hass.states.get(RAM).state) == 3000
         now = start + timedelta(seconds=1)
-        hass.states.async_set(SOC, "92.5")
+        hass.states.async_set(SOC, "93.5")
         if during_restart == "gx_outage":
             hass.states.async_set(GX, *states[GX])
         for seconds, action, watts in ((1, "idle", 0), (30.9, "idle", 0), (31, "pv_charge", -1000)):
@@ -577,8 +608,8 @@ async def test_recovery_completion_during_a_max_soc_restart_confirms_the_existin
 
 
 @pytest.mark.parametrize(("source", "watts", "target", "intermediate", "interrupted"), [
-    ("charge", 3000, "97", "92", True), ("pv_charge", -1000, "92", "97", True),
-    ("charge", 3000, "97", "96", False), ("pv_charge", -1000, "92", "91", False),
+    ("charge", 3000, "97", "91", True), ("pv_charge", -1000, "91", "97", True),
+    ("charge", 3000, "97", "96", False), ("pv_charge", -1000, "91", "90", False),
 ])
 @pytest.mark.parametrize(("interrupt_at", "return_at", "callback_delay", "finish_write_at", "resumes_at"), [
     (1, 10, 0, None, 40), (1, 10, 0, 11, 40), (1, 10, 0, 35, 40),
@@ -1041,10 +1072,10 @@ async def test_storage_retry_honors_max_soc_confirmation_for_a_regular_charge_sl
 
 
 @pytest.mark.parametrize(("initial_soc", "events", "recovers"), [
-    ("18", ("20", "19"), False),
-    ("18", ("20", "18", "19"), True),
+    ("18", ("21", "19"), False),
+    ("18", ("21", "18", "19"), True),
     ("19", ("18", "19"), True),
-    ("18", ("20", "18", "19", "cancel"), False),
+    ("18", ("21", "18", "19", "cancel"), False),
     ("19", ("cancel", "18", "19"), True),
 ])
 async def test_storage_retry_applies_completion_start_and_cancellation_in_observed_order(
@@ -1070,7 +1101,7 @@ async def test_storage_retry_applies_completion_start_and_cancellation_in_observ
             await coord.async_refresh()
             assert float(hass.states.get(RAM).state) == 0
         await retry_plan_read(hass, coord, plan_read_error)
-        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == (20 if recovers else None)
+        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == (21 if recovers else None)
         assert float(hass.states.get(RAM).state) == (3000 if recovers else 0)
 
     async with restart_hass(0, 0, "5", extra_states=states) as (hass, _):
@@ -1094,7 +1125,7 @@ async def test_store_read_merges_interleaved_measurements_and_operator_edits(
     async with restart_hass(0, 0, "5", extra_states=states) as (hass, coord):
         async with stalled_plan_retry(hass, coord, plan_read_error):
             if events == "completion":
-                hass.states.async_set(SOC, "20")
+                hass.states.async_set(SOC, "21")
             else:
                 permission = {"entity_id": "switch.victron_charge_control_charge_allowed"}
                 with pytest.raises(HomeAssistantError, match="persist SOC recovery cancellation"):
@@ -1103,7 +1134,7 @@ async def test_store_read_merges_interleaved_measurements_and_operator_edits(
                     hass.states.async_set(SOC, "18")
                 await hass.services.async_call("switch", "turn_on", permission, blocking=True)
             hass.states.async_set(SOC, "19")
-        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == (20 if recovers else None)
+        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == (21 if recovers else None)
         assert float(hass.states.get(RAM).state) == (3000 if recovers else 0)
 
 
@@ -1185,7 +1216,7 @@ async def test_explicit_control_takes_priority_over_recovery(start_hass, control
         for soc in (18, 19):
             hass.states.async_set(SOC, str(soc))
             await coord.async_refresh()
-        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 20
+        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 21
         permission = {"entity_id": "switch.victron_charge_control_charge_allowed"}
         if control == "charge_permission":
             await hass.services.async_call("switch", "turn_off", permission, blocking=True)
@@ -1202,7 +1233,7 @@ async def test_explicit_control_takes_priority_over_recovery(start_hass, control
         else:
             await select_mode(hass, "manual")
         await coord.async_refresh()
-        assert hass.states.get(ACTION).attributes.get("soc_recovery_target") == (20 if resumes else None)
+        assert hass.states.get(ACTION).attributes.get("soc_recovery_target") == (21 if resumes else None)
         assert float(hass.states.get(RAM).state) == (3000 if resumes else 0)
 
 
@@ -1219,7 +1250,7 @@ async def test_offset_boundary_and_live_gx_target_change(start_hass, offset, sta
             assert float(hass.states.get(RAM).state) == watts
 
         # A GX-only event must update the action without another SOC report or periodic refresh.
-        for minimum, target, watts in ((23, 23, 3000), (19, None, 0)):
+        for minimum, target, watts in ((31.12, 32.12, 3000), (18.5, None, 0)):
             hass.states.async_set(GX, str(minimum), {"unit_of_measurement": "%"})
             async with asyncio.timeout(4):
                 while hass.states.get(ACTION).attributes.get("soc_recovery_target") != target:
@@ -1229,14 +1260,44 @@ async def test_offset_boundary_and_live_gx_target_change(start_hass, offset, sta
 
 async def test_decimal_gx_minimum_starts_at_the_exact_default_offset(start_hass):
     async with start_hass(
-        0, 0, "5", pricing={"gx_minimum_soc_entity": GX},
+        0, 0, "5", pricing={"gx_minimum_soc_entity": GX, "soc_recovery_target_offset": 4},
         extra_states={GX: ("33.3", {"unit_of_measurement": "%"})},
     ) as (hass, coord):
         await select_mode(hass, "manual")
-        for soc, watts in (("31.300000000000004", 0), ("31.3", 3000)):
+        for soc, watts, target in (
+            ("31.300000000000004", 0, None), ("31.3", 3000, 37.3),
+            ("37.29", 3000, 37.3), ("37.3", 0, None),
+        ):
             hass.states.async_set(SOC, soc)
             await coord.async_refresh()
+            assert hass.states.get(ACTION).attributes["soc_recovery_target"] == target
             assert float(hass.states.get(RAM).state) == watts
+
+
+@pytest.mark.parametrize("raise_max_soc", [False, True])
+async def test_buffer_uses_available_room_below_live_max_soc(start_hass, raise_max_soc):
+    async with start_hass(
+        0, 0, "5", pricing={"gx_minimum_soc_entity": GX, "soc_recovery_target_offset": 3},
+        extra_states={GX: ("94", {"unit_of_measurement": "%"}), SOC: ("92", {})},
+    ) as (hass, coord):
+        await select_mode(hass, "manual")
+        await coord.async_refresh()
+        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 95
+        assert float(hass.states.get(RAM).state) == 3000
+        if raise_max_soc:
+            await number(coord, "max_soc").async_set_native_value(99)
+        hass.states.async_set(SOC, "95")
+        await coord.async_refresh()
+        if raise_max_soc:
+            assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 97
+            assert float(hass.states.get(RAM).state) == 3000
+            await number(coord, "max_soc").async_set_native_value(95)
+            await coord.async_refresh()
+        status = hass.states.get(ACTION)
+        assert status.state == "idle"
+        assert status.attributes["soc_recovery_target"] is None
+        assert status.attributes["soc_recovery_paused_by_max_soc"] is False
+        assert float(hass.states.get(RAM).state) == 0
 
 
 async def test_active_recovery_obeys_upper_soc_protection_and_hysteresis(start_hass):
@@ -1263,7 +1324,7 @@ async def test_active_recovery_obeys_upper_soc_protection_and_hysteresis(start_h
 
 @pytest.mark.parametrize(("entity", "trigger_soc", "running_soc", "target", "readings", "remaining_target"), [
     (SOC, "92", "94", "97", ("95", "94"), 97),
-    (GX, "18", "19", "20", ("19", "20"), None),
+    (GX, "18", "19", "20", ("18", "20"), None),
 ])
 async def test_recovery_keeps_each_reading_queued_during_a_permanent_setpoint_write(
     start_hass, entity, trigger_soc, running_soc, target, readings, remaining_target,
@@ -1415,7 +1476,7 @@ async def test_recovery_idles_pv_export_while_awaiting_charge_restart(start_hass
                 assert status.attributes["soc_recovery_target"] == target
                 assert status.attributes["soc_recovery_paused_by_max_soc"] is False
 
-            hass.states.async_set(GX, "91", {"unit_of_measurement": "%"})
+            hass.states.async_set(GX, "90", {"unit_of_measurement": "%"})
             await coord.async_refresh()
             status = hass.states.get(ACTION)
             assert status.state == "pv_charge"
@@ -1480,7 +1541,7 @@ async def test_invalid_gx_reading_leaves_ordinary_control_available(start_hass):
         await coord.async_refresh()
         status = hass.states.get(ACTION)
         assert status.state == "charge"
-        assert status.attributes["soc_recovery_target"] == 20
+        assert status.attributes["soc_recovery_target"] == 21
         assert status.attributes["soc_recovery_pause_reason"] is None
         assert float(hass.states.get(RAM).state) == 3000
 
@@ -1510,7 +1571,7 @@ async def test_unavailable_gx_blocks_export_until_live_target_is_reached(start_h
         assert float(hass.states.get(RAM).state) == 0
 
         # A lower live target completes recovery and immediately releases the slot.
-        hass.states.async_set(GX, "19", {"unit_of_measurement": "%"})
+        hass.states.async_set(GX, "18", {"unit_of_measurement": "%"})
         await coord.async_refresh()
         status = hass.states.get(ACTION)
         assert status.state == slot
@@ -1532,7 +1593,7 @@ async def test_gx_target_reached_during_a_ram_write_corrects_the_command(start_h
             if entity_id == RAM:
                 ram_writes.append(value)
                 if value == 3000:
-                    hass.states.async_set(GX, "18", {"unit_of_measurement": "%"})
+                    hass.states.async_set(GX, "17", {"unit_of_measurement": "%"})
             hass.states.async_set(entity_id, str(value))
 
         hass.services.async_register("number", "set_value", change_minimum_during_write)
@@ -1568,7 +1629,7 @@ async def test_meter_pauses_recovery_without_losing_live_target_or_charge_permis
             await coord.async_refresh()
             status = hass.states.get(ACTION)
             assert status.state == "idle"
-            assert status.attributes["soc_recovery_target"] == 20
+            assert status.attributes["soc_recovery_target"] == 21
             assert status.attributes["soc_recovery_pause_reason"] == reason
             assert status.attributes["soc_recovery_paused_by_max_soc"] is False
             assert hass.states.get(meter).attributes["limit_status"] == reason
@@ -1579,7 +1640,7 @@ async def test_meter_pauses_recovery_without_losing_live_target_or_charge_permis
         hass.states.async_set(grid, "-6000", {"unit_of_measurement": "W", "device_class": "power"})
         await coord.async_refresh()
         assert hass.states.get(ACTION).state == "charge"
-        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 20
+        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 21
         assert hass.states.get(ACTION).attributes["soc_recovery_pause_reason"] is None
         assert 0 < float(hass.states.get(RAM).state) <= 5000
 
@@ -1641,13 +1702,13 @@ async def test_grid_only_recovery_retains_priority_until_independent_charge_reac
 
             status = hass.states.get(ACTION)
             assert status.state == ("idle" if reason else "charge")
-            assert status.attributes["soc_recovery_target"] == 20
+            assert status.attributes["soc_recovery_target"] == 21
             assert status.attributes["soc_recovery_pause_reason"] == reason
             assert hass.states.get(meter).attributes["estimated_charge_w"] == charge_w
             assert float(hass.states.get(RAM).state) == ram_w
 
         # An independent charge supplies the last SOC increase and releases the PV slot.
-        hass.states.async_set(SOC, "20")
+        hass.states.async_set(SOC, "21")
         await coord.async_refresh()
         status = hass.states.get(ACTION)
         assert status.state == "pv_charge"
@@ -1677,7 +1738,7 @@ async def test_recovery_uses_a_settled_pair_within_twelve_seconds(
         await select_mode(hass, "manual")
         hass.states.async_set(SOC, "18")
         await coord.async_refresh()
-        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 20
+        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 21
         assert float(hass.states.get(RAM).state) == 5000
 
         readings = [(grid, "5000"), (battery, "3500")]
