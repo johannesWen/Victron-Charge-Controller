@@ -18,8 +18,15 @@ You can also set a schedule or control your Victron ESS from a dashboard or auto
 
 **[Install Victron Charge Controller](https://johanneswen.github.io/Victron-Charge-Controller/getting-started/installation/)** · [Documentation](https://johanneswen.github.io/Victron-Charge-Controller/) · [Contributing](dev/README.md)
 
-![Victron Charge Controller Overview card](docs/assets/screenshots/overview_card.png)
+## Lovelace card views
 
+| Overview | History |
+| :---: | :---: |
+| <img src="docs/assets/screenshots/overview_card.png" width="400" alt="Force Charge mode and the grid setpoint breakdown"> | <img src="docs/assets/screenshots/costs_card.png" width="370" alt="Daily electricity costs, revenue and net balance"> |
+
+| Plan | Settings |
+| :---: | :---: |
+| <img src="docs/assets/screenshots/plan_card.png" width="376" alt="Electricity prices and scheduled charging and discharging for today and tomorrow"><br><br><img src="docs/assets/screenshots/forecast_card.png" width="376" alt="PV forecast overlaid on electricity prices for both days"> | <img src="docs/assets/screenshots/settings_card.png" width="390" alt="Battery limits, grid settings, price formulas and blocked hours"> |
 
 ## Prerequisites
 
