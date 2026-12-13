@@ -515,6 +515,55 @@ const ranges = templates => templates.filter(node => node.strings.join('').inclu
 const thresholdLines = templates => templates.filter(node => node.strings.join('').includes('class="threshold-line-group"'));
 const plain = value => JSON.parse(JSON.stringify(value));
 
+for (const [state, gridSource, service] of [
+  ['off', 'sensor.grid_power', 'turn_on'],
+  ['on', 'sensor.grid_power', 'turn_off'],
+  ['on', null, 'turn_off'],
+  ['off', null, null],
+  [null, null, null],
+  ['unknown', 'sensor.grid_power', null],
+  ['unavailable', 'sensor.grid_power', null],
+]) {
+  test(`Settings Measured Grid Import Limit handles ${state ?? 'missing'} with ${gridSource ?? 'no grid power sensor'}`, () => {
+    const { card, templates, calls, states, prefix } = setup();
+    const entityId = `switch.${prefix}_measured_grid_import_limit`;
+    if (state !== null) states[entityId] = { state, attributes: { grid_source_entity: gridSource } };
+    states[`number.${prefix}_max_grid_setpoint`] = { state: '3000', attributes: {} };
+    card.setConfig({ ...card.config, view: 'settings' });
+    card.render();
+    const toggles = templates.filter(node => node.strings.join('').includes('class="control-row toggle-row"')
+      && node.rendered.includes('aria-label=Measured Grid Import Limit'));
+    assert.equal(toggles.length, 1, 'one standalone Measured Grid Import Limit toggle');
+    const [toggle] = toggles;
+    const gridSettings = templates.find(node => node.rendered.includes('<span>Grid Settings</span>')
+      && node.strings.join('').includes('class="section"'));
+    assert.match(gridSettings.rendered, /aria-label=Max Grid Setpoint[\s\S]*aria-label=Measured Grid Import Limit/);
+    assert.equal(binding(toggle, '.checked'), state === 'on');
+    assert.equal(binding(toggle, '.disabled'), service === null);
+    assert.deepEqual(calls, []);
+    binding(toggle, '@change')();
+    assert.deepEqual(plain(calls), service ? [['switch', service, { entity_id: entityId }]] : []);
+  });
+}
+
+test('Settings Measured Grid Import Limit help opens while the toggle is disabled', () => {
+  const { card, templates, states, prefix } = setup();
+  states[`switch.${prefix}_measured_grid_import_limit`] = { state: 'off', attributes: {} };
+  card.setConfig({ ...card.config, view: 'settings' });
+  card.render();
+  const label = templates.find(node => node.rendered.includes('aria-label=Help for Measured Grid Import Limit'));
+  assert.ok(label);
+  assert.match(label.rendered, /<button type="button"[^>]*aria-haspopup="dialog"/);
+  card._openHelp = topic => { card._helpOpen = true; card._helpTopic = topic; };
+  binding(label, '@click')({ currentTarget: {} });
+  assert.equal(card._helpTopic.key, 'measured_grid_import_limit');
+  const rendered = card._renderHelpDialog('settings', 'Settings');
+  assert.match(rendered, /role="dialog" aria-modal="true" aria-label=Measured Grid Import Limit/);
+  assert.match(rendered, /Grid power sensor/i);
+  assert.match(rendered, /Max Grid Setpoint/);
+  assert.match(rendered, /Grid charging pauses/);
+});
+
 for (const mode of ['off', 'auto', 'manual', 'force_charge', 'force_discharge']) {
   test(`Relative Auto Mode binds the configured prefix and remains available in ${mode}`, () => {
     const { card, templates, calls, prefix } = relativeSetup('off', mode);
@@ -634,7 +683,7 @@ for (const relative of ['off', 'on']) test(`every Settings help dialog has an ex
     }
   }
   assert.ok(topics.has('price_formulas'));
-  assert.equal(topics.size, 31, 'all Settings help topics are reachable');
+  assert.equal(topics.size, 32, 'all Settings help topics are reachable');
   card._helpTopic = null;
   assert.match(card._renderHelpDialog('settings', 'Settings'), /SOC means battery level/);
   assert.equal(calls.length, 0);

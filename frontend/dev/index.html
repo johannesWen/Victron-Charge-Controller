@@ -220,6 +220,7 @@
       // switches
       [e('switch','charge_allowed')]:           { state: 'on', attributes: {} },
       [e('switch','discharge_allowed')]:        { state: 'on', attributes: {} },
+      [e('switch','measured_grid_import_limit')]: { state: 'off', attributes: { grid_source_entity: 'sensor.grid_power' } },
       [e('switch','grid_feed_in_control')]:     { state: 'on', attributes: {} },
       [e('switch','control_dc_coupled_feed_in')]: { state: 'off', attributes: {} },
       // numbers – charge/discharge

@@ -272,6 +272,14 @@ const SETTINGS_HELP = {
     'Example: Charge Power requests 5000 W, but Max Grid Setpoint is 3000 W. The grid target is limited to 3000 W, even if Grid Consumer asks for more.',
     'The controller keeps active targets between Min and Max Grid Setpoint. Off uses Idle Setpoint directly. Actual grid power also depends on the Victron system, solar power and household loads.',
   ],
+  measured_grid_import_limit: [
+    'The controller reads your grid meter. When your home uses more power, the controller can slow down or pause battery charging.',
+    'Choose a Grid power sensor in the integration settings. Set Max Grid Setpoint to the most power you want to take from the grid, then turn on this switch.',
+    'For example, if the limit is 5000 W and your home uses 4000 W from the grid, that leaves up to 1000 W for the battery.',
+    'This works during scheduled charging, Force Charge and SOC recovery (when the battery level is too low).',
+    'Grid charging pauses if the meter reading is missing, invalid or more than 2 minutes old.',
+    'Your home can still draw more than the limit if appliances use more power or the inverter needs time to respond.',
+  ],
   cheapest_hours_auto_charge: [
     'In Absolute mode, sets the total time Auto may choose for grid charging. It chooses the cheapest available periods at or below Charge Price Threshold, from now onward. Those periods can be on different days.',
     'Example: 1 h can select four 15-minute periods. A setting of 0.25 h means 15 minutes. If your price feed has only whole-hour periods, 0.25 h cannot select any of them. The controller never splits a price period to fit.',
@@ -1770,6 +1778,9 @@ class VictronChargeControllerCard extends LitElement {
   }
 
   _renderControlsView() {
+    const importLimit = this._state('switch', 'measured_grid_import_limit');
+    const importLimitUnavailable = importLimit?.state !== 'on'
+      && (importLimit?.state !== 'off' || !importLimit.attributes?.grid_source_entity);
     const feedIn = this._val('switch', 'grid_feed_in_control') === 'on';
     const relative = this._relativeAutoMode();
     const relativeUnavailable = !['on', 'off'].includes(this._val('switch', 'relative_auto_mode'));
@@ -1801,6 +1812,8 @@ class VictronChargeControllerCard extends LitElement {
         ${this._renderSlider('Idle Setpoint', 'idle_setpoint', ' W')}
         ${this._renderSlider('Min Grid Setpoint', 'min_grid_setpoint', ' W')}
         ${this._renderSlider('Max Grid Setpoint', 'max_grid_setpoint', ' W')}
+        ${this._renderToggle('Measured Grid Import Limit', 'measured_grid_import_limit', importLimitUnavailable,
+          importLimitUnavailable ? 'Switch unavailable. Check that you selected a Grid power sensor in the integration settings.' : '')}
       `)}
 
       <!-- Keep automatic scheduling settings available in every control mode. -->
