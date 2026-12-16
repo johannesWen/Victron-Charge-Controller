@@ -16,6 +16,12 @@ Victron Charge Controller schedules battery charging and discharging in Home Ass
 It uses EPEX Spot prices to charge during cheap periods and discharge during expensive periods.
 You can also set a schedule or control your Victron ESS from a dashboard or automation.
 
+> [!WARNING]
+> **Use at your own risk.** Victron Charge Controller is provided “as is” without any warranty.
+> To the extent permitted by law, the authors and copyright holders accept no liability for any
+> damage resulting from its use, including damage to batteries, inverters, or other equipment.
+> See the [MIT License](LICENSE) for details.
+
 **[Install Victron Charge Controller](https://johanneswen.github.io/Victron-Charge-Controller/getting-started/installation/)** · [Documentation](https://johanneswen.github.io/Victron-Charge-Controller/) · [Contributing](dev/README.md)
 
 ## Lovelace card views

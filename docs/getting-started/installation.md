@@ -1,5 +1,11 @@
 # Installation
 
+!!! warning "Use at your own risk."
+    Victron Charge Controller is provided “as is” without any warranty.
+    To the extent permitted by law, the authors and copyright holders accept no liability for any
+    damage resulting from its use, including damage to batteries, inverters, or other equipment.
+    See the [MIT License](https://github.com/johannesWen/Victron-Charge-Controller/blob/main/LICENSE) for details.
+
 ## Requirements
 
 | Component | Purpose |
