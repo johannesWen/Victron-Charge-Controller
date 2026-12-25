@@ -1,0 +1,24 @@
+name: victron-gx-lab
+
+x-lab: &lab
+  build: .
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop: [ALL]
+
+services:
+  simulator:
+    <<: *lab
+    profiles: [gx]
+    ports:
+      - "127.0.0.1:8443:8443"
+      - "127.0.0.1:8883:8883"
+      - "127.0.0.1:1901:1901/udp"
+  tests:
+    <<: *lab
+    profiles: [test]
+    network_mode: none
+    volumes:
+      - ../../custom_components/victron_charge_control/victron:/lab/custom_components/victron_charge_control/victron:ro
+    command: python -m pytest dev/gx/tests

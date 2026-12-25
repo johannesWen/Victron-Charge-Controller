@@ -9,7 +9,6 @@ import voluptuous as vol
 
 from homeassistant.config_entries import (
     ConfigEntry,
-    ConfigFlow,
     ConfigFlowResult,
     OptionsFlow,
 )
@@ -48,6 +47,8 @@ from .const import (
     TARIFF_FORMULAS,
 )
 from .tariffs import validated_formula
+from .victron import is_gx_entry
+from .victron.config_flow import GXConfigFlow
 from .writable_entities import writable_entity_conflicts
 
 REQUIRED_ENTITY_KEYS = (
@@ -279,7 +280,7 @@ class _TariffForm:
         return unchanged
 
 
-class VictronChargeControlConfigFlow(_TariffForm, ConfigFlow, domain=DOMAIN):
+class VictronChargeControlConfigFlow(_TariffForm, GXConfigFlow, domain=DOMAIN):
     """Handle a config flow for Victron Charge Control."""
 
     VERSION = 1
@@ -290,6 +291,9 @@ class VictronChargeControlConfigFlow(_TariffForm, ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Add the RAM actuator without replacing the entry or stored plan."""
         entry = self._get_reconfigure_entry()
+        if is_gx_entry(entry):
+            self._entry = entry
+            return await self.async_step_connect()
         errors = {}
         data = None
         if user_input is not None:
@@ -311,6 +315,12 @@ class VictronChargeControlConfigFlow(_TariffForm, ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    @classmethod
+    @callback
+    def async_supports_options_flow(cls, config_entry: ConfigEntry) -> bool:
+        """The read-only GX connection is edited through Reconfigure."""
+        return not is_gx_entry(config_entry)
+
     @staticmethod
     @callback
     def async_get_options_flow(
@@ -319,7 +329,11 @@ class VictronChargeControlConfigFlow(_TariffForm, ConfigFlow, domain=DOMAIN):
         """Get the options flow handler."""
         return VictronChargeControlOptionsFlow(config_entry)
 
-    async def async_step_user(
+    async def async_step_user(self, user_input=None) -> ConfigFlowResult:
+        """Choose local GX monitoring or the existing entity controller."""
+        return self.async_show_menu(step_id="user", menu_options=["connect", "entities"])
+
+    async def async_step_entities(
         self,
         user_input: dict[str, Any] | None = None,
     ) -> ConfigFlowResult:
@@ -340,7 +354,7 @@ class VictronChargeControlConfigFlow(_TariffForm, ConfigFlow, domain=DOMAIN):
                 )
 
         return self.async_show_form(
-            step_id="user",
+            step_id="entities",
             data_schema=self.add_suggested_values_to_schema(STEP_USER_DATA_SCHEMA, user_input or {}),
             errors=errors,
         )

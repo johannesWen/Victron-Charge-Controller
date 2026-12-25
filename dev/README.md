@@ -3,6 +3,20 @@
 This directory contains the Home Assistant dev configuration used to test the
 Victron Charge Control integration together with its bundled Lovelace card.
 
+For native MQTT development, use the [isolated GX simulator](gx/README.md).
+The Home Assistant setup below uses the v2 dummy entities. Keep both environments
+disconnected from live battery and grid hardware.
+
+## V2 regression baseline
+
+At `dc29262` on Python 3.14.10 with `requirements-dev.txt`, all 1,977 tests passed
+with 181 warnings. The coverage XML reports 4,404 of 4,492 lines covered (98.04%),
+with 88 missed. Run the same command from the repository root to compare changes.
+
+```bash
+pytest --cov=custom_components --cov-report=xml --cov-report=term
+```
+
 ## Using the devcontainer
 
 With Docker Compose v2.24.4+ and the VS Code Dev Containers extension installed, open
@@ -50,6 +64,12 @@ input in Dev Controls. The integration writes the discharge limit (`0 W` to bloc
 For an existing dev instance, restart Home Assistant to load the new entities,
 then select them in the Charge Control integration's configuration; bootstrap
 preserves existing entity selections and settings.
+
+The bootstrap only connects directly to `http://homeassistant:8123`. It rejects
+other `HA_DEV_URL` values and redirects, and ignores proxy settings. Before
+onboarding or login it checks `/local/victron-simulator.json`, a read-only marker
+mounted by the devcontainer Compose override. Matching entity names alone do
+not authorize setup. If the marker is missing, rebuild the devcontainer.
 
 The bootstrap uses Home Assistant's onboarding and config-flow APIs. It runs on
 each start, preserves existing users and configured integration settings, and
