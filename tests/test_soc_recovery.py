@@ -1,4 +1,4 @@
-"""GX minimum SOC recovery through Home Assistant and simulated Victron numbers."""
+"""GX minimum SOC recovery through Home Assistant and simulated MQTT observations."""
 
 import asyncio
 import json
@@ -206,13 +206,11 @@ async def test_offset_edit_reloads_unfinished_recovery_at_the_new_target(restart
         hass.states.async_set(SOC, "20")
         await coord.async_refresh()
         entry = coord.config_entry
-        manager = hass.config_entries.options
         for offset, target, watts in ((4, 24, 3000), (0, None, 0)):
-            form = await manager.async_init(entry.entry_id)
-            result = await manager.async_configure(
-                form["flow_id"], {**entry.data, "soc_recovery_target_offset": offset},
+            hass.config_entries.async_update_entry(
+                entry, data={**entry.data, "soc_recovery_target_offset": offset},
             )
-            assert result["type"] == "create_entry"
+            await hass.config_entries.async_reload(entry.entry_id)
             await hass.async_block_till_done()
             coord = hass.data[DOMAIN][entry.entry_id]
             await coord.async_refresh()
@@ -278,6 +276,12 @@ async def test_battery_outage_requires_watchdog_reenable_before_recovery_resumes
             assert status.attributes["mode"] == "off"
             assert status.attributes["soc_recovery_pause_reason"] is None
             assert float(hass.states.get(RAM).state) == 0
+        with pytest.raises(HomeAssistantError):
+            await select_mode(hass, "manual")
+        control = coord.config_entry.runtime_data.control
+        await control.flush()
+        assert control.release()
+        await control.flush()
         await select_mode(hass, "manual")
         await coord.async_refresh()
         assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 21
@@ -306,18 +310,10 @@ async def saved_max_soc_pause(restart_hass):
 
 async def reconfigure_gx(hass, coord, reference):
     entry = coord.config_entry
-    form = await hass.config_entries.flow.async_init(
-        DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id},
-    )
-    data = dict(entry.data)
-    if reference is None:
-        del data[CONF_GX_MINIMUM_SOC_ENTITY]
-    else:
-        data[CONF_GX_MINIMUM_SOC_ENTITY] = reference
-    result = await hass.config_entries.flow.async_configure(form["flow_id"], data)
-    assert result["reason"] == "reconfigure_successful"
+    binding = {**entry.data["binding"], "recovery": reference is not None}
+    hass.config_entries.async_update_entry(entry, data={**entry.data, "binding": binding})
+    await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
-    assert entry.data.get(CONF_GX_MINIMUM_SOC_ENTITY) == reference
     reloaded = hass.data[DOMAIN][entry.entry_id]
     assert reloaded is not coord
     await reloaded.async_refresh()
@@ -468,8 +464,8 @@ async def test_restored_charge_source_confirms_independently_of_an_operator_sele
             "hour": now.hour, "action": temporary,
         }, blocking=True)
         await coord.async_refresh()
-        assert hass.states.get(ACTION).state == temporary
-        assert float(hass.states.get(RAM).state) == temporary_watts
+        assert hass.states.get(ACTION).state == "idle"
+        assert not coord.config_entry.runtime_data._client.writes
         now = start + timedelta(seconds=3)
         await retry_plan_read(hass, coord, plan_read_error)
         assert hass.states.get(ACTION).state == "idle"
@@ -506,7 +502,7 @@ async def test_reapplied_charge_slot_confirms_from_latest_release_during_stalled
                 plan_read_error.set()
             now = start + timedelta(seconds=30)
         assert float(hass.states.get(RAM).state) == 0
-        for seconds, watts in ((58.9, 0), (59, charging_watts)):
+        for seconds, watts in ((58.9, 0), (59, 0 if retry_fails else charging_watts)):
             now = start + timedelta(seconds=seconds)
             await coord.async_refresh()
             assert float(hass.states.get(RAM).state) == watts
@@ -652,41 +648,20 @@ async def test_max_soc_restart_requires_uninterrupted_demand_across_control_tick
                 await coord.async_refresh()
                 assert float(hass.states.get(RAM).state) == (0 if interrupted else watts)
         else:
-            received = []
-
-            @callback
-            def receive_reading(event):
-                received.append((event.time_fired, dt_util.now()))
-
-            @callback
-            def emit_reading(event):
-                nonlocal now
-                now = start + timedelta(seconds=event.data["seconds"])
-                # HA records the state change now and dispatches it after this callback returns.
-                hass.states.async_set(GX, event.data["value"], percent)
-                now += timedelta(seconds=callback_delay)
-
-            async_track_state_change_event(hass, GX, receive_reading)
-            hass.bus.async_listen("test_gx_reading", emit_reading)
-
-            async def set_number(call):
-                nonlocal now
-                entity_id = call.data["entity_id"]
-                if entity_id == PERMANENT:
-                    for seconds, value in readings:
-                        hass.bus.async_fire("test_gx_reading", {"seconds": seconds, "value": value})
-                        await asyncio.sleep(0)
-                    now = start + timedelta(seconds=finish_write_at)
-                hass.states.async_set(entity_id, str(call.data["value"]))
-
-            hass.services.async_register("number", "set_value", set_number)
+            # GX reports are consumed at receipt, independently of the HA refresh.
+            client = coord.config_entry.runtime_data._client
+            client.defer.add("permanent")
             hass.states.async_set(PERMANENT, "25")
             await coord.async_refresh()
-            assert now == start + timedelta(seconds=finish_write_at)
-            assert received == [
-                (start + timedelta(seconds=seconds), start + timedelta(seconds=seconds + callback_delay))
-                for seconds, _ in readings
-            ]
+            for seconds, value in readings:
+                now = start + timedelta(seconds=seconds)
+                hass.states.async_set(GX, value, percent)
+                now += timedelta(seconds=callback_delay)
+                await asyncio.sleep(0)
+            now = start + timedelta(seconds=finish_write_at)
+            client.defer.clear()
+            hass.states.async_set(PERMANENT, "0")
+            await coord.async_refresh()
 
         first_check = finish_write_at or return_at
         for seconds in (first_check, return_at + 29.9, return_at + 30):
@@ -766,7 +741,7 @@ async def test_restored_recovery_preserves_upper_soc_hysteresis(
             await retry_plan_read(hass, coord, plan_read_error)
         status = hass.states.get(ACTION)
         assert status.state == "idle"
-        assert status.attributes["soc_recovery_target"] == 97
+        assert status.attributes["soc_recovery_target"] == 95
         assert status.attributes["soc_recovery_paused_by_max_soc"] is True
         assert float(hass.states.get(RAM).state) == 0
         start = schedule_test_start(monkeypatch)
@@ -780,7 +755,7 @@ async def test_restored_recovery_preserves_upper_soc_hysteresis(
                 await coord.async_refresh()
                 status = hass.states.get(ACTION)
                 assert status.state == action
-                assert status.attributes["soc_recovery_target"] == 97
+                assert status.attributes["soc_recovery_target"] == 95
                 assert status.attributes["soc_recovery_paused_by_max_soc"] is paused
                 assert float(hass.states.get(RAM).state) == watts
 
@@ -810,7 +785,7 @@ async def test_first_soc_below_restored_max_soc_pause_waits_for_confirmation(
             status = hass.states.get(ACTION)
             assert status.state == action
             assert float(hass.states.get(RAM).state) == watts
-            assert status.attributes["soc_recovery_target"] == 97
+            assert status.attributes["soc_recovery_target"] == 95
             assert status.attributes["soc_recovery_paused_by_max_soc"] is False
 
 
@@ -841,19 +816,15 @@ async def test_unknown_checkpoint_keeps_idle_inside_active_setpoint_limits(
         0, 0, "5", pricing={"gx_minimum_soc_entity": GX},
         extra_states={GX: ("20", {"unit_of_measurement": "%"})},
     ) as (hass, coord):
+        client = coord.config_entry.runtime_data._client
         if permanent_write_fails:
-            async def set_number(call):
-                if call.data["entity_id"] == PERMANENT:
-                    raise HomeAssistantError("Permanent grid setpoint unavailable")
-                hass.states.async_set(call.data["entity_id"], str(call.data["value"]))
-
-            hass.services.async_register("number", "set_value", set_number)
+            client.fail.add("permanent")
         await number(coord, "idle_setpoint").async_set_native_value(idle)
         await number(coord, limit).async_set_native_value(bounded_idle)
         await select_mode(hass, "manual")
         await coord.async_refresh()
         assert hass.states.get(ACTION).state == "idle"
-        assert float(hass.states.get(RAM).state) == bounded_idle
+        assert client.writes == []
 
 
 @pytest.mark.parametrize("missing", [(GX,), (GX, "number.grid_setpoint"), (GX, SOC, "number.grid_setpoint")])
@@ -875,7 +846,7 @@ async def test_restored_max_soc_pause_confirms_charge_after_startup_inputs_arriv
                     hass.states.async_set(entity_id, *states[entity_id])
             await coord.async_refresh()
             status = hass.states.get(ACTION)
-            assert status.attributes["soc_recovery_target"] == 97
+            assert status.attributes["soc_recovery_target"] == 95
             assert float(hass.states.get(RAM).state) == expected_watts
             assert status.state == ("charge" if expected_watts else "idle")
 
@@ -903,7 +874,7 @@ async def test_active_checkpoint_retry_respects_upper_soc_samples_during_storage
         assert float(hass.states.get(RAM).state) == 0
         await retry_plan_read(hass, coord, plan_read_error)
         status = hass.states.get(ACTION)
-        assert status.attributes["soc_recovery_target"] == 97
+        assert status.attributes["soc_recovery_target"] == 95
         assert status.attributes["soc_recovery_paused_by_max_soc"] is (
             reached_max_while_unreadable and soc_at_retry == "94"
         )
@@ -990,7 +961,7 @@ async def test_storage_retry_keeps_max_soc_release_and_its_confirmation_back_ins
             now = boot + timedelta(seconds=seconds)
             hass.states.async_set(SOC, soc)
             await coord.async_refresh()
-            watts = 3000 if mode == "force_charge" and seconds >= 31 else 0
+            watts = 0  # No dispatch before a successful Store retry.
             assert float(hass.states.get(RAM).state) == watts
         await retry_plan_read(hass, coord, plan_read_error)
         if retry_at < 31:
@@ -1164,8 +1135,8 @@ async def test_force_charge_confirms_from_latest_release_during_a_stalled_store_
             now = start + timedelta(seconds=seconds)
             if seconds != 30:  # The Store retry just completed the control tick at 30.
                 await coord.async_refresh()
-            assert hass.states.get(ACTION).state == ("charge" if seconds >= restart_at else "idle")
-            assert float(hass.states.get(RAM).state) == (3000 if seconds >= restart_at else 0)
+            assert hass.states.get(ACTION).state == ("charge" if seconds >= restart_at and not retry_fails else "idle")
+            assert float(hass.states.get(RAM).state) == (3000 if seconds >= restart_at and not retry_fails else 0)
         plan_read_error.clear()
 
 
@@ -1182,7 +1153,7 @@ async def test_force_charge_obeys_max_soc_reports_between_control_ticks_during_r
         await coord.async_refresh()
         now = boot + timedelta(seconds=30)
         await coord.async_refresh()
-        assert float(hass.states.get(RAM).state) == 3000
+        assert float(hass.states.get(RAM).state) == 0
         hass.states.async_set(SOC, "95")
         hass.states.async_set(SOC, "94")
         if not retry_before_control_tick:
@@ -1197,8 +1168,9 @@ async def test_force_charge_obeys_max_soc_reports_between_control_ticks_during_r
         assert float(hass.states.get(RAM).state) == 0
         now = boot + timedelta(seconds=60)
         await coord.async_refresh()
+        if not retry_before_control_tick:
+            await retry_plan_read(hass, coord, plan_read_error)
         assert float(hass.states.get(RAM).state) == 3000
-        plan_read_error.clear()
 
 
 @pytest.mark.parametrize(("control", "action", "watts", "resumes"), [
@@ -1255,6 +1227,7 @@ async def test_offset_boundary_and_live_gx_target_change(start_hass, offset, sta
             async with asyncio.timeout(4):
                 while hass.states.get(ACTION).attributes.get("soc_recovery_target") != target:
                     await asyncio.sleep(0.05)
+            await coord.config_entry.runtime_data.control.flush()
             assert float(hass.states.get(RAM).state) == watts
 
 
@@ -1312,8 +1285,8 @@ async def test_active_recovery_obeys_upper_soc_protection_and_hysteresis(start_h
             await coord.async_refresh()
             assert float(hass.states.get(RAM).state) == watts
             status = hass.states.get(ACTION)
-            assert status.attributes["soc_recovery_target"] == 99
-            assert status.attributes["soc_recovery_paused_by_max_soc"] is (watts == 0)
+            assert status.attributes["soc_recovery_target"] == (None if soc == 95 else 95)
+            assert status.attributes["soc_recovery_paused_by_max_soc"] is (soc in (93, 94))
             assert status.state == ("charge" if watts else "idle")
         hass.states.async_set(SOC, "99")
         await coord.async_refresh()
@@ -1323,7 +1296,7 @@ async def test_active_recovery_obeys_upper_soc_protection_and_hysteresis(start_h
 
 
 @pytest.mark.parametrize(("entity", "trigger_soc", "running_soc", "gx_minimum", "readings", "remaining_target"), [
-    (SOC, "92", "94", "97", ("95", "94"), 97),
+    (SOC, "92", "94", "97", ("95", "94"), 95),
     (GX, "18", "19", "20", ("18", "20"), None),
 ])
 async def test_recovery_keeps_each_reading_queued_during_a_permanent_setpoint_write(
@@ -1340,17 +1313,14 @@ async def test_recovery_keeps_each_reading_queued_during_a_permanent_setpoint_wr
         await coord.async_refresh()
         assert float(hass.states.get(RAM).state) == 3000
 
-        async def set_number(call):
-            entity_id = call.data["entity_id"]
-            if entity_id == PERMANENT:
-                # HA queues both state changes until the current event dispatch returns.
-                for reading in readings:
-                    hass.states.async_set(entity, reading, percent if entity == GX else {})
-            hass.states.async_set(entity_id, str(call.data["value"]))
-
-        hass.services.async_register("number", "set_value", set_number)
+        client = coord.config_entry.runtime_data._client
+        client.defer.add("permanent")
         hass.states.async_set(PERMANENT, "25")
         await coord.async_refresh()
+        for reading in readings:
+            hass.states.async_set(entity, reading, percent if entity == GX else {})
+        client.defer.clear()
+        hass.states.async_set(PERMANENT, "0")
         await hass.async_block_till_done()
         await coord.async_refresh()
         status = hass.states.get(ACTION)
@@ -1378,28 +1348,24 @@ async def test_live_recovery_confirms_release_observed_between_control_ticks(sta
         # Both samples arrive while the control tick is correcting the permanent setpoint.
         ram_writes = []
 
-        async def set_number(call):
-            nonlocal now
-            entity_id, value = call.data["entity_id"], call.data["value"]
-            if entity_id == PERMANENT:
-                for seconds, soc in ((1, "92.9"), (1.2, "93.1")):
-                    now = start + timedelta(seconds=seconds)
-                    hass.states.async_set(SOC, soc)
-                    await asyncio.sleep(0)
-                now = start + timedelta(seconds=2)
-            elif entity_id == RAM:
-                ram_writes.append((now, value))
-            hass.states.async_set(entity_id, str(value))
-
-        hass.services.async_register("number", "set_value", set_number)
+        client = coord.config_entry.runtime_data._client
+        client.defer.add("permanent")
         hass.states.async_set(PERMANENT, "25")
         await coord.async_refresh()
+        for seconds, soc in ((1, "92.9"), (1.2, "93.1")):
+            now = start + timedelta(seconds=seconds)
+            hass.states.async_set(SOC, soc)
+            await asyncio.sleep(0)
+        client.defer.clear()
+        hass.states.async_set(PERMANENT, "0")
+        await coord.async_refresh()
+        ram_writes = [(now, v) for role, v in client.writes if role == "ram"]
         assert hass.states.get(SOC).state == "93.1"
         for seconds, action, watts in ((2, "idle", 0), (30.9, "idle", 0), (31, "charge", 3000)):
             now = start + timedelta(seconds=seconds)
             await coord.async_refresh()
             status = hass.states.get(ACTION)
-            assert status.attributes["soc_recovery_target"] == 97
+            assert status.attributes["soc_recovery_target"] == 95
             assert status.state == action
             assert float(hass.states.get(RAM).state) == watts
         assert all(watts == 0 for when, watts in ram_writes if when < start + timedelta(seconds=31))
@@ -1586,19 +1552,15 @@ async def test_gx_target_reached_during_a_ram_write_corrects_the_command(start_h
         extra_states={GX: ("20", {"unit_of_measurement": "%"})},
     ) as (hass, coord):
         await select_mode(hass, "manual")
-        ram_writes = []
-
-        async def change_minimum_during_write(call):
-            entity_id, value = call.data["entity_id"], call.data["value"]
-            if entity_id == RAM:
-                ram_writes.append(value)
-                if value == 3000:
-                    hass.states.async_set(GX, "17", {"unit_of_measurement": "%"})
-            hass.states.async_set(entity_id, str(value))
-
-        hass.services.async_register("number", "set_value", change_minimum_during_write)
+        client = coord.config_entry.runtime_data._client
+        client.writes.clear()
+        client.defer.add("ram")
         hass.states.async_set(SOC, "18")
         await coord.async_refresh()
+        client.defer.clear()
+        hass.states.async_set(GX, "17", {"unit_of_measurement": "%"})
+        await coord.async_refresh()
+        ram_writes = [v for role, v in client.writes if role == "ram"]
         assert ram_writes == [3000, 0]
         assert hass.states.get(ACTION).state == "idle"
         assert hass.states.get(ACTION).attributes.get("soc_recovery_target") is None

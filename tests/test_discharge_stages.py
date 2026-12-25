@@ -34,9 +34,9 @@ def discharge_controller(coordinator):
     coordinator._solar_surplus_entity = "sensor.solar_surplus"
     coordinator._solar_surplus_mean = 1500.0
     states = {
-        coordinator.battery_soc_entity: MockState("25"),
-        coordinator.ac_grid_setpoint_entity: MockState("-4500"),
-        coordinator.grid_setpoint_entity: MockState("50"),
+        "sensor.battery_soc": MockState("25"),
+        "number.ac_grid_setpoint": MockState("unknown"),
+        "number.grid_setpoint": MockState("50"),
         "sensor.solar_surplus": MockState("1500"),
     }
     coordinator.hass.states.get.side_effect = states.get
@@ -45,7 +45,7 @@ def discharge_controller(coordinator):
 
 def set_soc(controller, states, soc):
     """Update just the SOC reading, leaving the other entities intact."""
-    states[controller.battery_soc_entity] = MockState(str(soc))
+    states["sensor.battery_soc"] = MockState(str(soc))
 
 
 @pytest.mark.parametrize("mode", [MODE_FORCE_DISCHARGE, MODE_AUTO, MODE_MANUAL])
@@ -141,7 +141,8 @@ async def test_cutoff_immediate_and_recovery_confirmed(discharge_controller, has
         now.return_value = start
         _, _, action, setpoint = controller._step_decide()
         assert action == ACTION_DISCHARGE
-        controller._last_applied_setpoint = setpoint
+        controller.gx_tick()
+        await controller.config_entry.runtime_data.control.flush()
         controller._pending_action = ACTION_DISCHARGE
         controller._pending_action_since = start
         set_soc(controller, states, 18 if has_solar else 20)
@@ -150,11 +151,10 @@ async def test_cutoff_immediate_and_recovery_confirmed(discharge_controller, has
         assert (action, setpoint) == (ACTION_IDLE, 50)
         assert controller._pending_action is None
         assert controller._pending_action_since is None
-        await controller._step_apply_setpoint(action, setpoint)
-        controller.hass.services.async_call.assert_awaited_once_with(
-            "number", "set_value",
-            {"entity_id": controller.ac_grid_setpoint_entity, "value": 50}, blocking=True,
-        )
+        controller.gx_tick()
+        gx = controller.config_entry.runtime_data
+        await gx.control.flush()
+        assert gx.writes[-1] == ("ram", 50)
         set_soc(controller, states, 20 if has_solar else 22.1)
         now.return_value = start + timedelta(seconds=2)
         assert controller._step_decide()[2:] == (ACTION_IDLE, 50)
@@ -169,25 +169,20 @@ async def test_solar_only_reduction_bypasses_deadband_and_retries(discharge_cont
     controller, states = discharge_controller
     controller.discharge_power = 100
     controller.setpoint_deadband = 200
-    controller._step_decide()
-    controller._last_applied_setpoint = -1600
-    states[controller.ac_grid_setpoint_entity] = MockState("-1600")
+    gx = controller.config_entry.runtime_data
+    controller.gx_tick()
+    await gx.control.flush()
+    assert gx.writes == [("ram", -1600)]
     set_soc(controller, states, 20)
-    _, _, action, setpoint = controller._step_decide()
-    assert (action, setpoint) == (ACTION_DISCHARGE, -1500)
-    # An unavailable device must not consume the protective reduction.
-    states[controller.ac_grid_setpoint_entity] = MockState("unavailable")
-    await controller._step_apply_setpoint(action, setpoint)
-    controller.hass.services.async_call.assert_not_awaited()
-    states[controller.ac_grid_setpoint_entity] = MockState("-1600")
-    await controller._step_apply_setpoint(action, setpoint)
-    controller.hass.services.async_call.assert_awaited_once_with(
-        "number", "set_value",
-        {"entity_id": controller.ac_grid_setpoint_entity, "value": -1500}, blocking=True,
-    )
-    states[controller.ac_grid_setpoint_entity] = MockState("-1500")
-    await controller._step_apply_setpoint(action, setpoint)
-    assert controller.hass.services.async_call.await_count == 1
+    gx.fail.add("ram")
+    controller.gx_tick()
+    await gx.control.flush()
+    assert gx.control.commands.latest["ram"].state == "failed"
+    gx.fail.clear()
+    gx.now += 5
+    controller.gx_tick()
+    await gx.control.flush()
+    assert gx.writes == [("ram", -1600), ("ram", -1500)]
 
 
 def test_unscheduled_discharge_stays_idle(discharge_controller):
@@ -220,7 +215,7 @@ async def test_solar_only_ram_request_expires_during_outage(discharge_controller
     controller, states = discharge_controller
     set_soc(controller, states, 20)
     start = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
-    service = controller.hass.services.async_call
+    gx = controller.config_entry.runtime_data
     with patch("custom_components.victron_charge_control.coordinator.dt_util.now") as now:
         for elapsed, reading, expected in [
             (timedelta(), "1200", -1200),
@@ -229,18 +224,14 @@ async def test_solar_only_ram_request_expires_during_outage(discharge_controller
         ]:
             now.return_value = start + elapsed
             states["sensor.solar_surplus"] = MockState(reading)
-            service.reset_mock()
+            gx.writes.clear()
 
             data = await controller._async_update_data()
 
             assert data.desired_action == ACTION_DISCHARGE
             assert data.discharge_solar_only
             assert data.target_setpoint == expected
-            service.assert_any_await(
-                "number", "set_value",
-                {"entity_id": controller.ac_grid_setpoint_entity, "value": expected},
-                blocking=True,
-            )
+            assert ("ram", expected) in gx.writes
 
 
 @pytest.mark.parametrize("surplus", [None, 0, 1500])

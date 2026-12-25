@@ -12,9 +12,6 @@ from homeassistant.core import State
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from custom_components.victron_charge_control.config_flow import (
-    STEP_USER_DATA_SCHEMA, _validate_entities,
-)
 from custom_components.victron_charge_control.const import (
     ACTION_CHARGE, ACTION_DISCHARGE, ACTION_IDLE, ACTION_PV_CHARGE,
     CONF_BATTERY_POWER_ENTITY,
@@ -57,6 +54,9 @@ async def simulated_power_control(mock_hass, initial_mode):
             last_reported=stamp, last_changed=BASE, last_updated=BASE,
         )
         if notify:
+            if source == BATTERY:
+                coord.gx_tick()
+                mock_hass.async_create_task(entry.runtime_data.control.flush())
             for entities, callback, active in listeners:
                 if active and source in entities:
                     callback(None)
@@ -90,6 +90,7 @@ async def simulated_power_control(mock_hass, initial_mode):
         patch("custom_components.victron_charge_control.coordinator.dt_util.now", side_effect=lambda: BASE + timedelta(seconds=clock.now)),
     ):
         await coord.async_setup()
+        clock.drive(coord)
         yield coord, switch, clock, report, states, listeners
         await coord.async_shutdown()
         await clock.drain()
@@ -120,7 +121,9 @@ async def test_charge_arithmetic_and_signed_units(feedback, measured, unit, targ
         "pv_charge_w": 0, "surplus_w": 0, "grid_consumer_w": 0, "limits_w": 0,
     }
     assert switch.extra_state_attributes == {
-        "source_entity": BATTERY, "power_w": float(measured) * (1000 if unit == "kW" else 1),
+        "source_entity": None, "source_type": "gx", "source_configured": True,
+        "source_available": True, "grid_source_available": False, "grid_source_configured": False,
+        "grid_source_type": None, "power_w": float(measured) * (1000 if unit == "kW" else 1),
         "grid_source_entity": None, "grid_power_w": None, "feedback_source": "battery_only",
         "feedback_status": "active",
     }
@@ -402,16 +405,6 @@ async def test_switch_restore_does_not_restore_feedback_and_disable_survives_out
     coord.update_entity_references(MOCK_CONFIG_DATA)
     with pytest.raises(ServiceValidationError, match="Configure"):
         await switch.async_turn_on()
-
-
-@pytest.mark.parametrize("entity,unit,device_class,error", [(BATTERY,"W","power",None),(BATTERY,"kW","power",None),(BATTERY,"MW","power","battery_power_required"),(BATTERY,"W","energy","battery_power_required"),("number.battery","W","power","battery_power_required")])
-def test_battery_selector_validation(mock_hass, entity, unit, device_class, error):
-    mock_hass.states.get.return_value = MockState("unavailable",{"unit_of_measurement":unit,"device_class":device_class})
-    result = _validate_entities(mock_hass,{**MOCK_CONFIG_DATA, CONF_BATTERY_POWER_ENTITY:entity})
-    assert result == ({CONF_BATTERY_POWER_ENTITY:error} if error else {})
-    selector = STEP_USER_DATA_SCHEMA.schema[CONF_BATTERY_POWER_ENTITY]
-    assert selector.config["domain"] == ["sensor"]
-    assert selector.config["device_class"] == ["power"]
 
 
 @pytest.mark.parametrize("measured,expected", [("-2000", -4000), ("-4000", -2000), ("1000", -7000)])

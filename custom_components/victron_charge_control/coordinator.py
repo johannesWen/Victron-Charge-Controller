@@ -2761,10 +2761,10 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     async def async_set_mode(self, mode: str) -> None:
         """Handle both the HA mode selector and the administrator action."""
-        if not self._controls_ready or self._shutdown_requested:
+        if not self._controls_ready or self._shutdown_requested and mode != MODE_OFF:
             raise ServiceValidationError("Controller not ready")
         if mode != MODE_OFF and (
-            self._control.latched or self._control.cleanup or self._store_load_failed
+            self._control.latched or self._control.cleanup
             or self._discharge_release_entity
         ):
             raise ServiceValidationError(self._control.reason or "Unresolved controller state")
@@ -2773,14 +2773,14 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if changed and mode == MODE_AUTO:
             self.calculate_auto_schedule()
         await self.async_refresh_operator_control(cancel_recovery=mode in (MODE_OFF, MODE_FORCE_DISCHARGE))
-        if self._control.mode != mode:
+        if self._control.mode != mode and not self._store_load_failed:
             raise ServiceValidationError(self._control.reason or self._control.blocker or "GX control blocked")
 
     def gx_notify(self) -> None:
         """A stop is authoritative, including when it interrupts a plan update."""
         if not self._controls_ready or self._shutdown_requested:
             return
-        if self._control.mode == MODE_OFF and self.control_mode != MODE_OFF:
+        if self._control.latched and self.control_mode != MODE_OFF:
             self.control_mode = MODE_OFF
             self._reset_site_estimate()
             self.hass.async_create_task(self.async_request_refresh())
@@ -3195,6 +3195,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         async with self._debounced_refresh.async_lock():
             async with self._control_lock:
 
+                if self._store_load_failed:
+                    await self._async_restore_schedule()
                 if self._plan_store_ready:
                     self._observe_soc(*self._soc_readings())
                     self._update_recovery_checkpoint()

@@ -94,6 +94,14 @@ class PolicyGX(GX):
                     self._record(role, None)
         return self.reports.status(self.binding)
 
+    def request_read(self, role, *, since=None):
+        if not self.mock and role not in self.defer:
+            def echo():
+                reading = self._record(role, self.hass.states.get(self.sources[role]))
+                self.on_report(ROLES[role].path.format("0"), reading)
+            self.hass.loop.call_soon(echo)
+        return super().request_read(role, since=since)
+
     def metric(self, role):
         def write(value):
             if role == "dc_pv":
