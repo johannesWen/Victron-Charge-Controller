@@ -754,3 +754,32 @@ async def test_manual_after_clean_off_does_not_inherit_ram_cleanup_confirmation(
     await control.flush()
     assert gx.writes == [("ram", 1000), ("ram", 0), ("ram", 0)]
     assert not control.blocker
+
+
+async def test_owned_hold_refresh_and_release_do_not_wait_for_idle_verification():
+    gx = GX()
+    gx.sample(permanent=50)
+    control = gx.control()
+    request = Targets(ram=1000, hold=True)
+    control.select("manual", request)
+    await control.flush()
+    assert gx.writes == [("permanent", 0)]
+    gx.now = 1
+    gx.sample(permanent=0)
+    control.tick()
+    await control.flush()
+    assert ("hold", 0) in gx.writes
+    gx.now = 2
+    gx.sample(hold=0, ram=1000)
+    control.tick()
+    gx.writes.clear()
+    gx.now = 6
+    gx.sample(permanent=50)
+    control.tick()
+    await control.flush()
+    assert gx.writes == [("hold", 0)]
+    gx.now = 7
+    gx.sample(hold=0)
+    control.select("manual", Targets(ram=1000))
+    await control.flush()
+    assert gx.writes == [("hold", 0), ("hold", -1)]

@@ -372,6 +372,8 @@ class Control:
         if limit is not None and (not self._targets.price_unavailable or self._confirmed_limit is None):
             self._confirmed_limit = limit
         idle = self._ensure_idle(status)
+        # An owned hold still needs refresh or release while Idle is being corrected.
+        self._discharge(status, self._targets.hold and (idle is not None or self._issued_hold))
         if idle is None:
             # A prior confirmed RAM command is still needed for takeover checks.
             self.blocker = "Waiting for permanent Idle"
@@ -380,7 +382,6 @@ class Control:
             return
         if self._targets.dc_pv is not None and (not self._targets.dc_pv or limit is not None):
             self._setting(status, "dc_pv", int(self._targets.dc_pv))
-        self._discharge(status, self._targets.hold)
         target = self._targets.ram
         requested = idle if target is None else min(max(target, self._minimum), self._maximum)
         effective = self.commands.effective("ram", self._bounded_export(requested, limit))
