@@ -24,7 +24,7 @@ from ..const import (
 )
 from .client import GXClient
 from .control import Control
-from .metrics import RUNTIME_GUARD_PATHS, Reading, valid_instance
+from .metrics import ROLES, RUNTIME_GUARD_PATHS, Reading, valid_instance
 
 if TYPE_CHECKING:
     from ..coordinator import VictronChargeControlCoordinator
@@ -54,6 +54,9 @@ class GXRuntime:
             and all(valid_instance(binding.get(key)) for key in ("settings", "hub4"))
         )
         self.coordinator: VictronChargeControlCoordinator | None = None
+        # GX synchronizes before the HA platforms restore their SOC limits.
+        self._startup_soc: list[tuple[str, str, Reading]] = []
+        self._minimum_path = ROLES["minimum_soc"].path.format(binding.get("settings"))
         self._ready = False
         self._next_update = 0.0
         self.control: Control | None = None
@@ -96,6 +99,9 @@ class GXRuntime:
     def _report(self, path: str, reading: Reading) -> None:
         if self.coordinator:
             self.coordinator.gx_report(path, reading)
+        elif not self._ready and self.configured and path in (ROLES["soc"].path, self._minimum_path):
+            if generation := self._client.generation:
+                self._startup_soc.append((generation, path, reading))
         if self._ready:
             self.control.tick()
         # Only path support survives reload, never a previous session's value.
@@ -149,6 +155,11 @@ class GXRuntime:
             coordinator.idle_setpoint, coordinator.min_grid_setpoint, coordinator.max_grid_setpoint,
         )
         self.coordinator = coordinator
+        generation = self._client.generation
+        for session, path, reading in self._startup_soc:
+            if session == generation:
+                coordinator.gx_report(path, reading)
+        self._startup_soc.clear()
         self._ready = True
         self.control.tick()
 

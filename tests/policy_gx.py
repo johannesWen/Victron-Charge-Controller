@@ -24,6 +24,8 @@ SOURCES = {
 class PolicyGX(GX):
     """Use the real guard and echo successful writes into the v2 fixture state map."""
 
+    startup_peak = None
+    restart_after_peak = False
     cap = 50000
     step = 1
     snapshot = {}
@@ -134,9 +136,16 @@ class PolicyGX(GX):
         )
 
     async def start(self):
+        if self.startup_peak is not None:
+            path = ROLES["soc"].path
+            self.on_report(path, self.reports.record(path, self.startup_peak, self.clock()))
+            if self.restart_after_peak:
+                self.generation = "reconnected"
         for role, name in self.sources.items():
             if state := self.hass.states.get(name):
-                self._record(role, state)
+                reading = self._record(role, state)
+                if self.startup_peak is not None:
+                    self.on_report(ROLES[role].path.format("0"), reading)
 
         @callback
         def changed(event):

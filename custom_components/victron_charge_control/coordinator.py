@@ -507,6 +507,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._soc_recovery_checkpoint = _RecoveryCheckpoint()
         self._soc_recovery_dirty = False
         self._soc_observations = _SocObservations()
+        self._startup_soc: float | None = None
+        self._startup_minimum: float | None = None
 
         self._set_price_sources(entry.data)
         self._planned_tariffs: dict[str, list[str]] | None = None
@@ -2792,7 +2794,17 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if self._shutdown_requested:
             return
         if path in (ROLES["soc"].path, ROLES["minimum_soc"].path.format(self._binding.get("settings"))):
-            if not self._controls_ready or self._store_load_failed:
+            if not self._controls_ready:
+                # The synchronized snapshot can already contain later readings.
+                if path == ROLES["soc"].path:
+                    self._startup_soc = reading.value
+                    if reading.value is not None:
+                        self._update_soc_hysteresis(reading.value)
+                elif self._recovery_enabled:
+                    self._startup_minimum = reading.value
+                self._observe_soc(self._startup_soc, self._startup_minimum)
+                return
+            if self._store_load_failed:
                 self._observe_soc(*self._soc_readings())
                 return
             self.gx_tick()
@@ -3161,8 +3173,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if self._shutdown_requested:
             return
 
-        if replan or self.import_configured or self.export_configured:
-            # Capture meter baselines before the first post-setup report arrives.
+        if replan or self.import_configured or self.export_configured or self._solar_surplus_entity:
+            # Capture meter baselines and solar power before the first post-setup report.
             await self.async_refresh()
         else:
             await self.async_request_refresh()

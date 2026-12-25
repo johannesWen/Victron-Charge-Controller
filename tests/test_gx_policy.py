@@ -5,6 +5,7 @@ import pytest
 from custom_components.victron_charge_control.coordinator import VictronChargeControlCoordinator
 
 from .conftest import MockConfigEntry, MockState
+from .test_tariffs import start_hass as start_hass
 
 
 @pytest.mark.parametrize("connected", [True, False])
@@ -105,3 +106,20 @@ async def test_export_price_outage_cannot_relax_a_confirmed_clamp(mock_hass):
         assert gx.writes[-1] == ("ram", -3000)
     finally:
         await coord.async_shutdown()
+
+
+@pytest.mark.parametrize("new_session", [False, True])
+async def test_maximum_crossing_during_setup_belongs_to_its_session(start_hass, monkeypatch, new_session):
+    from .policy_gx import PolicyGX
+    from .test_tariffs import select_mode
+
+    monkeypatch.setattr(PolicyGX, "startup_peak", 95)
+    monkeypatch.setattr(PolicyGX, "restart_after_peak", new_session)
+    async with start_hass(0, 0, "8", extra_states={"sensor.battery_soc": ("94", {})}) as (hass, coord):
+        await select_mode(hass, "force_charge")
+        await coord.async_refresh()
+        expected = 3000 if new_session else 0
+        assert float(hass.states.get("number.ac_grid_setpoint").state) == expected
+        assert hass.states.get("sensor.victron_charge_control_desired_action").state == (
+            "charge" if new_session else "idle"
+        )
