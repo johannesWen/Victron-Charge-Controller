@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 import json
 
 import pytest
@@ -175,6 +176,11 @@ async def test_user_release_rechecks_health_and_requires_separate_mode_action(gx
         await eventually(lambda: entry.runtime_data.status.readings["ram"].value == 0)
         await gx.control(lost_soc=True)
         await eventually(lambda: entry.runtime_data.control.latched)
+        stopped = await status(hass)
+        event = stopped["last_watchdog"]
+        assert event["reason"] == stopped["reason"] == "Unavailable GX readings: soc"
+        assert event["previous_mode"] == "manual"
+        assert datetime.fromisoformat(event["timestamp"]).utcoffset() == timedelta(0)
         with pytest.raises(vol.Invalid):
             await set_mode(hass, "release")
         manager = hass.config_entries.options
@@ -194,7 +200,9 @@ async def test_user_release_rechecks_health_and_requires_separate_mode_action(gx
         assert not notifications
         assert (await status(hass))["mode"] == "off"
         await hass.config_entries.async_reload(entry.entry_id)
-        assert (await status(hass))["reason"] is None
+        restored = await status(hass)
+        assert restored["reason"] is None
+        assert restored["last_watchdog"] == event
         await set_mode(hass, "manual")
         assert (await status(hass))["mode"] == "manual"
 
@@ -438,3 +446,24 @@ async def test_export_price_loss_is_visible_until_prices_recover(gx, controller_
         await eventually(lambda: hass.states.is_state(feed, "Price unavailable"))
         hass.states.async_set("sensor.epex_spot", "-1", {"unit_of_measurement": "ct/kWh"})
         await eventually(lambda: hass.states.is_state(feed, "reduced"))
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_restored_stop_never_echoes_arbitrary_storage_text(gx, controller_hass, notifications):
+    hass = controller_hass
+    entry = configured_entry(hass, gx)
+    secret = "sample-password-221"
+    await Store(hass, 1, f"{DOMAIN}.gx_control.{entry.entry_id}").async_save({
+        "target": {"installation_id": "aabbccddeeff", "settings": "0", "hub4": "0"},
+        "state": {
+            "hold": False, "permanent": False, "reason": f"Unavailable GX readings: {secret}",
+            "previous_mode": "manual", "conflict": False, "ram": None, "recheck_ram": False,
+            "feed_unverified": False,
+        },
+    })
+    await hass.config_entries.async_add(entry)
+    stopped = await status(hass)
+    assert stopped["latched"] and stopped["last_watchdog"]["previous_mode"] == "manual"
+    assert stopped["last_watchdog"]["timestamp"] is None
+    assert secret not in str(stopped)
+    assert secret not in str(notifications)

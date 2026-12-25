@@ -173,7 +173,8 @@ async def test_first_healthy_sample_ends_grace_and_invalid_data_trips(role, valu
     assert len(gx.writes) == 2
     assert control.release()
     await control.flush()
-    assert gx.saved == {}
+    restored = gx.control()
+    assert not restored.latched and not restored.cleanup and restored.mode == "off"
 
 
 async def test_two_failed_windows_are_required_even_with_many_timer_ticks():

@@ -339,6 +339,7 @@ class GXRuntime:
             "latched": control.latched,
             "conflict": control.conflict,
             "reason": control.reason,
+            "last_watchdog": control.last_watchdog,
             "previous_mode": control.previous_mode,
             "cleanup": list(control.cleanup),
             "blocker": "Complete GX setup in Repairs" if self.migration_pending else control.blocker,
