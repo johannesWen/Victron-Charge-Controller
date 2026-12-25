@@ -314,7 +314,6 @@ class GXRuntime:
                 config_entry_id=self.entry.entry_id,
                 is_fixable=False, is_persistent=True, severity=ir.IssueSeverity.ERROR,
                 translation_key="gx_conflict",
-                translation_placeholders={"installation": self._target["installation_id"]},
             )
         elif not control.latched:
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)

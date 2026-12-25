@@ -220,6 +220,8 @@ async def test_confirmed_takeover_creates_persistent_repair_until_user_release(g
         [repair] = [issue for issue in registry.issues.values() if issue.domain == DOMAIN]
         assert repair.config_entry_id == entry.entry_id
         assert repair.is_persistent
+        # HA adds persistent issue records to every diagnostics download.
+        assert "aabbccddeeff" not in json.dumps(repair.to_json())
         await hass.config_entries.async_reload(entry.entry_id)
         assert registry.async_get_issue(DOMAIN, repair.issue_id)
         assert entry.runtime_data.status.readings["ram"].value == 450

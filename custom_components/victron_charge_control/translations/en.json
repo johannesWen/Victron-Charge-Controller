@@ -507,7 +507,7 @@
     },
     "gx_conflict": {
       "title": "Another controller may be changing the GX grid setpoint",
-      "description": "Repeated readings for GX {installation} differ from the confirmed RAM target. Victron Charge Control stopped. Check for other writers, disable competing control and verify the RAM override is inactive. After cleanup finishes, open the integration options to release the safety stop."
+      "description": "Repeated GX readings differ from the confirmed RAM target. Victron Charge Control stopped. Check for other writers, disable competing control and verify the RAM override is inactive. After cleanup finishes, open the integration options to release the safety stop."
     }
   },
   "services": {
