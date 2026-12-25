@@ -211,6 +211,7 @@ async def test_lone_deviation_suspends_refresh_but_repeated_deviation_blocks_cle
     assert gx.writes == [("ram", 1000)]
     gx.sample(ram=1000)
     control.tick()
+    await control.flush()
     assert gx.writes == [("ram", 1000)] * 2
     gx.now = 6
     gx.sample(ram=1000)
@@ -614,3 +615,60 @@ async def test_invalid_ram_after_takeover_cannot_authorize_hold_release():
     control.tick()
     await control.flush()
     assert ("hold", -1) in gx.writes
+
+
+@pytest.mark.parametrize("stop", ["off", "soc", "restart"])
+@pytest.mark.parametrize("target,deviation", [(1000, 0), (0, None)])
+async def test_stop_with_unresolved_deviation_needs_fresh_ownership(stop, target, deviation):
+    gx = GX()
+    control = gx.control()
+    control.select("manual", Targets(ram=target, hold=True))
+    await control.flush()
+    gx.now = 1
+    gx.sample(ram=target, hold=0)
+    control.tick()
+    gx.now = 2
+    gx.sample(ram=deviation)
+    control.tick()
+    assert gx.reads[-1] == "ram"
+    before = gx.writes.copy()
+    if stop == "soc":
+        gx.sample(soc=None)
+        control.tick()
+    else:
+        control.select("off")
+    await control.flush()
+    if stop == "restart":
+        control = gx.control()
+        control.tick()
+    assert control.mode == "off" and control.cleanup
+    assert gx.writes == before
+    gx.now = 3
+    gx.sample(ram=target)
+    control.tick()
+    await control.flush()
+    assert gx.writes[len(before):] == [("hold", -1), ("ram", 0)]
+
+
+async def test_watchdog_stop_during_deviation_retains_takeover_check_and_original_reason():
+    gx = GX()
+    control = gx.control()
+    control.select("manual", Targets(ram=1000))
+    await control.flush()
+    gx.now = 1
+    gx.sample(ram=1000)
+    control.tick()
+    gx.now = 2
+    gx.sample(ram=0, soc=None)
+    control.tick()
+    await control.flush()
+    assert gx.writes == [("ram", 1000)]
+    resumed = gx.control()
+    resumed.tick()
+    gx.now = 3
+    gx.sample(ram=0, soc=60)
+    resumed.tick()
+    await resumed.flush()
+    assert resumed.conflict and "soc" in resumed.reason
+    assert resumed.previous_mode == "manual" and not resumed.release()
+    assert gx.writes == [("ram", 1000)]

@@ -83,6 +83,8 @@ class Control:
                     and state["previous_mode"] in CONTROL_MODES
                 )
                 and (state["ram"] is None or type(state["ram"]) is int)
+                and type(state["recheck_ram"]) is bool
+                and (not state["recheck_ram"] or state["ram"] is not None and not state["conflict"])
                 and type(state["conflict"]) is bool and type(state["hold"]) is bool
             ):
                 self.reason = state["reason"]
@@ -90,6 +92,10 @@ class Control:
                 self.conflict = state["conflict"]
                 self._ram = self._issued_ram = state["ram"]
                 self._hold = self._issued_hold = self._releasing = state["hold"]
+                if state["recheck_ram"]:
+                    # Ignore snapshots predating this controller's fresh read.
+                    self._deviation = clock()
+                    self._client.request_read("ram")
             else:
                 self._saved = None
                 self.reason = _STORAGE_ERROR
@@ -114,6 +120,7 @@ class Control:
         return dict(
             reason=self.reason, previous_mode=self.previous_mode,
             conflict=self.conflict, ram=self._ram, hold=self._hold,
+            recheck_ram=self._deviation is not None and not self.conflict,
         )
 
     async def _store(self, record: dict) -> None:
@@ -142,7 +149,6 @@ class Control:
             self._hold = self._issued_hold
             self._ram = self._issued_ram
         self.commands.cancel()
-        self._ram_confirmed = False
         self._failed_ram = 0
         self.warnings.clear()
         if reason:
@@ -202,21 +208,24 @@ class Control:
         if reading.state not in ("valid", "inactive"):
             return False
         command = self.commands.latest.get("ram")
-        if self._ram_confirmed:
-            if reading.value == self._issued_ram:
-                self._deviation = None
-                return True
-            if self._deviation is None:
-                self._deviation = self._clock()
+        if self._ram_confirmed and reading.value != self._issued_ram and self._deviation is None:
+            self._deviation = self._clock()
+            self._ram = self._issued_ram
+            self._client.request_read("ram")
+        if self._deviation is not None and not self.conflict:
+            if reading.received_at <= self._deviation:
+                self.blocker = "Waiting for a fresh RAM ownership check"
+                return False
+            if reading.value != self._issued_ram:
+                self.conflict = True
+                self._deviation = reading.received_at
+                if not self.latched:
+                    self._stop("Unexpected RAM setpoint confirmed by reread")
                 self._client.request_read("ram")
                 return False
-            if reading.received_at <= self._deviation:
-                return False
-            self.conflict = True
-            self._deviation = reading.received_at
-            self._stop("Unexpected RAM setpoint confirmed by reread")
-            self._client.request_read("ram")
-            return False
+            self._deviation = None
+        if self.mode == MODE_OFF:
+            self._ram_confirmed = False
         if self.conflict and self._ram is not None and not command:
             if reading.state != "inactive" or reading.received_at == self._deviation:
                 self.blocker = "Waiting for the competing RAM override to become inactive"
@@ -386,7 +395,7 @@ class Control:
         record = self._record() if self.latched or self._hold or self._ram is not None else {}
         if self._saved is not None and not self._saving and record != self._saved:
             self._saving = asyncio.create_task(self._store(record))
-        notice = (self.mode, self.reason, self.cleanup, self.blocker, self.warnings.copy())
+        notice = (self.mode, self.reason, self.conflict, self.cleanup, self.blocker, self.warnings.copy())
         if self._last_notice != notice:
             self._last_notice = notice
             self._notify()
