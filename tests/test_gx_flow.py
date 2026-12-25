@@ -499,7 +499,7 @@ async def test_reauth_and_reload_cannot_change_lost_meter_or_topology(flow_hass,
     hass, _ = flow_hass
     hass.states.async_set("sensor.grid_power", "888", {"unit_of_measurement": "W"})
     binding = {"phase_count": "1", "grid_source": "meter", "meter": "7",
-               "settings": "0", "hub4": "0", "recovery": False}
+               "settings": "7", "hub4": "0", "recovery": False}
     entry = gx_entry(gx, binding=binding, password="revoked")
     await hass.config_entries.async_add(entry)
     await hass.async_block_till_done()
@@ -511,6 +511,12 @@ async def test_reauth_and_reload_cannot_change_lost_meter_or_topology(flow_hass,
         flow_id, {"username": gx.username, "password": gx.password}
     )
     assert review["data_schema"]({}) == {}
+    preview = review["description_placeholders"]
+    assert "Selected grid power · meter 7 · missing" in preview["capabilities"]
+    assert "grid 7 (selected)** · Grid total missing, Grid import missing, Grid export missing" in preview["capabilities"]
+    assert "grid 30** · Grid total 300 W" in preview["capabilities"]
+    assert "Settings 7 (selected) · Unknown Hub4 mode" in preview["guards"]
+    assert "Settings 0" in preview["guards"]
     await manager.async_configure(flow_id, {})
     await hass.async_block_till_done()
     try:
@@ -529,7 +535,8 @@ async def test_reauth_and_reload_cannot_change_lost_meter_or_topology(flow_hass,
         flow_id = form["flow_id"]
         form = await manager.async_configure(flow_id, {})
         assert form["data_schema"]({}) == binding
-        await manager.async_configure(flow_id, {"meter": "30", "phase_count": "3"})
+        assert "Selected grid power · meter 7 · missing" in form["description_placeholders"]["capabilities"]
+        await manager.async_configure(flow_id, {"settings": "0", "meter": "30", "phase_count": "3"})
         await hass.async_block_till_done()
         assert entry.runtime_data.status.grid_power.value == 300
         assert entry.data["binding"]["phase_count"] == "3"

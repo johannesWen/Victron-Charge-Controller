@@ -19,7 +19,7 @@ from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
 from ..const import DOMAIN
 from .client import IdentityError, UnsupportedFirmware, inspect_gx
 from .discovery import discovered_host, valid_host
-from .metrics import ROLES, SERVICES, Reports
+from .metrics import ROLES, SERVICES, Reading, Reports
 from .trust import AuthenticationError, TrustError, pair, probe
 
 
@@ -277,13 +277,34 @@ class GXConfigFlow(ConfigFlow):
         phases = self._reports.read("phases").value
         add("phase_count", ["1", "3", "none"], str(int(phases)) if phases in (1, 3) else "none")
         add("grid_source", ["phases", "meter", "none"], "phases" if phases in (1, 3) else "none")
-        fields[vol.Required("recovery", default=attempted.get("recovery", saved.get("recovery", False)))] = bool
+        recovery = attempted.get("recovery", saved.get("recovery", False))
+        fields[vol.Required("recovery", default=recovery)] = bool
         return vol.Schema(fields), defaults
 
-    def _summary(self, selected: dict) -> str:
-        lines = []
+    def _review_instances(self, service: str, selected: dict):
+        """Show the selected instance first, including during an outage."""
+        instances = self._reports.instances(service)
+        pinned = selected.get(SERVICES.get(service))
+        if pinned and pinned != "none":
+            yield pinned, f"{pinned} (selected)"
+        elif not instances:
+            yield "—", "—"
+        for instance in instances:
+            if instance != pinned:
+                yield instance, instance
+
+    def _summary(self, selected: dict, power: Reading) -> str:
+        source = selected.get("grid_source")
+        if source == "meter":
+            label = f"meter {selected.get('meter', 'unselected')}"
+        elif source == "phases":
+            label = {"1": "1 phase", "3": "3 phases"}.get(selected.get("phase_count"), "unconfirmed phases")
+        else:
+            label = None
+        display = f"{power.value:g} W" if power.value is not None else power.state
+        lines = [f"Selected grid power · {label} · {display}" if label else "No grid power selected"]
         for service in ("system", *SERVICES):
-            for instance in self._reports.instances(service) or ["—"]:
+            for instance, title in self._review_instances(service, selected):
                 values = []
                 for key, role in ROLES.items():
                     if role.path.startswith(service + "/"):
@@ -291,7 +312,7 @@ class GXConfigFlow(ConfigFlow):
                         display = (f"{reading.value} {role.unit}".strip()
                                    if reading.state == "valid" else reading.state)
                         values.append(f"{role.label} {display}")
-                lines.append(f"**{service} {instance}** · " + ", ".join(values))
+                lines.append(f"**{service} {title}** · " + ", ".join(values))
         total = self._reports.status({**selected, "grid_source": "phases"}).grid_power.value
         lines.append("Phase total unavailable" if total is None else f"Phase total {total:g} W")
         return "\n\n".join(lines)
@@ -322,16 +343,16 @@ class GXConfigFlow(ConfigFlow):
             if service == "system" or SERVICES[service] in selected:
                 blockers.append(f"{ROLES[key].label} {status.readings[key].state}")
         guards = []
-        for instance in self._reports.instances("settings") or ["—"]:
+        for instance, title in self._review_instances("settings", selected):
             evidence = self._reports.status({"settings": instance}).guards
             conflicts = ", ".join(evidence.conflicts) or "No conflicts detected"
-            guards.append(f"Settings {instance} · {evidence.mode} · {conflicts}")
+            guards.append(f"Settings {title} · {evidence.mode} · {conflicts}")
         return self.async_show_form(
             step_id="review",
             data_schema=schema,
             errors=errors,
             description_placeholders={
-                "capabilities": self._summary(selected),
+                "capabilities": self._summary(selected, status.grid_power),
                 "blockers": ", ".join(blockers) or "None",
                 "guards": "\n\n".join(guards),
                 "installation_id": self._gx["installation_id"],
