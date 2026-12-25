@@ -14,7 +14,7 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfPower, UnitOfTime
+from homeassistant.const import EntityCategory, PERCENTAGE, UnitOfEnergy, UnitOfPower, UnitOfTime
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -26,6 +26,19 @@ from .coordinator import ChargeControlData, VictronChargeControlCoordinator
 from .forecast import SolcastForecastCoordinator
 from .epex import normalize_price_eur_per_kwh, parse_epex_start_time
 from .schedule import active_slot
+from .victron.metrics import MISSING, Reading
+
+_GX_SENSORS = {
+    "soc": "battery_soc",
+    "battery_power": "battery_power",
+    "grid_power": "grid_power",
+    "minimum_soc": "configured_minimum_soc",
+    "active_limit": "active_soc_limit",
+    "permanent": "observed_permanent_setpoint",
+    "ram": "observed_ram_setpoint",
+    "feed_in": "observed_maximum_feed_in",
+    "hold": "observed_discharge_hold",
+}
 
 
 async def async_setup_entry(
@@ -37,6 +50,8 @@ async def async_setup_entry(
     coordinator: VictronChargeControlCoordinator = hass.data[DOMAIN][entry.entry_id]
     async_add_entities(
         [
+            *(GXObservationSensor(coordinator, entry, role) for role in _GX_SENSORS),
+            LastGXCommunicationSensor(coordinator, entry),
             DesiredActionSensor(coordinator, entry),
             TargetSetpointSensor(coordinator, entry),
             CurrentPriceSensor(coordinator, entry),
@@ -79,6 +94,73 @@ class VictronCCBaseSensor(CoordinatorEntity[VictronChargeControlCoordinator], Se
             manufacturer="Victron Energy",
             entry_type=DeviceEntryType.SERVICE,
         )
+
+
+class GXObservationSensor(VictronCCBaseSensor):
+    """Expose the current observation independently of control or tariff health."""
+
+    def __init__(
+        self, coordinator: VictronChargeControlCoordinator, entry: ConfigEntry, role: str,
+    ) -> None:
+        super().__init__(coordinator, entry)
+        self._role = role
+        self._attr_translation_key = _GX_SENSORS[role]
+        self._attr_unique_id = f"{entry.entry_id}_{self._attr_translation_key}"
+        if role in ("soc", "battery_power", "grid_power"):
+            self._attr_state_class = SensorStateClass.MEASUREMENT
+        else:
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
+        if role in ("feed_in", "hold"):
+            self._attr_entity_registry_enabled_default = False
+        if role in ("soc", "minimum_soc", "active_limit"):
+            self._attr_device_class = SensorDeviceClass.BATTERY
+            self._attr_native_unit_of_measurement = PERCENTAGE
+        else:
+            self._attr_device_class = SensorDeviceClass.POWER
+            self._attr_native_unit_of_measurement = UnitOfPower.WATT
+
+    @property
+    def _reading(self) -> Reading:
+        status = self.coordinator.config_entry.runtime_data.status
+        return status.readings[self._role] if status else MISSING
+
+    @property
+    def available(self) -> bool:
+        if self._role == "grid_power":
+            return self.coordinator.grid_power is not None
+        return self._reading.state in ("valid", "inactive")
+
+    @property
+    def native_value(self) -> float | None:
+        if self._role == "grid_power":
+            return self.coordinator.grid_power
+        return self._reading.value
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str] | None:
+        if self._role in ("ram", "permanent", "hold", "feed_in"):
+            return {"observation_state": self._reading.state}
+        return None
+
+
+class LastGXCommunicationSensor(VictronCCBaseSensor):
+    """Keep the last successful report visible through connection loss."""
+
+    _attr_translation_key = "last_gx_communication"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: VictronChargeControlCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator, entry)
+        self._attr_unique_id = f"{entry.entry_id}_last_gx_communication"
+
+    @property
+    def available(self) -> bool:
+        return self.native_value is not None
+
+    @property
+    def native_value(self) -> datetime | None:
+        return self.coordinator.config_entry.runtime_data.last_communication
 
 
 class SolarForecastBaseSensor(CoordinatorEntity[SolcastForecastCoordinator], SensorEntity):
