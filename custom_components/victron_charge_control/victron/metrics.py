@@ -17,6 +17,10 @@ class Role:
     required: bool = False
     nullable: bool = False
 
+    @property
+    def service(self) -> str:
+        return self.path.partition("/")[0]
+
 
 CGWACS = "settings/{}/Settings/CGwacs"
 GRID = "system/0/Ac/Grid"
@@ -83,28 +87,28 @@ class Reports:
         parts = path.split("/", 2)
         if len(parts) != 3 or not _instance(parts[1]):
             return None
-        role = next((role for role in ROLES.values() if role.path.format(parts[1]) == path), None)
-        if not role:
+        key = next((key for key, role in ROLES.items() if role.path.format(parts[1]) == path), None)
+        if key is None:
             return None
-        if role.path in RUNTIME_GUARD_PATHS:
-            self.known_guards.add(role.path)
+        if path in RUNTIME_GUARD_PATHS:
+            self.known_guards.add(path)
         if error:
             state = error
-        elif value is None and role.nullable:
+        elif value is None and ROLES[key].nullable:
             state = "inactive"
         elif type(value) not in (int, float) or not -sys.float_info.max <= value <= sys.float_info.max:
             state = "invalid"
-        elif not role.unit and not float(value).is_integer():
+        elif key in GUARD_ROLES and not float(value).is_integer():
             state = "invalid"
-        elif role.unit == "kWh" and value < 0:
+        elif key in ("import", "export") and value < 0:
             state = "invalid"
-        elif role == ROLES["dc_pv"] and value not in (0, 1):
+        elif key == "dc_pv" and value not in (0, 1):
             state = "invalid"
-        elif role == ROLES["phases"] and value not in (1, 3):
+        elif key == "phases" and value not in (1, 3):
             state = "invalid"
-        elif role in (ROLES["hold"], ROLES["feed_in"]) and value != -1 and value < 0:
+        elif key in ("hold", "feed_in") and value != -1 and value < 0:
             state = "invalid"
-        elif role.unit == "%" and not 0 <= value <= 100:
+        elif key in ("soc", "minimum_soc", "active_limit") and not 0 <= value <= 100:
             state = "invalid"
         else:
             state = "valid"
@@ -125,7 +129,7 @@ class Reports:
         source = binding.get("grid_source")
         count = binding.get("phase_count")
         for key, role in ROLES.items():
-            service = role.path.split("/")[0]
+            service = role.service
             instance = binding.get(SERVICES.get(service))
             if service != "system" and not _instance(instance):
                 continue
@@ -169,7 +173,7 @@ class Reports:
     def status(self, binding: dict) -> "Status":
         readings = {}
         for role, definition in ROLES.items():
-            service = definition.path.split("/")[0]
+            service = definition.service
             readings[role] = self.read(role, binding.get(SERVICES.get(service)))
         blockers = [
             role for role, definition in ROLES.items()

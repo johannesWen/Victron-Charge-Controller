@@ -15,27 +15,27 @@ class Guards:
         return not self.conflicts
 
 
+def _ess_mode(hub, state) -> tuple[str, bool]:
+    """Decode the display name and eligibility from the Venus D-Bus values."""
+    # Hub4 modes 1 and 2 differ in phase compensation. dbus-systemcalc-py
+    # delegates/batterylife.py defines the state groups.
+    if hub == 3:
+        return "External control", False
+    if hub not in (1, 2):
+        return "Unknown Hub4 mode", False
+    if state == 9:
+        return "Keep batteries charged", False
+    if state in range(1, 9):
+        return "Optimized with BatteryLife", True
+    if state in range(10, 13):
+        return "Optimized without BatteryLife", True
+    return "Unknown BatteryLife state", False
+
+
 def check_guards(readings) -> Guards:
     """Use only the selected settings service and the system service."""
-    hub = readings["hub_mode"].value
-    state = readings["battery_life"].value
-    conflicts = []
-    # Venus D-Bus ESS definitions. Modes 1 and 2 differ in phase compensation.
-    # dbus-systemcalc-py/delegates/batterylife.py defines the state groups.
-    if hub == 3:
-        mode = "External control"
-    elif hub not in (1, 2):
-        mode = "Unknown Hub4 mode"
-    elif state == 9:
-        mode = "Keep batteries charged"
-    elif state in range(1, 9):
-        mode = "Optimized with BatteryLife"
-    elif state in range(10, 13):
-        mode = "Optimized without BatteryLife"
-    else:
-        mode = "Unknown BatteryLife state"
-    if not mode.startswith("Optimized"):
-        conflicts.append(mode)
+    mode, optimized = _ess_mode(readings["hub_mode"].value, readings["battery_life"].value)
+    conflicts = [] if optimized else [mode]
 
     # dbus-systemcalc-py 2.199 and 2.257 (Venus 3.50/3.85), dynamicess.py
     # treats legacy Buy/Sell values 2 and 3 as off.

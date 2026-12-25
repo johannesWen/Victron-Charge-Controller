@@ -307,7 +307,7 @@ class GXConfigFlow(ConfigFlow):
             for instance, title in self._review_instances(service, selected):
                 values = []
                 for key, role in ROLES.items():
-                    if role.path.startswith(service + "/"):
+                    if role.service == service:
                         reading = self._reports.read(key, instance)
                         display = (f"{reading.value} {role.unit}".strip()
                                    if reading.state == "valid" else reading.state)
@@ -339,7 +339,7 @@ class GXConfigFlow(ConfigFlow):
             f"Choose a {key} instance" for key in SERVICES.values() if key not in selected
         ]
         for key in status.blockers:
-            service = ROLES[key].path.split("/")[0]
+            service = ROLES[key].service
             if service == "system" or SERVICES[service] in selected:
                 blockers.append(f"{ROLES[key].label} {status.readings[key].state}")
         guards = []
