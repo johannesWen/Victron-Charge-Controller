@@ -43,6 +43,7 @@ class GXIdentity:
 
     installation_id: str
     firmware: str
+    model: str = "Unknown"
 
 
 class UnsupportedFirmware(Exception):
@@ -347,7 +348,10 @@ class _Session:
                     raise ConnectionError
                 self._on_report(path, reading)
         self._pending = None
-        return GXIdentity(installation, firmware)
+        model = self.values.get("platform/0/ProductName") or self.values.get("system/0/ProductName")
+        if not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9 .()+_-]{1,80}", model):
+            model = "Unknown"
+        return GXIdentity(installation, firmware, model)
 
     def refresh(self) -> float:
         """Verification reads also refresh their target for five seconds."""
