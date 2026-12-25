@@ -8,9 +8,12 @@ import paho.mqtt.client as mqtt
 import pytest
 from aiohttp import web
 
+from custom_components.victron_charge_control.const import DOMAIN
 from custom_components.victron_charge_control.victron import trust
 
 from dev.gx.lab import LOCAL as HOST, fingerprint, generate_certificate
+
+from .test_config_flow import flow_hass as flow_hass
 
 
 def _rotate_certificate(context, tmp_path):
@@ -40,13 +43,13 @@ async def tls_endpoint(peer):
             writer.close()
 
     async with await asyncio.start_server(record, HOST, 0, ssl=context) as server:
-        yield server.sockets[0].getsockname()[1], pin, traffic
+        yield server.sockets[0].getsockname()[1], pin, traffic, server
 
 
 async def test_mqtt_checks_peer_before_connect_packet_on_every_handshake(
     tls_endpoint, peer, tmp_path
 ):
-    port, pin, traffic = tls_endpoint
+    port, pin, traffic, _ = tls_endpoint
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
     client.username_pw_set("private-user", "secret")
     client.tls_set_context(trust.mqtt_context(pin))
@@ -65,7 +68,7 @@ async def test_mqtt_checks_peer_before_connect_packet_on_every_handshake(
 async def test_probe_identifies_the_actual_leaf_without_sending_data(
     tls_endpoint, ca_trusted, tmp_path, monkeypatch
 ):
-    port, pin, traffic = tls_endpoint
+    port, pin, traffic, _ = tls_endpoint
     if ca_trusted:
         monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "cert.pem"))
 
@@ -143,7 +146,31 @@ async def test_pairing_never_forwards_a_post_to_a_redirect_target(pairing_server
 async def test_probe_rejects_wrong_host_even_if_the_issuer_is_trusted(
     tls_endpoint, tmp_path, monkeypatch
 ):
-    port, _, _ = tls_endpoint
+    port, _, _, _ = tls_endpoint
     monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "cert.pem"))
     with pytest.raises(trust.TrustError):
         await trust.probe("localhost", port)
+
+
+@pytest.mark.parametrize("reason", ["untrusted", "cannot_connect"])
+async def test_pairing_interruption_after_probe_never_posts_token_request(
+    flow_hass, peer, tls_endpoint, tmp_path, reason,
+):
+    hass, _ = flow_hass
+    manager = hass.config_entries.flow
+    form = await manager.async_init(DOMAIN, context={"source": "user"})
+    flow_id = form["flow_id"]
+    await manager.async_configure(flow_id, {"host": HOST, "security": "pair"})
+    port, pin, traffic, server = tls_endpoint
+    trust_form = await manager.async_configure(flow_id, {"https_port": port})
+    assert trust_form["description_placeholders"]["fingerprint"] == pin
+    assert await asyncio.wait_for(traffic.get(), 2) == b""
+    if reason == "untrusted":
+        _rotate_certificate(peer[0], tmp_path)
+    else:
+        server.close()
+    result = await manager.async_configure(flow_id, {})
+    assert result["reason"] == reason
+    assert not hass.config_entries.async_entries(DOMAIN)
+    if reason == "untrusted":
+        assert await asyncio.wait_for(traffic.get(), 2) == b""
