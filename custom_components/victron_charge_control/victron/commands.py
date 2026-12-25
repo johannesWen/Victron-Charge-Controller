@@ -1,0 +1,154 @@
+"""Serialized GX requests and evidence from the independent reader."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from math import inf
+from time import monotonic
+
+from victron_mqtt import GenericOnOff, WritableMetric
+
+from .client import GXClient
+from .metrics import Reading
+
+
+@dataclass
+class Command:
+    """Confirmation describes an observed value, never authorship or power."""
+
+    session: str | None
+    sequence: int
+    role: str
+    instance: str | None
+    requested: int | float
+    value: int | None = None
+    state: str = "pending"
+    sent_at: float | None = None
+    deadline: float | None = None
+    reads: int = 0
+    observation: Reading | None = None
+    reason: str | None = None
+    verify_after: float | None = None
+
+    def fail(self, reason: str) -> None:
+        self.state = "failed"
+        self.reason = reason
+
+
+def _target(metric: WritableMetric | None, role: str, value: int | float) -> int | None:
+    """Reduce magnitude to an integral device step. Never round into a sentinel."""
+    if metric is None or type(value) not in (int, float) or not -inf < value < inf:
+        return None
+    if role == "dc_pv":
+        return int(value) if value in (0, 1) else None
+    low, high = metric.min_value, metric.max_value
+    step = 1 if metric.step is None else metric.step
+    if low is None or high is None or step < 1 or not float(step).is_integer():
+        return None
+    if role == "hold" or (role == "feed_in" and value < 0):
+        return int(value) if value in (-1, 0) and low <= value <= high else None
+    limited = min(max(value, low), high)
+    target = int(limited / step) * int(step)
+    if low <= target <= high and min(0, value) <= target <= max(0, value):
+        return target
+    return None
+
+
+class Commands:
+    """One writer on the event loop. Never wait for MQTT or queue retries."""
+
+    def __init__(self, client: GXClient, clock: Callable[[], float] = monotonic) -> None:
+        self._client = client
+        self._clock = clock
+        self._sequence = 0
+        self.latest: dict[str, Command] = {}
+        self._uncertain: set[str] = set()
+
+    def cancel(self) -> None:
+        """Invalidate all expectations on stop or a change of authority."""
+        for command in self.latest.values():
+            if command.state in ("pending", "sent"):
+                command.fail("Cancelled")
+        self.latest.clear()
+
+    def effective(self, role: str, value: int | float) -> int | None:
+        """Preview the bounded device target without publishing."""
+        return _target(self._client.metric(role), role, value)
+
+    def _register(self, role: str, value: int | float) -> Command:
+        previous = self.latest.get(role)
+        if previous and previous.state in ("pending", "sent"):
+            previous.fail("Superseded")
+        self._sequence += 1
+        client = self._client
+        command = Command(client.generation, self._sequence, role, client.instance(role), value)
+        self.latest[role] = command
+        return command
+
+    def block(self, role: str, value: int | float, reason: str) -> Command:
+        """Record a policy refusal without touching the device."""
+        command = self._register(role, value)
+        command.state = "blocked"
+        command.reason = reason
+        return command
+
+    def send(self, role: str, value: int | float) -> Command:
+        """Register before calling the public library setter."""
+        metric = self._client.metric(role)
+        target = _target(metric, role, value)
+        if target is None:
+            return self.block(role, value, "Unsupported target, range or device step")
+        status = self._client.status
+        if status is None or not status.guards.clear:
+            return self.block(role, value, "GX authority unavailable")
+        if status.readings[role].state not in ("valid", "inactive"):
+            return self.block(role, value, "GX target unavailable")
+        command = self._register(role, value)
+        command.value = target
+        command.sent_at = self._clock()
+        if role not in self._uncertain:
+            command.verify_after = command.sent_at
+        self._uncertain.add(role)
+        command.deadline = command.sent_at + 2
+        payload = GenericOnOff.ON if target else GenericOnOff.OFF
+        metric.set(payload if role == "dc_pv" else target)
+        command.state = "sent"
+        return command
+
+    def tick(self) -> None:
+        """Advance outstanding verification on a report or timer."""
+        status = self._client.status
+        now = self._clock()
+        for role, command in self.latest.items():
+            if command.state != "sent":
+                continue
+            if (
+                status is None or command.session != self._client.generation
+                or command.instance != self._client.instance(role)
+            ):
+                command.fail("Lost GX session or target")
+                continue
+            reading = status.readings[role]
+            if (
+                reading.received_at is not None
+                and command.sent_at < reading.received_at <= min(command.deadline, now)
+            ):
+                command.observation = reading
+                if (
+                    reading.state == "valid" and reading.value == command.value
+                    and command.verify_after is not None
+                    and reading.received_at > command.verify_after
+                ):
+                    self._uncertain.discard(role)
+                    command.state = "confirmed"
+                    continue
+            if now >= command.deadline:
+                seen = command.observation
+                different = seen and seen.state == "valid" and seen.value != command.value
+                command.state = "mismatch" if different else "timeout"
+            elif command.reads < 2 and now >= command.sent_at + 0.5 + command.reads:
+                command.reads += 1
+                # No command ID comes back from GX. After a supersession or
+                # failure, require a second observation following a new read.
+                if command.observation and command.verify_after is None:
+                    command.verify_after = now
+                self._client.request_read(role)
