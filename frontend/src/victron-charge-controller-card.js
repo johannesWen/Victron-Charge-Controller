@@ -85,13 +85,20 @@ const GX_MESSAGES = new Set([
   'Scheduled charge active unknown',
 ]);
 
+function gxFirstModeBlocked(status) {
+  return !!(status.requires_manual_activation || status.resume_mode) && status.required_unavailable?.length > 0;
+}
+
+function gxUnavailable(keys) {
+  const labels = keys.filter(key => Object.hasOwn(GX_CAPABILITIES, key)).map(key => GX_CAPABILITIES[key]);
+  return labels.length ? `Unavailable GX readings — ${labels.join(', ')}` : 'GX readings unavailable';
+}
+
 function gxMessage(message) {
   if (GX_MESSAGES.has(message)) return message;
   if (typeof message !== 'string') return 'Details unavailable';
   if (message.startsWith('Unavailable GX readings: ')) {
-    const labels = message.slice('Unavailable GX readings: '.length).split(', ')
-      .filter(key => Object.hasOwn(GX_CAPABILITIES, key)).map(key => GX_CAPABILITIES[key]);
-    return labels.length ? `Unavailable GX readings — ${labels.join(', ')}` : 'GX readings unavailable';
+    return gxUnavailable(message.slice('Unavailable GX readings: '.length).split(', '));
   }
   return message.split(', ').every(part => GX_MESSAGES.has(part) || /^Charge slot [0-4] (enabled|unknown)$/.test(part))
     ? message : 'Details unavailable';
@@ -527,7 +534,7 @@ class VictronChargeControllerCard extends LitElement {
       status => {
         this._gxStatus = typeof status?.connected === 'boolean' ? status : null;
         this.requestUpdate();
-      }, 5000,
+      }, 5000, { expirePending: true },
     );
     this._solarForecast = { usable: false, reason: 'Loading PV forecast' };
     this._forecastPoller = new ForecastPoller(message => this._callWS(message), state => {
@@ -595,10 +602,6 @@ class VictronChargeControllerCard extends LitElement {
     this._syncPlanTimers();
     if (this.isConnected === false) this._chartPeriods = {};
     if (this._pickerBar && (this.config?.view !== 'plan' || this._planPage !== 'auto')) this._closePicker();
-  }
-
-  _refreshGxStatus() {
-    return this._gxPoller.refresh();
   }
 
   _syncPolling() {
@@ -802,12 +805,12 @@ class VictronChargeControllerCard extends LitElement {
   _callService(domain, service, data, onFail, message = `${domain}.${service}`) {
     let result;
     try {
-      result = this.hass.callService(domain, service, data);
+      // Suppress the raw HA error notification. The card shows a safe message below.
+      result = this.hass.callService(domain, service, data, undefined, false);
     } catch (err) {
       result = Promise.reject(err);
     }
     return Promise.resolve(result).then(() => true).catch(() => {
-      // HA errors can echo service data or private connection details.
       this._lastServiceError = { message, ts: Date.now() };
       if (onFail) onFail();
       this.requestUpdate();
@@ -847,7 +850,7 @@ class VictronChargeControllerCard extends LitElement {
 
   _canSelectMode(mode) {
     return CONTROL_MODES.includes(this._val('select', 'control_mode')) && CONTROL_MODES.includes(mode)
-      && (mode === 'off' || (this._gxReady() && this._gxStatus.latched === false));
+      && (mode === 'off' || (this._gxReady() && this._gxStatus.latched === false && !gxFirstModeBlocked(this._gxStatus)));
   }
 
   _confirmPreviousForce(mode) {
@@ -877,7 +880,7 @@ class VictronChargeControllerCard extends LitElement {
 
   _canResumeGxMode(mode) {
     return this.hass.user?.is_admin && this._gxReady() && this._gxStatus.mode === 'off'
-      && this._gxStatus.latched === false && !this._gxStatus.required_unavailable?.length
+      && this._gxStatus.latched === false && !gxFirstModeBlocked(this._gxStatus)
       && this._gxStatus.resume_mode === mode;
   }
 
@@ -898,7 +901,7 @@ class VictronChargeControllerCard extends LitElement {
     this._gxStatus = null;
     this._modePending = false;
     this.requestUpdate();
-    return this._refreshGxStatus();
+    return this._gxPoller.refresh();
   }
 
   _pressButton(key) {
@@ -1943,7 +1946,11 @@ class VictronChargeControllerCard extends LitElement {
   _renderGxStatus() {
     const status = this._gxStatus;
     if (!status) return html`<div class="gx-status">GX status unavailable · Control unavailable</div>`;
-    const blocked = !status.connected || status.blocker || status.latched || status.conflict
+    const cleanup = status.cleanup?.filter(key => Object.hasOwn(GX_TARGETS, key)).map(key => GX_TARGETS[key]) || [];
+    const stopReason = status.latched ? gxMessage(status.reason) : null;
+    const blocker = status.blocker ? gxMessage(status.blocker)
+      : gxFirstModeBlocked(status) ? gxUnavailable(status.required_unavailable) : null;
+    const blocked = !status.connected || blocker || status.latched || status.conflict
       || status.migration_pending || status.cleanup?.length;
     const repair = status.migration_pending ? 'Complete GX setup in Repairs'
       : status.conflict ? 'Review GX control conflict in Repairs'
@@ -1953,8 +1960,9 @@ class VictronChargeControllerCard extends LitElement {
     return html`
       <div class="gx-status" role="status" data-control=${control}>
         GX ${status.connected ? 'connected' : 'offline'} · Control ${control}
-        ${status.latched ? ' · Safety stop' : nothing}
-        ${status.blocker && !status.migration_pending ? html`<div>${gxMessage(status.blocker)}</div>` : nothing}
+        ${stopReason ? html`<div>Safety stop — ${stopReason}</div>` : nothing}
+        ${cleanup.length ? html`<div>Pending cleanup — ${cleanup.join(', ')}</div>` : nothing}
+        ${blocker && blocker !== stopReason && !status.migration_pending ? html`<div>${blocker}</div>` : nothing}
         ${repair ? html`<a href="/config/repairs">${repair}</a>` : nothing}
       </div>`;
   }
@@ -1992,7 +2000,6 @@ class VictronChargeControllerCard extends LitElement {
   _renderGxEvidence() {
     const status = this._gxStatus;
     if (!status) return nothing;
-    const cleanup = status.cleanup?.filter(key => Object.hasOwn(GX_TARGETS, key)).map(key => GX_TARGETS[key]) || [];
     const failed = status.latched && status.last_watchdog?.command;
     const age = gxAge((Date.now() - Date.parse(status.last_communication)) / 1000);
     const measured = ['soc', 'grid_power', 'battery_power'];
@@ -2007,12 +2014,10 @@ class VictronChargeControllerCard extends LitElement {
       </div>`;
     };
     return this._renderSection('GX status', 'mdi:access-point', html`
-      ${status.latched ? html`<div>Safety stop — ${gxMessage(status.reason)}</div>` : nothing}
       ${failed?.role === 'ram' && GX_COMMAND_STATES.includes(failed.state) ? html`
         <div>At stop · RAM ${failed.state} · Requested ${gxTarget('ram', failed.requested)}
           · Effective ${gxTarget('ram', failed.value)} · Observed ${gxTarget('ram', failed.observation?.value)}</div>
       ` : nothing}
-      ${cleanup.length ? html`<div>Pending cleanup — ${cleanup.join(', ')}</div>` : nothing}
       ${Object.entries(GX_TARGETS).map(([key, label]) => status.warnings?.[key]
         ? html`<div>Warning · ${label} — ${gxMessage(status.warnings[key])}</div>` : nothing)}
       ${this._renderGxTargets(status)}

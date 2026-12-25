@@ -42,7 +42,7 @@ function setup({ mode = 'auto', charge = 'on', discharge = 'off', prefix = 'gara
     setting_w: 50, pv_charge_w: 1000, surplus_w: -2000, grid_consumer_w: 500, limits_w: 0,
   } } };
   states[`switch.${prefix}_grid_consumer`] = { state: 'on', attributes: { source_entity: 'sensor.ev_power' } };
-  card.hass = { states, callService: (...args) => { calls.push(args); return Promise.resolve(); } };
+  card.hass = { states, callService: async (domain, service, data) => { calls.push([domain, service, data]); } };
 
   function renderAction(state, attributes) {
     card.hass = { ...card.hass, states: {
@@ -1557,16 +1557,61 @@ test('Missing or blocked GX status prevents active mode selections in Overview a
   assert.equal(binding(modes(templates)[1], '?disabled'), true);
 });
 
-test('Only admins can clear the reviewed stop once the GX and cleanup are ready', async t => {
+test('Settings shows the trip reason and pending cleanup where the stop can be cleared', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { card, action, render, update } = await recoveryCard(t, {
+    latched: true, stop_id: 'stop-secret', reason: 'GX connection lost', cleanup: ['ram', 'private-key'],
+  });
+  card.setConfig({ ...card.config, view: 'settings' });
+  const blocked = render();
+  assert.match(blocked, /Safety stop — GX connection lost/);
+  assert.match(blocked, /Pending cleanup — RAM grid setpoint/);
+  assert.doesNotMatch(blocked, /stop-secret|private-key/);
+  assert.equal(binding(action('Clear stop to Off'), '?disabled'), true);
+
+  update({ cleanup: [] });
+  t.mock.timers.tick(5000);
+  await new Promise(setImmediate);
+  const ready = render();
+  assert.match(ready, /Safety stop — GX connection lost/);
+  assert.doesNotMatch(ready, /Pending cleanup/);
+  assert.equal(binding(action('Clear stop to Off'), '?disabled'), false);
+});
+
+test('A stale stop button cannot clear a stop after losing admin access', async t => {
+  const { card, calls, render, action } = await recoveryCard(t, { latched: true, stop_id: 'stop-secret' });
+  render();
+  const release = binding(action('Clear stop to Off'), '@click');
+  card.hass = { ...card.hass, user: { is_admin: false } };
+  assert.match(render(), /administrator/);
+  assert.equal(action('Clear stop to Off'), undefined);
+  await release();
+  assert.deepEqual(calls, []);
+});
+
+test('An admin cannot clear a stop without its identifier', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { calls, render, action, update } = await recoveryCard(t, { latched: true, stop_id: 'stop-secret' });
+  render();
+  const release = binding(action('Clear stop to Off'), '@click');
+  update({ stop_id: null });
+  t.mock.timers.tick(5000);
+  await new Promise(setImmediate);
+  render();
+  assert.equal(action('Clear stop to Off'), undefined);
+  await release();
+  assert.deepEqual(calls, []);
+});
+
+test('A stop cannot be cleared until the GX and cleanup are ready', async t => {
   for (const fields of [
     { connected: false }, { migration_pending: true }, { blocker: 'Unavailable GX readings: soc' },
-    { cleanup: ['ram'] }, { conflicts: ['Dynamic ESS enabled'] }, { stop_id: null },
+    { cleanup: ['ram'] }, { conflicts: ['Dynamic ESS enabled'] },
   ]) {
     const { render, action, calls } = await recoveryCard(t, {
       latched: true, stop_id: 'stop-secret', ...fields,
-    }, fields.stop_id !== null);
-    const output = render();
-    if (fields.stop_id === null) assert.match(output, /administrator/);
+    });
+    render();
     const button = action('Clear stop to Off');
     if (button) {
       assert.equal(binding(button, '?disabled'), true);
@@ -1581,9 +1626,12 @@ test('A rejected release refreshes the stop, hides private errors and prevents d
   const { card, calls, render, action, update } = await recoveryCard(t, {
     latched: true, stop_id: 'stop-a',
   });
-  card.hass.callService = async (...args) => {
-    calls.push(args);
-    throw new Error('private-service-error');
+  const notifications = [];
+  card.hass.callService = async (domain, service, data, _target, notifyOnError = true) => {
+    calls.push([domain, service, data]);
+    const error = new Error('private-service-error');
+    if (notifyOnError) notifications.push(error.message);
+    throw error;
   };
   render();
   const release = binding(action('Clear stop to Off'), '@click');
@@ -1594,6 +1642,7 @@ test('A rejected release refreshes the stop, hides private errors and prevents d
   await release();
   await pending;
   const output = render();
+  assert.deepEqual(notifications, []);
   assert.doesNotMatch(output, /private-service-error|stop-a|stop-b/);
   assert.match(output, /Check the latest GX status/);
   await release();
@@ -1641,6 +1690,36 @@ test('Selecting a new mode consumes the migration offer through the original ent
   assert.deepEqual(plain(calls), [['select', 'select_option', {
     entity_id: `select.${prefix}_control_mode`, option: 'auto',
   }]]);
+});
+
+test('A missing feed-in reading blocks the first mode choice, even after declining Resume', async t => {
+  for (const fields of [{ resume_mode: 'auto' }, { requires_manual_activation: true, resume_mode: null }]) {
+    const { card, calls, render, mode, action } = await recoveryCard(t, {
+      ...fields, required_unavailable: ['feed_in'],
+    });
+    for (const view of ['overview', 'settings', 'history', 'plan']) {
+      card.setConfig({ ...card.config, view });
+      const output = render();
+      assert.match(output, /Control blocked/);
+      assert.match(output, /Unavailable GX readings — Maximum feed-in/);
+      if (view === 'history' || view === 'plan') continue;
+      assert.equal(binding(mode('off'), '?disabled'), false);
+      const buttons = [mode('manual'), mode('auto'), mode('force_charge'), mode('force_discharge')];
+      if (fields.resume_mode) buttons.push(action('Resume previous Auto'));
+      for (const button of buttons) {
+        assert.equal(binding(button, '?disabled'), true);
+        await binding(button, '@click')();
+      }
+    }
+    assert.deepEqual(calls, []);
+  }
+  for (const [current, label] of [['off', 'Control off'], ['manual', 'Control active']]) {
+    const { render, mode } = await recoveryCard(t, {
+      mode: current, requires_manual_activation: false, required_unavailable: ['feed_in'],
+    });
+    assert.ok(render().includes(label));
+    assert.equal(binding(mode('auto'), '?disabled'), false);
+  }
 });
 
 test('Resuming requires administrator access and all required GX readings', async t => {

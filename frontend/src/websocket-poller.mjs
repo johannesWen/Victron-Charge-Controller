@@ -1,9 +1,10 @@
 // Ignore late replies from previous requests, connections and hidden views.
 export class WebSocketPoller {
-  constructor(read, onState, period, offline = null) {
+  constructor(read, onState, period, { offline = null, expirePending = false } = {}) {
     this.read = read;
     this.period = period;
     this.offline = offline;
+    this.expirePending = expirePending;
     this.onState = onState;
     this.generation = 0;
     this.onReady = () => this.start();
@@ -26,17 +27,21 @@ export class WebSocketPoller {
     if (!this.active) return;
     clearInterval(this.timer);
     this.timer = setInterval(() => {
-      if (this.pending) this.onState(this.offline);
+      if (this.expirePending && this.pending) this.onState(this.offline);
       this.refresh();
     }, this.period);
     this.refresh();
   }
 
-  pause() {
+  cancel() {
     clearInterval(this.timer);
     this.timer = null;
     this.pending = false;
     this.generation++;
+  }
+
+  pause() {
+    this.cancel();
     this.onState(this.offline);
   }
 
@@ -57,10 +62,7 @@ export class WebSocketPoller {
   }
 
   stop() {
-    clearInterval(this.timer);
-    this.timer = null;
-    this.pending = false;
-    this.generation++;
+    this.cancel();
     this.connection?.removeEventListener?.('ready', this.onReady);
     this.connection?.removeEventListener?.('disconnected', this.onDisconnected);
     this.active = false;
