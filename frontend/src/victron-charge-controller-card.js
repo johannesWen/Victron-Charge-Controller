@@ -205,8 +205,8 @@ const SETTINGS_HELP = {
   battery_power_control: [
     'Uses the measured battery power to adjust the grid target. Charge Power becomes the power you want going into the battery. Discharge Power becomes the power you want coming out of it. It also works in Force modes.',
     'Example: Charge Power is 3000 W, the grid target is 3000 W, but only 2000 W reaches the battery. The controller asks for 1000 W more from the grid, making the new target 4000 W. Grid and device limits can reduce that request.',
-    'Choose Battery power sensor during integration setup, Configure or Reconfigure. It must report W or kW: positive when charging and negative when discharging. 1000 W is 1 kW. The switch starts off and keeps your choice after a restart.',
-    'Select a Grid power sensor measuring net power across all controlled phases to use paired feedback in Force Charge and full Force Discharge. With Measured Grid Import Limit on, scheduled charging and SOC recovery also use paired feedback. Import is positive and export is negative. With this meter the grid target is measured grid power plus desired battery power minus measured battery power. The grid and battery report timestamps must be at most 12 seconds apart.',
+    'The controller reads battery power directly from the GX in watts, positive when charging and negative when discharging. You can rename or disable the Home Assistant sensor without affecting feedback. The switch starts off and keeps your choice after a restart.',
+    'Select GX grid power or an external meter measuring net power across all controlled phases to use paired feedback in Force Charge and full Force Discharge. With Measured Grid Import Limit on, scheduled charging and SOC recovery also use paired feedback. Import is positive and export is negative. With this meter the grid target is measured grid power plus desired battery power minus measured battery power. The grid and battery report timestamps must be at most 12 seconds apart.',
     'Household loads and solar power are already included in the measured result. While this control is active, it replaces the separate solar surplus and Grid Consumer adjustments. PV Charge, solar-only discharge near Min SOC, Idle and Off keep their usual behavior.',
     'Battery feedback starts when settled readings are ready. It uses each new reading once and waits 5 seconds after changing the grid target before adjusting again. If a reading is invalid, unavailable or older than 120 seconds, battery feedback falls back. With Measured Grid Import Limit on, the grid meter continues to limit charging while battery feedback is unavailable. Grid charging pauses if the meter is unavailable.',
     'Use a sensor that updates promptly. A sensor that repeatedly sends an old measurement can look fresh. Delayed readings can make the requested power rise and fall repeatedly. You can turn the switch off during a sensor outage. Battery level limits, grid limits and reduced feed-in limits still apply; the battery may not reach the requested power.',
@@ -222,11 +222,11 @@ const SETTINGS_HELP = {
     'Export during PV Charge and battery use controlled separately by Victron operate independently of this switch.',
   ],
   disable_discharge: [
-    'Stops battery discharge through the linked Maximum discharge power setting during regular Charge periods and Force Charge. The controller writes a limit of 0 W every 5 seconds. PV Charge is not included.',
+    'Uses the GX maximum discharge power override to stop battery discharge during regular Charge periods and Force Charge. The controller writes a limit of 0 W every 5 seconds. PV Charge is not included.',
     'Example: 01:00–02:00 is a Charge period. The 0 W discharge limit stays in place for that period even if the battery reaches Max SOC, Charge Power is 0 W or Charge Allowed is off.',
-    'When the charging period ends, you turn this switch off, you choose Off mode, or the watchdog safety check stops control, the controller releases the limit by writing −1 W, meaning unlimited. It does not put back the previous limit.',
-    'First select a writable Maximum discharge power number, in W, in the integration configuration. This switch starts off and keeps your choice after a restart. It cannot be enabled without that setting, but you can turn it off if the external device becomes unavailable.',
-    'Failed writes are logged and retried while the other controls continue. An unfinished release is remembered after a restart or configuration change. A normal shutdown tries to release the limit. A crash or outage can leave the 0 W limit on the device until communication returns and the release succeeds.',
+    'When the charging period ends, you turn this switch off, you choose Off mode, or the watchdog safety check stops control, the controller requests release by writing −1 W, meaning unlimited, when it can safely do so. It does not put back the previous limit.',
+    'This switch starts off and keeps your choice after a restart. The GX must support the temporary override. You can turn the switch off during an outage.',
+    'Failed writes are logged and retried when safe. If another controller may be active, check Home Assistant Repairs. An unfinished release is remembered after a restart or configuration change. A normal shutdown tries to release the limit. A crash or outage can leave the 0 W limit on the device until communication returns and the release succeeds.',
   ],
   charge_power: [
     'Sets the grid import target during Charge, in watts. With Battery Power Control active, it sets the desired battery charging power instead. 1000 W is 1 kW.',
@@ -279,10 +279,10 @@ const SETTINGS_HELP = {
   ],
   measured_grid_import_limit: [
     'The controller reads your grid meter. When your home uses more power, the controller can slow down or pause battery charging.',
-    'Choose a Grid power sensor in the integration settings. Set Max Grid Setpoint to the most power you want to take from the grid, then turn on this switch.',
+    'Choose a GX meter, the GX phase readings or an external Home Assistant sensor as the grid power source. Use Reconfigure to change this selection. Set Max Grid Setpoint to the most power you want to take from the grid, then turn on this switch.',
     'For example, if the limit is 5000 W and your home uses 4000 W from the grid, that leaves up to 1000 W for the battery.',
     'This works during scheduled charging, Force Charge and SOC recovery (when the battery level is too low).',
-    'Grid charging pauses if the meter reading is missing, invalid or more than 2 minutes old.',
+    'Grid charging pauses if the reading is missing, invalid or more than 2 minutes old. When using GX phase readings, every selected phase must report.',
     'Your home can still draw more than the limit if appliances use more power or the inverter needs time to respond.',
   ],
   cheapest_hours_auto_charge: [
@@ -306,15 +306,15 @@ const SETTINGS_HELP = {
     'Changing it in Auto rebuilds the schedule. This threshold applies when Auto chooses discharge periods by price. Scheduled discharge requires Discharge Allowed, and battery level limits apply in all modes.',
   ],
   grid_feed_in_control: [
-    'Changes the linked Victron export limit based on the current EPEX export price. Below Price Threshold it uses Reduced Max Feed-in. At the threshold or above, it uses Default Max Feed-in.',
+    'Changes the GX export limit based on the effective export price. Below Price Threshold it uses Reduced Max Feed-in. At the threshold or above, it uses Default Max Feed-in.',
     'Example: set Price Threshold to 0 ct/kWh, Default Max Feed-in to 5000 W and Reduced Max Feed-in to 0 W. A price of −1 uses the 0 W limit. A price of exactly 0 uses the 5000 W limit.',
-    'During reduced feed-in, this also limits the controller’s Discharge and PV Charge export targets, and export requested by active Battery Power Control. If you turn Feed-in Control off after a reduced limit was applied, the configured default limit is restored when the linked setting is available.',
-    'You need a writable maximum feed-in setting and current price data. If the price is unavailable, the controller does not send a new feed-in limit. A limit is not a request to export that amount.',
+    'During reduced feed-in, this also limits the controller’s Discharge and PV Charge export targets, and export requested by active Battery Power Control. Turning this switch off stops price-based adjustments. Check the observed limit on the GX.',
+    'Price unavailable means the controller keeps the last confirmed export limit. If the safe limit is unknown, the controller withholds affected export requests.',
   ],
   control_dc_coupled_feed_in: [
-    'Controls the linked Victron switch that allows DC-connected solar power to feed into the grid. It turns that switch on at normal prices and off during reduced feed-in.',
+    'Controls the GX setting that allows DC-connected solar power to feed into the grid. It turns that switch on at normal prices and off during reduced feed-in.',
     'Example: with Price Threshold at 0 ct/kWh, a price of −1 turns the linked switch off. A price of 0 or more turns it on.',
-    'Feed-in Control must be on, the linked switch must be configured and available, and the control mode must not be Off. Turning this option off stops changing the linked switch; it does not put the switch back to its previous state.',
+    'This requires Feed-in Control, an active mode and GX support. Price unavailable leaves the last confirmed setting in place. Turning this option off stops further changes.',
   ],
   grid_feed_in_price_threshold: [
     'Sets the export price at which Feed-in Control changes between the normal and reduced export limits. Prices below this value use Reduced Max Feed-in. Prices equal to or above it use Default Max Feed-in.',
@@ -1230,11 +1230,11 @@ class VictronChargeControllerCard extends LitElement {
       </div>`;
   }
 
-  _renderHelpLabel(label, key, className = 'control-label', unit = null) {
+  _renderHelpLabel(label, key, className = 'control-label', unit = null, source = '') {
     return html`<button type="button" class="${className} setting-help-label"
-      aria-label=${`Help for ${label}`} aria-haspopup="dialog"
+      aria-label=${`Help for ${label}`} aria-description=${source || nothing} aria-haspopup="dialog"
       @click=${(e) => this._openHelp({ key, label, unit }, e.currentTarget)}
-    >${label}</button>`;
+    >${label}${source ? html`<small class="power-source">${source}</small>` : nothing}</button>`;
   }
 
   _renderHelpIcon(label, key) {
@@ -1250,11 +1250,24 @@ class VictronChargeControllerCard extends LitElement {
     return { min, max, step };
   }
 
-  _renderToggle(label, switchKey, disabled = false, disabledReason = '') {
+  _powerSource(state, gxLabel, prefix = '') {
+    const attrs = state?.attributes ?? {};
+    const entity = attrs[`${prefix}source_entity`];
+    // Older switches identify their input only by its HA entity.
+    const configured = attrs[`${prefix}source_configured`] ?? Boolean(entity);
+    const available = attrs[`${prefix}source_available`];
+    const name = attrs[`${prefix}source_type`] === 'gx' ? gxLabel
+      : typeof entity === 'string' && /^sensor\.[a-z0-9_]+$/.test(entity) ? entity : '';
+    const status = typeof available === 'boolean' ? ` · ${available ? 'available' : 'unavailable'}` : '';
+    const source = configured && name ? name + status : '';
+    return { configured, available, source };
+  }
+
+  _renderToggle(label, switchKey, disabled = false, disabledReason = '', source = '') {
     const on = this._val('switch', switchKey) === 'on';
     return html`
       <div class="control-row toggle-row">
-        ${this._renderHelpLabel(label, switchKey)}
+        ${this._renderHelpLabel(label, switchKey, 'control-label', null, source)}
         <span class="toggle-tooltip" title=${disabledReason || nothing}
           tabindex=${disabledReason ? '0' : nothing}
           role=${disabledReason ? 'group' : nothing}
@@ -1271,17 +1284,17 @@ class VictronChargeControllerCard extends LitElement {
 
   _renderGridConsumer() {
     const state = this._state('switch', 'grid_consumer');
-    const configured = Boolean(state?.attributes?.source_entity);
+    const { configured, available, source } = this._powerSource(state);
     const disabled = !configured || !['on', 'off'].includes(state?.state);
     const message = !configured
       ? 'Configure a Grid consumer power sensor in the integration options to enable Grid Consumer.'
       : disabled
         ? 'Grid Consumer switch is unavailable.'
-        : state.state === 'on' && state.attributes.power_w == null
+        : state.state === 'on' && !(available ?? state.attributes.power_w != null)
           ? 'Consumer power is invalid or unavailable; zero offset is applied.'
           : '';
     return html`
-      ${this._renderToggle('Grid Consumer', 'grid_consumer', disabled, disabled ? message : '')}
+      ${this._renderToggle('Grid Consumer', 'grid_consumer', disabled, disabled ? message : '', source)}
       ${message && !disabled ? html`<div class="forecast-status" role="status">${message}</div>` : nothing}
     `;
   }
@@ -1299,10 +1312,10 @@ class VictronChargeControllerCard extends LitElement {
       disabled: 'The controller uses the normal grid target.',
       inactive: 'The controller uses the normal grid target.',
     }[limitStatus];
-    const configured = Boolean(state?.attributes?.source_entity);
-    const disabled = !configured || !['on', 'off'].includes(state?.state);
+    const { configured, source } = this._powerSource(state, 'GX battery');
+    const disabled = state?.state !== 'on' && (!configured || state?.state !== 'off');
     const message = !configured
-      ? 'Configure a Battery power sensor in the integration options to enable Battery Power Control.'
+      ? 'GX battery power is unavailable. Check the GX connection and battery readings.'
       : disabled
         ? 'Battery Power Control switch is unavailable.'
         : state.state === 'on' ? ({
@@ -1316,11 +1329,11 @@ class VictronChargeControllerCard extends LitElement {
             : 'Battery power is invalid, unavailable or stale; grid-only control is active with the existing offsets. Feedback resumes when ready.',
         }[state.attributes.feedback_status] || '') : '';
     return this._renderTogglePair([
-      { label: 'Battery Power Control', key: 'battery_power_control', disabled, tooltip: message },
+      { label: 'Battery Power Control', key: 'battery_power_control', disabled, tooltip: message, source },
       ...(showDisableDischarge ? [{
         label: 'Disable Discharge', key: 'disable_discharge',
         tooltip: ['on', 'off'].includes(this._val('switch', 'disable_discharge')) ? ''
-          : 'Configure a Maximum discharge power entity in the integration options to enable Disable Discharge.',
+          : 'Disable Discharge requires the GX maximum discharge power override.',
       }] : []),
     ]);
   }
@@ -1328,14 +1341,14 @@ class VictronChargeControllerCard extends LitElement {
   _renderTogglePair(items) {
     return html`
       <div class="control-row toggle-pair">
-        ${items.map(({ label, key, disabled: unavailable = false, tooltip = '' }) => {
+        ${items.map(({ label, key, disabled: unavailable = false, tooltip = '', source }) => {
           const state = this._val('switch', key);
           const on = state === 'on';
           const disabled = unavailable || (state !== 'on' && state !== 'off');
           return html`
             <div class="toggle-pair-item" title=${tooltip || nothing}
               tabindex=${disabled && tooltip ? '0' : nothing}>
-              ${this._renderHelpLabel(label, key)}
+              ${this._renderHelpLabel(label, key, 'control-label', null, source)}
               <ha-switch
                 aria-label=${label}
                 .checked=${on}
@@ -1769,7 +1782,7 @@ class VictronChargeControllerCard extends LitElement {
     const gridConsumer = this._state('switch', 'grid_consumer');
     const visibleTerms = terms.filter(([key]) => (!['battery_feedback_w', 'site_load_w', 'meter_fallback_w'].includes(key) || calculation?.[key] !== 0)
       && (key !== 'grid_consumer_w'
-        || (gridConsumer?.state === 'on' && gridConsumer.attributes?.source_entity)));
+        || (gridConsumer?.state === 'on' && this._powerSource(gridConsumer).configured)));
     const watts = value => `${Math.abs(value).toLocaleString(undefined, { maximumFractionDigits: 1 })} W`;
     const direction = value => value > 0 ? 'charge' : value < 0 ? 'discharge' : 'idle';
 
@@ -1793,14 +1806,16 @@ class VictronChargeControllerCard extends LitElement {
 
   _currentPricesLabel() {
     const sensor = this._state('sensor', 'current_price');
-    const attrs = sensor?.attributes;
-    const format = rate => Number.isFinite(rate) ? `${(rate * 100).toFixed(2)} ct/kWh` : '—';
-    if (attrs && 'import_price_eur_per_kwh' in attrs) {
+    const unavailable = 'Price unavailable';
+    if (!sensor || sensor.state === 'unavailable') return unavailable;
+    const attrs = sensor.attributes;
+    const format = rate => Number.isFinite(rate) ? `${(rate * 100).toFixed(2)} ct/kWh` : unavailable;
+    if (attrs && ('import_price_eur_per_kwh' in attrs || 'export_price_eur_per_kwh' in attrs)) {
       const buy = attrs.import_price_eur_per_kwh;
       const sell = attrs.export_price_eur_per_kwh;
       return buy === sell ? format(buy) : `Buy ${format(buy)} · Sell ${format(sell)}`;
     }
-    return format(parseFloat(sensor?.state));
+    return sensor.state?.trim() ? format(Number(sensor.state)) : unavailable;
   }
 
   _renderGxRecovery(status) {
@@ -1890,8 +1905,9 @@ class VictronChargeControllerCard extends LitElement {
 
   _renderControlsView() {
     const importLimit = this._state('switch', 'measured_grid_import_limit');
+    const grid = this._powerSource(importLimit, 'GX grid', 'grid_');
     const importLimitUnavailable = importLimit?.state !== 'on'
-      && (importLimit?.state !== 'off' || !importLimit.attributes?.grid_source_entity);
+      && (importLimit?.state !== 'off' || !grid.configured);
     const feedIn = this._val('switch', 'grid_feed_in_control') === 'on';
     const relative = this._relativeAutoMode();
     const relativeUnavailable = !['on', 'off'].includes(this._val('switch', 'relative_auto_mode'));
@@ -1924,7 +1940,7 @@ class VictronChargeControllerCard extends LitElement {
         ${this._renderSlider('Min Grid Setpoint', 'min_grid_setpoint', ' W')}
         ${this._renderSlider('Max Grid Setpoint', 'max_grid_setpoint', ' W')}
         ${this._renderToggle('Measured Grid Import Limit', 'measured_grid_import_limit', importLimitUnavailable,
-          importLimitUnavailable ? 'Switch unavailable. Check that you selected a Grid power sensor in the integration settings.' : '')}
+          importLimitUnavailable ? 'Switch unavailable. Check the grid power source in the integration settings.' : '', grid.source)}
       `)}
 
       <!-- Keep automatic scheduling settings available in every control mode. -->
@@ -3495,12 +3511,10 @@ class VictronChargeControllerCard extends LitElement {
       <div class="plan-chart-container">
         <div class="plan-toolbar">
           <div class="plan-toolbar-left">
-            ${currentPrice !== '—' ? html`
-              <div class="plan-current-price">
-                <ha-icon icon="mdi:currency-eur"></ha-icon>
-                <span><strong>${currentPrice}</strong></span>
-              </div>
-            ` : nothing}
+            <div class="plan-current-price">
+              <ha-icon icon="mdi:currency-eur"></ha-icon>
+              <span><strong>${currentPrice}</strong></span>
+            </div>
           </div>
           <div class="plan-toolbar-right">
             ${(() => {
@@ -3925,6 +3939,9 @@ class VictronChargeControllerCard extends LitElement {
       }
       .toggle-pair-item > .control-label {
         flex: 1; width: auto; text-align: right;
+      }
+      .power-source {
+        display: block; color: var(--vcc-text2); overflow-wrap: anywhere;
       }
       .auto-mode-toggles {
         display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0 16px;
