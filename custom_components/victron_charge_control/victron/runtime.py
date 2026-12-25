@@ -91,7 +91,7 @@ async def prepare_replacement(hass: HomeAssistant, entry: ConfigEntry, new_data:
     try:
         record = await _control_store(hass, entry).async_load()
     except Exception:
-        _LOGGER.exception("Cannot verify old GX obligations")
+        _LOGGER.error("Cannot verify old GX obligations")
         return False
     if record is None:
         if original.get("gx_control_initialized"):
@@ -107,7 +107,7 @@ async def prepare_replacement(hass: HomeAssistant, entry: ConfigEntry, new_data:
             if not await _review_offline_schedule(hass, entry, original, resolved):
                 return False
         except Exception:
-            _LOGGER.exception("Cannot verify old GX schedule")
+            _LOGGER.error("Cannot verify old GX schedule")
             return False
 
     # A mode change or reload can overlap the disk read. Freeze the old
@@ -200,7 +200,7 @@ class GXRuntime:
                 if record["state"] == {} or record["target"] == self._target:
                     return record["state"]
         except Exception:
-            _LOGGER.exception("Cannot restore GX control state")
+            _LOGGER.error("Cannot restore GX control state")
         return None
 
     async def adopt_hold(self, target: dict) -> bool:

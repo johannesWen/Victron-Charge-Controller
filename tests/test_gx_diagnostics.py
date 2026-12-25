@@ -179,3 +179,35 @@ async def test_auth_failure_and_nested_hub_errors_do_not_surface_secrets(
     for secret in ("nested_token_27", "pairing_pin_784", "private_topic", "aabbccddeeff", entry.data["password"]):
         assert secret not in caplog.text
     assert report["last_error"] == "authentication_or_trust"
+
+
+async def test_nested_storage_error_keeps_credentials_out_of_loaded_interfaces(
+    controller_hass, gx, caplog, monkeypatch,
+):
+    from homeassistant.helpers.storage import Store
+    from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
+
+    hass = controller_hass
+    load = Store.async_load
+
+    async def broken_store(store):
+        if ".gx_control." not in store.key:
+            return await load(store)
+        try:
+            raise OSError("sensor.private_tariff_27b pairing_pin_784")
+        except OSError as cause:
+            raise ValueError(f"{gx.password} nested_token_27") from cause
+
+    monkeypatch.setattr(Store, "async_load", broken_store)
+    entry = gx_entry(
+        gx, https_pin="pairing_pin_784", epex_spot_entity="sensor.private_tariff_27b",
+        binding={"hub4": "0", "settings": "0"},
+    )
+    await hass.config_entries.async_add(entry)
+    result = websocket_status(hass)["result"]
+    assert result["latched"] and result["stop_id"] is None
+    report = await async_get_config_entry_diagnostics(hass, entry)
+    assert report["status"]["reason"] == "Uncertain GX control storage"
+    assert_redacted([result, report], entry)
+    for secret in ("nested_token_27", "pairing_pin_784", "sensor.private_tariff_27b", gx.password):
+        assert secret not in caplog.text
