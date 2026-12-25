@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from homeassistant.util import dt as dt_util
 
-from ..const import CONTROL_MODES
+from ..const import CONTROL_MODES, MODE_OFF
 from .metrics import MISSING, ROLES
 
 if TYPE_CHECKING:
@@ -42,7 +42,7 @@ def gx_status(runtime: GXRuntime, *, admin: bool = False) -> dict:
         "last_communication": runtime.last_communication.isoformat() if runtime.last_communication else None,
         "mode": control.mode,
         "migration_pending": runtime.migration_pending,
-        "resume_mode": resume if resume in CONTROL_MODES else None,
+        "resume_mode": resume if resume in CONTROL_MODES and resume != MODE_OFF else None,
         "latched": control.latched,
         "stop_id": control.stop_id if admin and control.latched else None,
         "conflict": control.conflict,

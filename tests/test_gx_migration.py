@@ -283,6 +283,7 @@ async def test_stay_off_rejects_automations_until_user_selects_auto(controller_h
     assert result["type"] == "create_entry"
     assert await hass.config_entries.async_reload(entry.entry_id)
     assert not ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    assert (await status(hass))["resume_mode"] is None
     await set_mode(hass, "off")
     with pytest.raises(ServiceValidationError):
         await set_mode(hass, "force_discharge")
@@ -366,8 +367,16 @@ async def test_resume_action_is_direct_one_time_and_confirms_force(controller_ha
         await resume(operator, mode="auto")
     with pytest.raises(ServiceValidationError):
         await resume(operator, confirm=False)
+    soc = "sensor.victron_charge_control_battery_soc"
+    await gx.control(lost_soc=True)
+    await eventually(lambda: hass.states.is_state(soc, "unavailable"))
+    with pytest.raises(ServiceValidationError):
+        await resume(operator)
     assert hass.states.is_state(MODE, "off")
+    assert (await status(hass))["resume_mode"] == "force_charge"
     assert writes == []
+    await gx.control(lost_soc=False)
+    await eventually(lambda: hass.states.is_state(soc, "65"))
     await resume(operator)
     await eventually(lambda: entry.runtime_data.status.readings["ram"].value == 3000)
     assert hass.states.is_state(MODE, "force_charge")
