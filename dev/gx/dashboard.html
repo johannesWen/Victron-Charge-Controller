@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GX simulator</title>
+<style>
+  body { margin: 6vh auto; padding: 0 1rem; max-width: 40rem; background: #edf3f7;
+         color: #152f46; font: 1rem/1.5 system-ui, sans-serif; accent-color: #0069a6 }
+  header, footer { display: flex; align-items: center; justify-content: space-between; gap: .75rem }
+  h1 { margin: 0; font-size: 1.65rem }
+  strong { font-size: .85rem; color: #09735b }
+  strong.offline, output { color: #983b19 }
+  fieldset { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+             gap: 1rem; margin: 1.5rem 0; padding: 1.25rem; background: white;
+             border: 1px solid #cddbe5; border-radius: .75rem }
+  legend { color: #285677; font-weight: 650 }
+  input, select, button { font: inherit; color: inherit; cursor: pointer }
+  input[type=number], select, button { display: block; width: 100%; box-sizing: border-box;
+    margin-top: .25rem; padding: .5rem; border-radius: .4rem; border: 1px solid #96adbf }
+  input[type=number] { font-size: 1.2rem; cursor: text }
+  small { color: #496476 }
+  button { background: #0069a6; color: white; border: none }
+  button:hover { background: #075784 }
+  footer button { width: auto; padding-inline: 1rem; white-space: nowrap }
+</style>
+<header><h1>GX simulator</h1><strong id="status">Connecting…</strong></header>
+<small>Local development only · Venus OS 3.85</small>
+<form>
+  <fieldset disabled>
+    <legend>Telemetry</legend>
+    <label>Battery SOC (%) <input name="soc" type="number" step="any" min="0" max="100" required></label>
+    <label>PV power (W) <input name="pv" type="number" step="any" required></label>
+    <label>Battery power (W) <input name="battery" type="number" step="any" required>
+      <small>Positive for charging</small></label>
+    <label>Grid power (W) <input name="grid" type="number" step="any" required>
+      <small>Positive for import</small></label>
+    <label><input name="dess" type="checkbox"> Dynamic ESS</label>
+    <button>Publish readings</button>
+  </fieldset>
+  <fieldset disabled>
+    <legend>Faults</legend>
+    <label><input name="online" type="checkbox"> MQTT outage</label>
+    <label><input name="lost_soc" type="checkbox"> Missing SOC</label>
+    <label><input name="phase_loss" type="checkbox"> Lose phase L2</label>
+    <label>Write response
+      <select name="write_mode">
+        <option value="normal">Normal</option>
+        <option value="delay">Delay by 600 ms</option>
+        <option value="reject">Reject</option>
+        <option value="timeout">Timeout</option>
+      </select>
+    </label>
+  </fieldset>
+  <footer><output role="status"></output><button type="button" disabled>Restart GX</button></footer>
+</form>
+<script>
+  const form = document.querySelector("form");
+  const statusText = document.querySelector("#status");
+  const restart = document.querySelector("footer button");
+  const output = document.querySelector("output");
+
+  async function send(changes, notice = "") {
+    form.querySelectorAll("fieldset, footer button").forEach(el => el.disabled = true);
+    try {
+      const response = await fetch("/control", {
+        method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(changes)
+      });
+      if (!response.ok) throw new Error("Request failed");
+      const state = await response.json();
+      for (const [key, value] of Object.entries(state)) {
+        const input = form.elements[key];
+        if (input.type === "checkbox") input.checked = key === "online" ? !value : value;
+        else if (input.type !== "number" || !notice) input.value = value;
+      }
+      statusText.textContent = state.online ? "● MQTT online" : "○ MQTT offline";
+      statusText.classList.toggle("offline", !state.online);
+      output.value = state.online ? notice : "Readings paused during outage";
+      form.querySelectorAll("fieldset, footer button").forEach(el => el.disabled = false);
+    } catch {
+      output.value = "Could not reach simulator. Reload to reconnect.";
+      statusText.textContent = "Unavailable";
+    }
+  }
+
+  form.onsubmit = event => {
+    event.preventDefault();
+    const readings = Array.from(form.querySelectorAll("[type=number]"), el => [el.name, el.valueAsNumber]);
+    send(Object.fromEntries(readings), "Readings published");
+  };
+  form.onchange = ({target: el}) => {
+    if (el.type === "number") return;
+    const value = el.name === "online" ? !el.checked : el.type === "checkbox" ? el.checked : el.value;
+    send({[el.name]: value}, "Control updated");
+  };
+  restart.onclick = () => send({restart: true}, "Restarted · RAM overrides cleared");
+  send({});
+</script>
+</html>
