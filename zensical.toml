@@ -1,12 +1,14 @@
 [project]
-site_name = "Victron Charge Control"
+site_name = "Victron Charge Control · v3.0.0 candidate"
 site_description = "Install, configure, and operate Victron Charge Control in Home Assistant."
 site_url = "https://johanneswen.github.io/Victron-Charge-Controller/"
 repo_url = "https://github.com/johannesWen/Victron-Charge-Controller"
 nav = [
   { Home = "index.md" },
+  { "Stable v2.5.0 guide" = "https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/docs/index.md" },
   { "Getting started" = [
     { Installation = "getting-started/installation.md" },
+    { "Upgrade and rollback" = "getting-started/migration.md" },
     { "Initial setup" = "getting-started/setup.md" },
     { "Verify your setup" = "getting-started/verify.md" },
   ] },

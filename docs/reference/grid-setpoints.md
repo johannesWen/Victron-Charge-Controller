@@ -12,14 +12,12 @@ The grid setpoint is a target for net grid power, expressed in watts (W). A powe
 
 ## Permanent and temporary targets
 
-The permanent AC power setpoint stays at Idle Setpoint.
-Active targets use the temporary AC grid setpoint in RAM, refreshed every five seconds.
-This includes Grid Consumer adjustments during an Idle action.
-Off and safety stops send Idle Setpoint to RAM and stop active refreshes.
-The controller retries failed idle writes and attempts an idle reset when the integration unloads.
+During active control, the controller first checks that the permanent AC power setpoint matches the bounded Idle Setpoint. It corrects a fresh difference at most once per minute and waits for a matching reading before issuing active RAM targets. Routine refreshes use the temporary AC grid setpoint in RAM every five seconds, including Grid Consumer adjustments during Idle.
+
+Off and safety stops end active refreshes. The controller checks permanent Idle and requests a RAM reset to Idle where cleanup is owed and safe. It also attempts cleanup on orderly shutdown. Conflicts can block these actions. Check [pending cleanup](../troubleshooting.md#controller-switched-to-off-or-stopped-updating) on the original GX.
 
 Mode changes take effect on the first control update that sees them. In Auto and Manual, this also applies to changes to the active schedule slot or its permission switch.
-For example, selecting Force Charge requests an update and starts charging on that update if the battery is eligible.
+For example, selecting Force Charge requests charging on that update if the battery is eligible and the GX checks pass.
 If charging stopped at Max SOC, a sensor-driven restart still requires 30 seconds of confirmation after SOC clears the hysteresis threshold.
 
 Setpoint Deadband ignores small changes during normal power updates.
@@ -33,19 +31,19 @@ Min Grid Setpoint and Max Grid Setpoint bound the normal active target. Their de
 
 When Grid Feed-in Control is enabled, the controller uses Reduced Max Grid Feed-in if the effective current export price falls below Grid Feed-in Price Threshold. This also limits the requested export during PV Charge and Discharge. A price at or above the threshold selects Default Max Grid Feed-in.
 
-If the effective export price becomes unavailable, reduced mode ends and Grid Feed-in Status reports `default`. The controller skips the numeric limit write, so the existing GX max feed-in limit stays in effect.
+With **Control DC Coupled Feed In** enabled and the GX capability available, the controller also requests DC solar feed-in off in reduced mode and on in normal mode during active control.
 
-If you linked a DC-coupled PV switch and enabled **Control DC Coupled Feed In**, the controller turns that switch off in reduced mode and on in normal mode during active control. When the price becomes unavailable, the switch can therefore turn on while the GX max feed-in limit stays at its previous value.
+If the effective export price becomes unavailable, **Grid Feed-in Status** reports **Price unavailable**. The controller leaves the numeric feed-in limit and DC PV setting unchanged and continues applying the last confirmed export restriction. If a safe limit is unknown, it withholds affected export. The GX feed-in setting uses `0` for no export and `−1` for unlimited. Check the observed values independently of [measured power](../dashboard-card.md#overview).
 
 See [Defaults](defaults.md) for settings ranges and default values. If Home Assistant loses contact with Victron, see [Controller switched to Off or stopped updating](../troubleshooting.md#controller-switched-to-off-or-stopped-updating).
 
 ## Measured grid import limit
 
-Select **Grid power sensor** in the integration configuration. On the **Settings** card, under **Grid Settings**, set **Max Grid Setpoint** to the site's import ceiling and turn on **Measured Grid Import Limit**. Select the switch label for help. You can also use the switch on the integration's device page. The switch defaults off and restores after restart. It works with a grid meter alone. Use a meter that totals all controlled phases and reports signed W or kW, positive for import and negative for export.
+Choose a [grid power source](../getting-started/setup.md#2-review-gx-capabilities) during setup or Reconfigure. On the **Settings** card, under **Grid Settings**, set **Max Grid Setpoint** to the site's import ceiling and turn on **Measured Grid Import Limit**. Select the switch label for help. You can also use the switch on the integration's device page. The switch defaults off and restores after restart. It works with a grid meter alone. Use a meter that totals all controlled phases and reports signed W or kW, positive for import and negative for export.
 
 During scheduled charging, SOC recovery and Force Charge, the controller requests the estimated net site load plus **Charge Power**, within the grid setpoint bounds. The meter includes household demand, Grid Consumer loads, PV and battery power. The controller can estimate site load from a reading at a neutral target or from a reading that differs from a known nonzero idle target. After replacing an active or uncertain target with idle, it looks for a report that reaches or crosses the idle target, or for repeated readings away from that target after the five-second settling interval. These estimates assume the battery contribution is small when the meter remains away from the idle target. Victron can still be supplying household loads at idle, in which case the estimate can be low.
 
-The inverter follows the net target actually sent to RAM, including grid limits and the Idle Setpoint during a pause. The controller attributes measured movement toward that target to the inverter and uses the remaining change to update its load estimate. A small change suppressed by the deadband leaves the previous target in effect. For example, with zero initial demand and a 3 kW request, readings of 0.5, 1.5 and 3 kW keep the target at 3 kW. A simultaneous rise in household demand could produce the same readings. A grid meter alone cannot distinguish the two contributions.
+The estimator uses the net target sent to RAM, including grid limits and the Idle Setpoint during a pause. The controller attributes measured movement toward that target to the inverter and uses the remaining change to update its load estimate. A small change suppressed by the deadband leaves the previous target in effect. For example, with zero initial demand and a 3 kW request, readings of 0.5, 1.5 and 3 kW keep the target at 3 kW. A simultaneous rise in household demand could produce the same readings. A grid meter alone cannot distinguish the two contributions.
 
 For example, 4 kW of household demand leaves 1 kW for charging under a 5 kW ceiling. Once that charge is established, 2 kW of new PV generation makes room for 3 kW of charging. The grid setpoint stays at 5 kW. A subsequent 1 kW rise in demand reduces the allowance to 2 kW. When estimated site demand consumes the entire ceiling, the controller returns to the configured Idle Setpoint within the active bounds and leaves peak shaving to Victron. Actual site import can exceed the ceiling due to household loads or while the inverter responds.
 
@@ -59,7 +57,7 @@ For example, suppose 4 kW of PV is available and the battery is ramping from 1.5
 
 While paused, a single falling reading can reflect the inverter moving toward the Idle Setpoint even if the 7 kW load remains. Charging can resume when the meter establishes headroom, including when repeated below-ceiling readings settle away from the idle target, or when a settled battery and grid pair resolves the ambiguity. If Victron holds net power at its idle target as household demand changes, a grid meter alone may not reveal the change.
 
-The switch exposes the current meter reading in `grid_power_w` and the estimated **requested allowance** in `estimated_charge_w`. A battery power sensor measures actual charging. With **Battery Power Control** enabled, a fresh, settled pair of grid and battery reports establishes the net site load during any grid charge. A new meter reading updates the allowance even if the matching battery report has yet to arrive. During an ambiguous ramp, `estimated_site_load_range_w` gives the lower and upper estimates of site load excluding the battery. When even the lowest plausible site load exhausts the ceiling, the reported allowance is zero. When different allowances fit the readings, `estimated_charge_w` is empty.
+The switch exposes the current meter reading in `grid_power_w` and the estimated **requested allowance** in `estimated_charge_w`. The GX battery power reading measures actual charging. With **Battery Power Control** enabled, a fresh, settled pair of grid and battery reports establishes the net site load during any grid charge. A new meter reading updates the allowance even if the matching battery report has yet to arrive. During an ambiguous ramp, `estimated_site_load_range_w` gives the lower and upper estimates of site load excluding the battery. When even the lowest plausible site load exhausts the ceiling, the reported allowance is zero. When different allowances fit the readings, `estimated_charge_w` is empty.
 
 | `limit_status` | Meaning |
 | --- | --- |
