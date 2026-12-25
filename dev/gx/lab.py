@@ -8,7 +8,7 @@ import socket
 import ssl
 import subprocess
 import sys
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -118,7 +118,8 @@ def _broker_config(root, lab, bind):
 
 
 @asynccontextmanager
-async def _broker(root, lab, bind):
+async def _mqtt(root, lab, bind, gx):
+    """Run the broker and GX connection for one interval between outages."""
     config = await asyncio.to_thread(_broker_config, root, lab, bind)
     process = await asyncio.create_subprocess_exec(
         "mosquitto", "-c", config, stderr=asyncio.subprocess.PIPE,
@@ -140,7 +141,8 @@ async def _broker(root, lab, bind):
         await asyncio.wait_for(ready.wait(), timeout=5)
         if reader.done():
             raise RuntimeError("\n".join(lab.trace))
-        yield
+        async with emulator.connect(gx, lab.port, lab.mqtt_tls, lab.username, lab.password):
+            yield
     finally:
         if process.returncode is None:
             process.terminate()
@@ -177,10 +179,17 @@ async def simulator(*, compose=False):
         app.router.add_post("/auth/generate-token/", pair)
         server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server.load_cert_chain(root / "https.pem", root / "https.key")
-        async with (
-            _broker(root, lab, bind),
-            emulator.serve(lab.port, mqtt_tls, lab.username, lab.password, app),
-        ):
+        async with AsyncExitStack() as mqtt:
+            async def set_outage(outage):
+                if outage:
+                    await mqtt.aclose()
+                else:
+                    await mqtt.enter_async_context(_mqtt(root, lab, bind, gx))
+
+            gx = emulator.Emulator(set_outage)
+            app.router.add_get("/", emulator.dashboard)
+            app.router.add_post("/control", gx.control)
+            await set_outage(False)
             runner = web.AppRunner(app)
             await runner.setup()
             try:

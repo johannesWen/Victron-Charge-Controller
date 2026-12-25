@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - "dev/gx/**"
+      - "!dev/gx/**/*.md"
       - ".github/workflows/gx.yml"
 
 permissions:

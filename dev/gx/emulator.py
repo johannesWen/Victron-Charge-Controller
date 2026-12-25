@@ -35,7 +35,7 @@ def is_number(value):
 def valid_control(key, value):
     if key in ("soc", "grid", "battery", "pv"):
         return is_number(value) and (key != "soc" or 0 <= value <= 100)
-    if key in ("dess", "online", "lost_soc", "phase_loss", "restart"):
+    if key in ("dess", "online", "mqtt_outage", "lost_soc", "phase_loss", "restart"):
         return isinstance(value, bool)
     if key == "write_mode":
         return value in ("normal", "delay", "reject", "timeout")
@@ -43,12 +43,14 @@ def valid_control(key, value):
 
 
 class Emulator:
-    def __init__(self, client: mqtt.Client):
-        self.client = client
+    def __init__(self, set_outage):
+        self.set_outage = set_outage
+        self.lock = asyncio.Lock()
+        self.client = None
         self.pending = set()
         self.state = dict(
             soc=65, battery=0, grid=300, pv=500, dess=False,
-            online=True, lost_soc=False, phase_loss=False, write_mode="normal",
+            online=True, mqtt_outage=False, lost_soc=False, phase_loss=False, write_mode="normal",
         )
         self.values = {
             SERIAL: PORTAL_ID,
@@ -84,6 +86,13 @@ class Emulator:
             valid_control(k, v) for k, v in changes.items()
         ):
             raise web.HTTPBadRequest()
+        async with self.lock:
+            outage = changes.get("mqtt_outage", self.state["mqtt_outage"])
+            if outage != self.state["mqtt_outage"]:
+                await self.set_outage(outage)
+            return self.apply_controls(changes)
+
+    def apply_controls(self, changes):
         restart = changes.pop("restart", False)
         was_online = self.state["online"]
         sample = changes.pop("sample", None)
@@ -93,13 +102,15 @@ class Emulator:
             if self.state[key]:
                 updates.pop(path, None)
                 self.values.pop(path, None)
-                if self.state["online"] and (key in changes or not was_online):
+                if self.client and self.state["online"] and (key in changes or not was_online):
                     self.client.publish(f"N/{PORTAL_ID}/{path}", b"")
         self.values.update(updates)
         if restart:
             self.values.update(OVERRIDES)
         if restart or not self.state["online"]:
             self.cancel_pending()
+        if not self.client:
+            return web.json_response(self.state)
         if not self.state["online"]:
             if was_online:
                 self.client.publish(f"N/{PORTAL_ID}/{SERIAL}", b"", retain=True)
@@ -143,7 +154,7 @@ class Emulator:
                 apply()
 
     def receive(self, message):
-        if not self.state["online"] or message.retain:
+        if not self.client or not self.state["online"] or message.retain:
             return
         try:
             operation, _, path = message.topic.split("/", 2)
@@ -170,9 +181,13 @@ class Emulator:
             self.report(path)
 
 
+async def dashboard(request):
+    return web.FileResponse(Path(__file__).resolve().with_name("dashboard.html"))
+
+
 @asynccontextmanager
-async def serve(
-    port: int, tls: ssl.SSLContext, username: str, password: str, app: web.Application
+async def connect(
+    gx: Emulator, port: int, tls: ssl.SSLContext, username: str, password: str
 ):
     """Wait for broker subscriptions before allowing clients to connect."""
     loop = asyncio.get_running_loop()
@@ -180,13 +195,6 @@ async def serve(
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="gx-emulator")
     client.username_pw_set(username, password)
     client.tls_set_context(tls)
-    gx = Emulator(client)
-
-    async def dashboard(request):
-        return web.FileResponse(Path(__file__).resolve().with_name("dashboard.html"))
-
-    app.router.add_get("/", dashboard)
-    app.router.add_post("/control", gx.control)
 
     def connected(client, userdata, flags, reason, properties):
         client.subscribe([(f"{op}/{PORTAL_ID}/#", 0) for op in ("R", "W")])
@@ -204,12 +212,13 @@ async def serve(
     client.on_subscribe = subscribed
     client.on_message = lambda _, data, msg: loop.call_soon_threadsafe(gx.receive, msg)
     await asyncio.to_thread(client.connect, "127.0.0.1", port)
+    gx.client = client
     client.loop_start()
     try:
         await asyncio.wait_for(ready.wait(), 5)
         yield
     finally:
-        gx.state["online"] = False
+        gx.client = None
         gx.cancel_pending()
         client.disconnect()
         await asyncio.to_thread(client.loop_stop)

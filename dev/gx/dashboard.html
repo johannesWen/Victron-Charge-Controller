@@ -39,7 +39,8 @@
   </fieldset>
   <fieldset disabled>
     <legend>Faults</legend>
-    <label><input name="online" type="checkbox"> MQTT outage</label>
+    <label><input name="online" type="checkbox"> GX online</label>
+    <label><input name="mqtt_outage" type="checkbox"> MQTT outage</label>
     <label><input name="lost_soc" type="checkbox"> Missing SOC</label>
     <label><input name="phase_loss" type="checkbox"> Lose phase L2</label>
     <label>Write response
@@ -69,12 +70,13 @@
       const state = await response.json();
       for (const [key, value] of Object.entries(state)) {
         const input = form.elements[key];
-        if (input.type === "checkbox") input.checked = key === "online" ? !value : value;
+        if (input.type === "checkbox") input.checked = value;
         else if (input.type !== "number" || !notice) input.value = value;
       }
-      statusText.textContent = state.online ? "● MQTT online" : "○ MQTT offline";
-      statusText.classList.toggle("offline", !state.online);
-      output.value = state.online ? notice : "Readings paused during outage";
+      const paused = state.mqtt_outage || !state.online;
+      statusText.textContent = state.mqtt_outage ? "○ MQTT offline" : state.online ? "● MQTT online" : "○ GX offline";
+      statusText.classList.toggle("offline", paused);
+      output.value = paused ? "Readings paused" : notice;
       form.querySelectorAll("fieldset, footer button").forEach(el => el.disabled = false);
     } catch {
       output.value = "Could not reach simulator. Reload to reconnect.";
@@ -89,7 +91,7 @@
   };
   form.onchange = ({target: el}) => {
     if (el.type === "number") return;
-    const value = el.name === "online" ? !el.checked : el.type === "checkbox" ? el.checked : el.value;
+    const value = el.type === "checkbox" ? el.checked : el.value;
     send({[el.name]: value}, "Control updated");
   };
   restart.onclick = () => send({restart: true}, "Restarted · RAM overrides cleared");

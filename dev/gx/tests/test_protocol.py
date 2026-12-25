@@ -294,6 +294,33 @@ async def test_dashboard_telemetry_and_sensor_loss():
         assert await raw.value(SOC) == 72
 
 
+async def test_dashboard_mqtt_outage_disconnects_both_channels_and_cancels_delayed_write():
+    async with simulator() as lab, writer(lab) as hub:
+        async with reader(lab, hub) as raw:
+            await lab.control(write_mode="delay")
+            metric(hub, "hub4_ac_grid_setpoint").set(250)
+            topic = f"W/{hub.installation_id}/{RAM}"
+            await eventually(lambda: (writer_id(lab), topic) in traffic(lab))
+            raw.read(RAM)
+            assert await raw.value(RAM) is None
+
+            await lab.control(mqtt_outage=True)
+            await eventually(lambda: not hub.connected and not raw.connected)
+            with pytest.raises(ConnectionRefusedError):
+                async with connection(lab, READER):
+                    pytest.fail("The broker still accepts connections")
+            state = await lab.control(soc=73)
+            assert state["online"] and state["mqtt_outage"]
+
+        await lab.control(mqtt_outage=False)
+        await eventually(lambda: hub.connected)
+        await eventually(lambda: metric(hub, "system_dc_battery_soc").value == 73)
+        async with reader(lab, hub) as recovered:
+            recovered.read(RAM)
+            assert await recovered.value(RAM) is None
+        assert [path for _, path in traffic(lab) if path.startswith("W/")] == [topic]
+
+
 async def test_loss_of_writer_does_not_queue_or_replay():
     async with simulator() as lab:
         async with writer(lab) as hub, reader(lab, hub) as raw:

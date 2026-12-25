@@ -18,9 +18,13 @@ the lab if either expires. Press Ctrl+C and run `docker compose --profile gx dow
 to remove the container and its network.
 
 Publish battery SOC and power, grid power, PV and Dynamic ESS. Try a missing
-SOC signal or phase L2, then restore it. **MQTT outage** silences the GX
-while the broker stays up. **Restart GX** resets RAM overrides. Select
-**Delay**, **Reject** or **Timeout** to change the response to a write.
+SOC signal or phase L2, then restore it. Clear **GX online** to silence
+the GX while keeping MQTT connections open. Check **MQTT outage** to
+stop Mosquitto and disconnect all clients. The dashboard stays available.
+Clear the outage to restart the broker with the same port, credentials and
+certificate. Both faults cancel pending delayed writes. **Restart GX** resets
+RAM overrides. Select **Delay**, **Reject** or **Timeout** to change the
+response to a write.
 
 The interactive profile has a dedicated Docker bridge and publishes only on
 host loopback. Keep the ports private. Local processes can change simulation
@@ -33,6 +37,9 @@ state and request the same disposable credentials throughout the session.
 | UDP 1901 | Directed SSDP search for the GX description, without LAN multicast |
 
 ## Run the protocol tests
+
+See the [transport evidence](evidence.md) for broker traces, client behavior
+and limitations for production control.
 
 ```sh
 docker compose --profile test run --rm --build tests
