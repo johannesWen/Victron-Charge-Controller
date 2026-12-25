@@ -51,6 +51,11 @@ async def test_external_meter_replacement_rebases_only_changed_direction(gx, con
     assert await hass.config_entries.async_setup(entry.entry_id)
     assert hass.states.is_state(TOTALS + "export", "2.0")
     assert hass.states.is_state(TOTALS + "revenue", "0.5")
+    for value in ("9000", "10000"):
+        hass.states.async_set("sensor.new", value, {"unit_of_measurement": "Wh"})
+        await hass.async_block_till_done()
+        assert hass.states.get(TOTALS + "import").attributes["last_grid_consumption_kwh"] is None
+        assert hass.states.is_state(TOTALS + "import", "1.0")
     hass.states.async_set("sensor.new", "9000", UNITS)
     await eventually(lambda: hass.states.get(TOTALS + "import").attributes["last_grid_consumption_kwh"] == 9000)
     assert hass.states.is_state(TOTALS + "import", "1.0")

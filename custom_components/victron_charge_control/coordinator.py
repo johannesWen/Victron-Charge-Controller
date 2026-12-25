@@ -2398,7 +2398,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         """Return a positive meter delta and update the stored baseline."""
         last_kwh = getattr(self, last_attr)
         role = "import" if last_attr == "_last_grid_consumption_kwh" else "export"
-        value = get_entity_float(self.hass, entity_id) if entity_id else self._reading(role).value
+        value = get_entity_float(self.hass, entity_id, unit="kWh") if entity_id else self._reading(role).value
         new_last, delta = read_meter_delta(value, last_kwh)
         if new_last is not None:
             setattr(self, last_attr, new_last)

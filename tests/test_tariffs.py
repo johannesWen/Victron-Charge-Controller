@@ -63,8 +63,8 @@ def start_hass(tmp_path, monkeypatch, unused_tcp_port):
         hass.states.async_set("number.ac_grid_setpoint", "0")
         hass.states.async_set("number.max_grid_feed_in", "5000")
         hass.states.async_set("number.max_discharge_power", str(max_discharge_power))
-        hass.states.async_set("sensor.grid_consumption_kwh", str(import_kwh))
-        hass.states.async_set("sensor.grid_feed_in_kwh", str(export_kwh))
+        hass.states.async_set("sensor.grid_consumption_kwh", str(import_kwh), {"unit_of_measurement": "kWh"})
+        hass.states.async_set("sensor.grid_feed_in_kwh", str(export_kwh), {"unit_of_measurement": "kWh"})
         hass.states.async_set("sensor.epex_spot", price, {"unit_of_measurement": "ct/kWh"})
         for entity_id, (value, attributes) in (extra_states or {}).items():
             hass.states.async_set(entity_id, value, attributes)
@@ -179,8 +179,8 @@ async def test_current_price_publishes_market_rate(start_hass, caplog):
 async def test_same_market_input_values_import_and_export_independently(start_hass):
     pricing = {"import_price_formula": "(price + 10 + 2) * 1.21"}
     async with start_hass(100, 20, "8", pricing=pricing) as (hass, coordinator):
-        hass.states.async_set("sensor.grid_consumption_kwh", "101")
-        hass.states.async_set("sensor.grid_feed_in_kwh", "21")
+        hass.states.async_set("sensor.grid_consumption_kwh", "101", {"unit_of_measurement": "kWh"})
+        hass.states.async_set("sensor.grid_feed_in_kwh", "21", {"unit_of_measurement": "kWh"})
         await coordinator.async_refresh()
         assert _history(hass) == pytest.approx((0.242, 0.08, 1, 1))
         rates = hass.states.get("sensor.victron_charge_control_current_price").attributes
@@ -188,8 +188,8 @@ async def test_same_market_input_values_import_and_export_independently(start_ha
         assert rates["export_price_eur_per_kwh"] == pytest.approx(0.08)
 
         hass.states.async_set("sensor.epex_spot", "-0.02", {"unit_of_measurement": "EUR/kWh"})
-        hass.states.async_set("sensor.grid_consumption_kwh", "102")
-        hass.states.async_set("sensor.grid_feed_in_kwh", "22")
+        hass.states.async_set("sensor.grid_consumption_kwh", "102", {"unit_of_measurement": "kWh"})
+        hass.states.async_set("sensor.grid_feed_in_kwh", "22", {"unit_of_measurement": "kWh"})
         await coordinator.async_refresh()
         # Negative export adds to gross cost, alongside the adjusted import price.
         assert _history(hass) == pytest.approx((0.242 + 0.121 + 0.02, 0.08, 2, 2))
@@ -201,12 +201,12 @@ async def test_second_epex_entry_and_fixed_buy_formula(start_hass):
         await hass.services.async_call("text", "set_value", {
             "entity_id": "text.victron_charge_control_buy_price", "value": "0",
         }, blocking=True)
-        hass.states.async_set("sensor.grid_consumption_kwh", "101")
-        hass.states.async_set("sensor.grid_feed_in_kwh", "21")
+        hass.states.async_set("sensor.grid_consumption_kwh", "101", {"unit_of_measurement": "kWh"})
+        hass.states.async_set("sensor.grid_feed_in_kwh", "21", {"unit_of_measurement": "kWh"})
         await coordinator.async_refresh()
         assert _history(hass) == pytest.approx((0, 0.04, 1, 1))
         hass.states.async_set("sensor.sell_back", "unavailable")
-        hass.states.async_set("sensor.grid_feed_in_kwh", "22")
+        hass.states.async_set("sensor.grid_feed_in_kwh", "22", {"unit_of_measurement": "kWh"})
         await coordinator.async_refresh()
         assert _history(hass) == pytest.approx((0, 0.04, 1, 2))
         assert coordinator.data.export_price_eur_per_kwh is None
@@ -227,8 +227,8 @@ async def test_history_tariffs_apply_to_new_deltas_and_survive_restart(start_has
             assert state.attributes["unit_of_measurement"] == "ct/kWh"
             assert state.attributes["min"] == 0
 
-        hass.states.async_set("sensor.grid_consumption_kwh", "102")
-        hass.states.async_set("sensor.grid_feed_in_kwh", "21")
+        hass.states.async_set("sensor.grid_consumption_kwh", "102", {"unit_of_measurement": "kWh"})
+        hass.states.async_set("sensor.grid_feed_in_kwh", "21", {"unit_of_measurement": "kWh"})
         await coordinator.async_refresh()
         assert _history(hass) == pytest.approx((0.40, 0.20, 2, 1))
 
@@ -243,8 +243,8 @@ async def test_history_tariffs_apply_to_new_deltas_and_survive_restart(start_has
         assert _history(hass) == pytest.approx((0.40, 0.20, 2, 1))
         assert coordinator.data.current_price_eur_per_kwh == 0.125
 
-        hass.states.async_set("sensor.grid_consumption_kwh", "104")
-        hass.states.async_set("sensor.grid_feed_in_kwh", "22")
+        hass.states.async_set("sensor.grid_consumption_kwh", "104", {"unit_of_measurement": "kWh"})
+        hass.states.async_set("sensor.grid_feed_in_kwh", "22", {"unit_of_measurement": "kWh"})
         await coordinator.async_refresh()
         assert _history(hass) == pytest.approx((0.705, 0.20, 4, 2))
 
@@ -317,8 +317,8 @@ async def test_legacy_fixed_input_migrates_before_first_delta(start_hass, restar
         await hass.services.async_call("select", "select_option", {
             "entity_id": "select.victron_charge_control_active_fixed_plan", "option": "1",
         }, blocking=True)
-        hass.states.async_set("sensor.grid_consumption_kwh", "102")
-        hass.states.async_set("sensor.grid_feed_in_kwh", "21")
+        hass.states.async_set("sensor.grid_consumption_kwh", "102", {"unit_of_measurement": "kWh"})
+        hass.states.async_set("sensor.grid_feed_in_kwh", "21", {"unit_of_measurement": "kWh"})
         await coordinator.async_refresh()
         assert priced_actions(hass) == ["pv_charge", "idle"]
         assert _history(hass) == pytest.approx((0.10, 0.05, 2, 1))
@@ -356,7 +356,7 @@ async def test_tariff_edit_before_new_reading_prices_delta_once(start_hass, alre
             await set_tariff(hass, BUY, "10")
             assert coordinator.config_entry.data[CONF_REPLAN_TARIFFS]
         await set_tariff(hass, BUY, "25")
-        hass.states.async_set("sensor.grid_consumption_kwh", "101")
+        hass.states.async_set("sensor.grid_consumption_kwh", "101", {"unit_of_measurement": "kWh"})
         await coordinator.async_refresh()
         await coordinator.async_refresh()
         assert _history(hass) == pytest.approx((0.25, 0, 1, 0))
