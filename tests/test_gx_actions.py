@@ -46,7 +46,8 @@ async def test_watchdog_options_apply_on_startup_without_enabling_control(gx, co
         key = "safety_startup_grace_seconds"
         manager = hass.config_entries.options
         for current, value in ((90, 0), (0, 600), (600, 91)):
-            form = await manager.async_init(entry.entry_id)
+            menu = await manager.async_init(entry.entry_id)
+            form = await manager.async_configure(menu["flow_id"], {"next_step_id": "gx_watchdog"})
             assert form["data_schema"]({}) == {key: current}
             for invalid in (-1, 601, True):
                 with pytest.raises(InvalidData):
@@ -398,7 +399,21 @@ async def test_review_adds_import_source_to_approved_binding(gx, controller_hass
     review = await gx_review(hass, gx)
     flow_id = review["flow_id"]
     assert review["step_id"] == "review"
-    result = await manager.async_configure(flow_id, {"epex_spot_entity": "sensor.epex_spot"})
+    prices = await manager.async_configure(flow_id, {})
+    assert prices["step_id"] == "prices"
+    with pytest.raises(InvalidData):
+        await manager.async_configure(flow_id, {})
+    retry = await manager.async_configure(flow_id, {"epex_spot_entity": "sensor.missing"})
+    assert retry["errors"] == {"epex_spot_entity": "entity_not_found"}
+    inputs = await manager.async_configure(flow_id, {"epex_spot_entity": "sensor.epex_spot"})
+    assert inputs["step_id"] == "inputs"
+    confirm = await manager.async_configure(flow_id, {})
+    assert confirm["step_id"] == "confirm"
+    assert "sensor.epex_spot" in str(confirm["description_placeholders"])
+    assert "password" in str(confirm["description_placeholders"])
+    assert gx.password not in str(confirm)
+    assert not hass.config_entries.async_entries(DOMAIN)
+    result = await manager.async_configure(flow_id, {})
     entry = result["result"]
     try:
         assert hass.states.is_state(MODE, "off")

@@ -10,7 +10,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CONTROL_MODES, DOMAIN
+from .const import CONTROL_MODES, DOMAIN, MODE_OFF
 from .coordinator import VictronChargeControlCoordinator
 
 
@@ -61,8 +61,15 @@ class ControlModeSelect(CoordinatorEntity[VictronChargeControlCoordinator], Sele
         """Restore last known value on startup."""
         await super().async_added_to_hass()
         last_state = await self.async_get_last_state()
+        entry = self.coordinator.config_entry
+        if entry.data.get("migration_pending") and "previous_mode" not in entry.data:
+            # Capture only the v2 state. Subsequent reloads restore effective Off.
+            mode = last_state.state if last_state and last_state.state in CONTROL_MODES else MODE_OFF
+            self.hass.config_entries.async_update_entry(entry, data={**entry.data, "previous_mode": mode})
         if (
-            last_state is not None
+            "previous_mode" not in entry.data
+            and not entry.data.get("migration_pending")
+            and last_state is not None
             and last_state.state in CONTROL_MODES
             and not self.coordinator.config_entry.runtime_data.control.latched
             and not self.coordinator.config_entry.runtime_data.control.cleanup
