@@ -1,16 +1,21 @@
 """Dual-actuator lifecycle regressions using the native GX guard."""
 
 
+from types import MappingProxyType
+
 import pytest
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.const import EVENT_CALL_SERVICE
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.util import dt as dt_util
 
-from custom_components.victron_charge_control import async_setup_entry
 from custom_components.victron_charge_control.const import (
-    ACTION_IDLE, CONF_AC_GRID_SETPOINT_ENTITY, MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE,
+    ACTION_IDLE, CONF_AC_GRID_SETPOINT_ENTITY, DOMAIN, MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE,
     MODE_MANUAL, MODE_OFF,
 )
-from .conftest import MOCK_CONFIG_DATA, MockConfigEntry, MockState
+from .conftest import MOCK_CONFIG_DATA, MockState
+from .test_gx_actions import MODE, set_mode
+from .test_gx_flow import controller_hass as controller_hass
 from .test_grid_consumer import consumer  # noqa: F401
 
 
@@ -24,19 +29,32 @@ def writes(coord, entity=RAM):
 
 
 @pytest.mark.parametrize("ram", [None, "", "sensor.wrong", PERMANENT])
-async def test_old_or_invalid_entry_cannot_start(mock_hass, mock_store, ram):
+async def test_old_or_invalid_entry_restores_off_without_actuating(controller_hass, mock_store, ram):
+    hass = controller_hass
     data = dict(MOCK_CONFIG_DATA)
     data.pop(CONF_AC_GRID_SETPOINT_ENTITY)
     if ram is not None:
         data[CONF_AC_GRID_SETPOINT_ENTITY] = ram
-    entry = MockConfigEntry(data=data)
-    mock_store._data = {"charge_hours": [{"date": "2026-10-30", "hour": 12}]}
-    assert await async_setup_entry(mock_hass, entry)
-    mock_hass.config_entries.async_forward_entry_setups.assert_not_awaited()
-    mock_hass.services.async_call.assert_not_awaited()
-    assert entry.runtime_data.writes == []
+    entry = ConfigEntry(
+        domain=DOMAIN, title="Saved controller", data=data, options={},
+        version=1, minor_version=2, source="user", unique_id=DOMAIN,
+        discovery_keys=MappingProxyType({}), subentries_data=None,
+    )
+    mock_store._data = {"charge_hours": [["2099-10-30", 12]]}
+    calls = []
+    hass.bus.async_listen(EVENT_CALL_SERVICE, lambda event: calls.append(event.data["domain"]))
+    await hass.config_entries.async_add(entry)
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.data.get("migration_pending")
+    assert entry.data.get(CONF_AC_GRID_SETPOINT_ENTITY) == ram
+    assert hass.states.is_state(MODE, MODE_OFF)
+    assert hass.states.is_state("sensor.victron_charge_control_charge_hours", "2099-10-30:12")
+    with pytest.raises(ServiceValidationError):
+        await set_mode(hass, MODE_FORCE_CHARGE)
     assert not mock_store.save_calls
-    assert entry.data == data
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert "number" not in calls
 
 
 @pytest.mark.parametrize("failure", ["lag", "publish"])
