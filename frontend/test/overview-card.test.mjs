@@ -1,3 +1,4 @@
+import { WebSocketPoller } from '../src/websocket-poller.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -18,8 +19,13 @@ function setup({ mode = 'auto', charge = 'on', discharge = 'off', prefix = 'gara
     return rendered;
   };
   const context = vm.createContext({
-    ...forecast, live: value => value, normalizeView, html: template, svg: template, css: template, nothing: '',
-    LitElement: class { requestUpdate() {} dispatchEvent(event) { this.lastEvent = event; } },
+    ...forecast, WebSocketPoller, live: value => value, normalizeView, html: template, svg: template, css: template, nothing: '',
+    LitElement: class {
+      connectedCallback() { this.isConnected = true; }
+      disconnectedCallback() { this.isConnected = false; }
+      requestUpdate() {}
+      dispatchEvent(event) { this.lastEvent = event; }
+    },
     CustomEvent: class { constructor(type, options) { this.type = type; Object.assign(this, options); } },
     document: { addEventListener() {}, removeEventListener() {} },
     window: { removeEventListener() {} }, setTimeout, clearTimeout,
@@ -36,7 +42,7 @@ function setup({ mode = 'auto', charge = 'on', discharge = 'off', prefix = 'gara
     setting_w: 50, pv_charge_w: 1000, surplus_w: -2000, grid_consumer_w: 500, limits_w: 0,
   } } };
   states[`switch.${prefix}_grid_consumer`] = { state: 'on', attributes: { source_entity: 'sensor.ev_power' } };
-  card.hass = { states, callService: (...args) => { calls.push(args); return Promise.resolve(); } };
+  card.hass = { states, callService: async (domain, service, data) => { calls.push([domain, service, data]); } };
 
   function renderAction(state, attributes) {
     card.hass = { ...card.hass, states: {
@@ -45,7 +51,7 @@ function setup({ mode = 'auto', charge = 'on', discharge = 'off', prefix = 'gara
     return card.render();
   }
 
-  return { card, editor: new context.Editor(), templates, calls, states, prefix, renderAction };
+  return { card, browser: context.window, editor: new context.Editor(), templates, calls, states, prefix, renderAction };
 }
 
 function binding(node, name) {
@@ -55,6 +61,196 @@ function binding(node, name) {
 }
 const modes = templates => templates.filter(node => node.strings.join('').includes('class="mode-btn '));
 const switches = templates => templates.filter(node => node.strings.join('').includes('class="toggle-pair-item"'));
+
+async function connectGx(t, status) {
+  const fixture = setup();
+  const { card } = fixture;
+  card.hass = { ...card.hass, callWS: async message => {
+    if (message.type === 'victron_charge_control/gx_control_status') return typeof status === 'function' ? status() : status;
+    throw new Error('Unsupported request');
+  } };
+  card.connectedCallback();
+  t.after(() => card.disconnectedCallback());
+  await new Promise(setImmediate);
+  return fixture;
+}
+
+test('All four views show live GX connection and control next to existing card content', async t => {
+  const { card, calls } = await connectGx(t, { connected: true, mode: 'auto', latched: false, blocker: null });
+  for (const view of ['Overview', 'Plan', 'History', 'Settings']) {
+    card.setConfig({ ...card.config, view });
+    const output = card.render();
+    assert.ok(output.includes(`<span>${view}</span>`));
+    assert.match(output, /GX connected/);
+    assert.match(output, /Control active/);
+  }
+  assert.deepEqual(calls, []);
+});
+
+test('GX polling drops old data on disconnect and retries read failures without showing private errors', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { card } = setup();
+  const connection = new EventTarget();
+  const pending = [];
+  card.hass = { ...card.hass, connection, callWS: () => new Promise((resolve, reject) => pending.push({ resolve, reject })) };
+  card.connectedCallback();
+  t.after(() => card.disconnectedCallback());
+  pending[0].resolve({ connected: true, mode: 'auto' });
+  await new Promise(setImmediate);
+  assert.match(card.render(), /GX connected/);
+  t.mock.timers.tick(5000);
+  connection.dispatchEvent(new Event('disconnected'));
+  assert.match(card.render(), /GX status unavailable/);
+  connection.dispatchEvent(new Event('ready'));
+  pending[2].reject(new Error('private-error'));
+  pending[1].resolve({ connected: true, mode: 'auto' });
+  await new Promise(setImmediate);
+  assert.doesNotMatch(card.render(), /private-error|GX connected|Control active/);
+  t.mock.timers.tick(5000);
+  pending[3].resolve({ connected: false, mode: 'off', blocker: 'GX disconnected' });
+  await new Promise(setImmediate);
+  assert.match(card.render(), /GX offline · Control blocked/);
+});
+
+test('A stalled GX status request cannot leave active control on screen indefinitely', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let status = { connected: true, mode: 'auto' };
+  const { card } = await connectGx(t, () => status);
+  assert.match(card.render(), /Control active/);
+  status = new Promise(() => {});
+  t.mock.timers.tick(10000);
+  assert.match(card.render(), /GX status unavailable/);
+});
+
+test('Unknown actions and unavailable feed-in prices are explicit in the header', () => {
+  const { card, states, prefix, renderAction } = setup();
+  states[`sensor.${prefix}_grid_feed_in_status`] = { state: 'Price unavailable' };
+  for (const output of [card.render(), ...['unknown', 'unavailable', 'private-action'].map(
+    state => renderAction(state, { soc_recovery_target: 20 }),
+  )]) {
+    assert.match(output, /<span>Action unavailable<\/span>/);
+    assert.match(output, /<span>Price unavailable<\/span>/);
+    assert.doesNotMatch(output, /private-action|<span>(Idle|Default)<\/span>/);
+  }
+  assert.match(renderAction('blocked'), /<span>Action blocked<\/span>/);
+});
+
+test('A control conflict explains the safety stop, cleanup and Repair without exposing its stop ID', async t => {
+  const { card } = await connectGx(t, {
+    connected: true, mode: 'off', latched: true, conflict: true, stop_id: 'private-id',
+    reason: 'Unexpected RAM setpoint confirmed by reread',
+    blocker: 'Waiting for the competing RAM override to become inactive',
+    cleanup: ['permanent', 'ram', 'hold'], warnings: { hold: 'Cannot verify ownership for discharge release' },
+    password: 'private-password', diagnostics: { host: 'private-host' },
+  });
+  const output = card.render();
+  assert.match(output, /Control blocked/);
+  assert.match(output, /Safety stop/);
+  assert.match(output, /Unexpected RAM setpoint confirmed by reread/);
+  assert.match(output, /Waiting for the competing RAM override to become inactive/);
+  assert.match(output, /Pending cleanup.*Permanent AC power, RAM grid setpoint, Discharge hold/);
+  assert.match(output, /Discharge hold.*Cannot verify ownership for discharge release/);
+  assert.match(output, /href="\/config\/repairs">Review GX control conflict in Repairs/);
+  assert.doesNotMatch(output, /private-/);
+});
+
+test('GX migration links to Repairs before entities load, then offers the previous mode Repair', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let status = { connected: false, mode: 'off', migration_pending: true, resume_mode: 'manual',
+    blocker: 'Complete GX setup in Repairs' };
+  const { card, states, prefix } = await connectGx(t, () => status);
+  const modeId = `select.${prefix}_control_mode`;
+  const mode = states[modeId];
+  delete states[modeId];
+  const pending = card.render();
+  assert.match(pending, /GX offline · Control blocked/);
+  assert.match(pending, /href="\/config\/repairs">Complete GX setup in Repairs/);
+  assert.doesNotMatch(pending, /Review previous mode/);
+  states[modeId] = mode;
+  status = { connected: true, mode: 'off', migration_pending: false, resume_mode: 'manual' };
+  t.mock.timers.tick(5000);
+  await new Promise(setImmediate);
+  assert.match(card.render(), /href="\/config\/repairs">Review previous mode in Repairs/);
+});
+
+test('Stale SOC and a missing phase show their ages and gaps independently of measured battery power', async t => {
+  const { card } = await connectGx(t, {
+    connected: true, mode: 'off', latched: true, reason: 'Unavailable GX readings: soc',
+    blocker: 'Unavailable GX readings: soc', required_unavailable: ['soc'], missing: ['L2', 'grid_power'],
+    last_communication: new Date(Date.now() - 7000).toISOString(),
+    capabilities: { soc: 'stale', L2: 'missing', grid_power: 'missing', battery_power: 'valid' },
+    ages: { soc: 16.4, L2: null, grid_power: null, battery_power: 2 },
+    measured: { soc: null, grid_power: null, battery_power: -325 },
+  });
+  const text = card.render().replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
+  assert.match(text, /Control blocked/);
+  assert.match(text, /Last communication 7 s ago/);
+  assert.match(text, /Battery SOC stale · 16 s/);
+  assert.match(text, /Phase L2 missing/);
+  assert.match(text, /Measured grid power missing/);
+  assert.match(text, /Measured battery power -325 W · 2 s/);
+  assert.doesNotMatch(text, /Measured grid power 0 W|Battery SOC 0%/);
+});
+
+test('Overview distinguishes RAM requests, bounded targets, observed setpoints and measured watts', async t => {
+  const { card } = await connectGx(t, {
+    connected: true, mode: 'force_charge', measured: { grid_power: 1234, battery_power: 892, soc: 0 },
+    observed: { ram: 1870, permanent: 20, feed_in: -1, hold: null, dc_pv: 0 },
+    commands: { ram: { requested: 3000, value: 2000, state: 'sent', observation: null } },
+    capabilities: { hold: 'inactive' }, ages: { ram: 3 },
+  });
+  const text = card.render().replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
+  assert.match(text, /Requested Effective Observed/);
+  assert.match(text, /RAM grid setpoint sent 3000 W 2000 W 1870 W · 3 s/);
+  assert.match(text, /Permanent AC power .*20 W/);
+  assert.match(text, /Maximum feed-in .*Unlimited/);
+  assert.match(text, /Discharge hold .*inactive/);
+  assert.match(text, /DC PV feed-in .*Off/);
+  assert.match(text, /Measured grid power 1234 W/);
+  assert.match(text, /Measured battery power 892 W/);
+  assert.match(text, /Battery SOC 0%/);
+});
+
+test('Command failures remain distinct from later cleanup and the watchdog preserves the failed observation', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const commands = { ram: { requested: 3000, value: 3000, state: 'confirmed' } };
+  let status = { connected: true, mode: 'auto', commands, observed: { ram: 3000 } };
+  const { card } = await connectGx(t, () => status);
+  const read = () => card.render().replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
+  assert.match(read(), /RAM grid setpoint confirmed 3000 W 3000 W 3000 W/);
+  for (const state of ['mismatch', 'timeout', 'failed', 'blocked']) {
+    status = { ...status, observed: { ram: 10 },
+      commands: { ram: { requested: 3000, value: state === 'blocked' ? null : 3000, state } } };
+    t.mock.timers.tick(5000);
+    await new Promise(setImmediate);
+    assert.ok(read().includes(`RAM grid setpoint ${state} 3000 W ${state === 'blocked' ? '—' : '3000 W'} 10 W`));
+  }
+  status = { connected: true, mode: 'off', latched: true, reason: 'Two consecutive RAM verification failures',
+    commands: { ram: { requested: 0, value: 0, state: 'confirmed' } }, observed: { ram: 0 },
+    last_watchdog: { reason: 'Two consecutive RAM verification failures', command: {
+      role: 'ram', state: 'mismatch', requested: 3000, value: 3000,
+      observation: { state: 'valid', value: 10, age: 1.5 },
+    } },
+  };
+  t.mock.timers.tick(5000);
+  await new Promise(setImmediate);
+  assert.match(read(), /RAM grid setpoint confirmed 0 W 0 W 0 W/);
+  assert.match(read(), /At stop.*mismatch.*3000 W.*10 W/);
+});
+
+test('GX guards explain blocked control while unrecognized diagnostic text stays private', async t => {
+  const { card } = await connectGx(t, {
+    connected: true, mode: 'off', latched: true, blocker: 'Dynamic ESS enabled, Scheduled charge active',
+    conflicts: ['Dynamic ESS enabled', 'Scheduled charge active'], reason: 'private-token',
+    warnings: { ram: 'private-device', feed_in: 'GX setting unavailable' },
+    commands: { ram: { requested: 'private-command', state: 'private-state' } },
+  });
+  const output = card.render();
+  assert.match(output, /Control blocked/);
+  assert.match(output, /Dynamic ESS enabled, Scheduled charge active/);
+  assert.match(output, /Maximum feed-in.*GX setting unavailable/);
+  assert.doesNotMatch(output, /private-/);
+});
 
 test('Overview distinguishes recovery charging from a regular charge slot', () => {
   const { card, states, prefix } = setup();
@@ -151,7 +347,7 @@ for (const state of ['on', 'off', 'unknown', 'unavailable', null]) {
     assert.equal(binding(toggle, '.checked'), state === 'on');
     assert.equal(binding(toggle, '.disabled'), !['on', 'off'].includes(state));
     assert.equal(binding(toggle, 'title'), ['on', 'off'].includes(state) ? ''
-      : 'Configure a Maximum discharge power entity in the integration options to enable Disable Discharge.');
+      : 'Disable Discharge requires the GX maximum discharge power override.');
     assert.equal(binding(toggle, 'tabindex'), ['on', 'off'].includes(state) ? '' : '0');
     const pair = templates.find(node => node.strings.join('').includes('class="control-row toggle-pair"')
       && node.rendered.includes('aria-label=Disable Discharge'));
@@ -193,7 +389,7 @@ test('Disable Discharge opens its existing accessible help dialog with behavior 
   assert.equal(card._helpTopic.key, 'disable_discharge');
   const rendered = card._renderHelpDialog('settings', 'Settings');
   assert.match(rendered, /role="dialog" aria-modal="true" aria-label=Disable Discharge/);
-  for (const text of ['0 W', '5 seconds', 'regular Charge periods and Force Charge', 'Max SOC',
+  for (const text of ['GX maximum discharge power override', '0 W', '5 seconds', 'regular Charge periods and Force Charge', 'Max SOC',
     'Charge Power is 0 W', 'Charge Allowed is off', 'PV Charge is not included', '−1 W', 'watchdog safety check',
     'does not put back the previous limit', 'starts off', 'logged and retried',
     'remembered after a restart or configuration change', 'normal shutdown', 'crash or outage', 'Example:']) {
@@ -222,8 +418,8 @@ test('Overview routes from normalized configuration, shows compact controls and 
 });
 
 for (const mode of ['off', 'auto', 'manual', 'force_charge', 'force_discharge']) {
-  test(`Overview selects ${mode} through the configured entity prefix`, () => {
-    const { card, templates, calls, prefix } = setup({ mode });
+  test(`Overview selects ${mode} through the configured entity prefix`, async t => {
+    const { card, templates, calls, prefix } = await recoveryCard(t, { mode });
     card.render();
     const buttons = modes(templates);
     assert.equal(buttons.length, 5);
@@ -368,11 +564,52 @@ for (const view of ['settings', 'overview']) for (const state of ['on', 'off', '
   });
 }
 
+test('Overview and Plan show Price unavailable for a missing sell rate without losing a valid buy rate', () => {
+  const { card, states, prefix } = relativeSetup();
+  const sensor = states[`sensor.${prefix}_current_price`];
+  sensor.attributes = { import_price_eur_per_kwh: 0.12, export_price_eur_per_kwh: null };
+  for (const view of ['overview', 'plan']) {
+    card.setConfig({ ...card.config, view });
+    assert.ok(card.render().includes('Buy 12.00 ct/kWh · Sell Price unavailable'), view);
+  }
+  sensor.attributes.export_price_eur_per_kwh = 0;
+  assert.ok(card.render().includes('Buy 12.00 ct/kWh · Sell 0.00 ct/kWh'));
+  sensor.state = 'unavailable';
+  const outage = card.render();
+  assert.ok(outage.includes('Price unavailable'));
+  assert.ok(!outage.includes('Buy 12.00 ct/kWh'));
+});
+
+test('Overview uses the GX battery input without an HA power mirror and keeps Off available during an outage', () => {
+  const { card, templates, calls, states, prefix } = setup();
+  const entityId = `switch.${prefix}_battery_power_control`;
+  const attributes = { source_type: 'gx', source_configured: true, source_available: true, power_w: 400 };
+  states[entityId] = { state: 'off', attributes };
+  const toggle = () => switches(templates).find(node => binding(node, 'aria-label') === 'Battery Power Control');
+  card.render();
+  assert.equal(binding(toggle(), '.disabled'), false);
+  assert.match(toggle().rendered, /GX battery · available/);
+  binding(toggle(), '@change')();
+
+  states[entityId] = { state: 'on', attributes: {
+    ...attributes, source_available: false, power_w: null, feedback_status: 'fallback',
+  } };
+  templates.length = 0;
+  card.render();
+  assert.match(toggle().rendered, /GX battery · unavailable/);
+  assert.equal(binding(toggle(), '.disabled'), false);
+  binding(toggle(), '@change')();
+  assert.deepEqual(plain(calls), [
+    ['switch', 'turn_on', { entity_id: entityId }],
+    ['switch', 'turn_off', { entity_id: entityId }],
+  ]);
+});
+
 test('Battery Power Control explains missing configuration and permits off during sensor outage', () => {
   const { card, templates, calls, states, prefix } = setup();
   const entityId = `switch.${prefix}_battery_power_control`;
   states[entityId] = { state: 'off', attributes: { source_entity: null } };
-  assert.match(card._renderBatteryPowerControl(), /Configure a Battery power sensor/);
+  assert.match(card.render(), /GX battery power is unavailable/);
   const disabled = switches(templates).find(node => binding(node, 'aria-label') === 'Battery Power Control');
   assert.equal(binding(disabled, '.disabled'), true);
   binding(disabled, '@change')();
@@ -483,7 +720,7 @@ test('Battery Power Control help explains configuration, sampling, coexistence a
   card._openHelp = topic => { card._helpOpen = true; card._helpTopic = topic; };
   binding(label, '@click')({ currentTarget: {} });
   const rendered = card._renderHelpDialog('settings', 'Settings');
-  for (const text of ['W or kW', 'positive when charging', 'negative when discharging', 'starts off',
+  for (const text of ['directly from the GX', 'positive when charging', 'negative when discharging', 'starts off',
     'keeps your choice after a restart', 'report timestamps must be at most 12 seconds apart', 'PV Charge',
     'solar-only discharge', 'each new reading once', '5 seconds after changing the grid target before adjusting again',
     '120 seconds', 'solar surplus and Grid Consumer adjustments',
@@ -546,6 +783,75 @@ for (const [state, gridSource, service] of [
   });
 }
 
+test('Settings uses GX grid power without a mirror and keeps the selected source visible after phase loss', () => {
+  const { card, templates, calls, states, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  const entityId = `switch.${prefix}_measured_grid_import_limit`;
+  const attributes = { grid_source_type: 'gx', grid_source_configured: true, grid_source_available: true, grid_power_w: 600 };
+  states[entityId] = { state: 'off', attributes };
+  const toggle = () => templates.find(node => node.rendered.includes('aria-label=Measured Grid Import Limit'));
+  card.render();
+  assert.equal(binding(toggle(), '.disabled'), false);
+  assert.match(toggle().rendered, /GX grid · available/);
+  binding(toggle(), '@change')();
+
+  states[entityId] = { state: 'on', attributes: {
+    ...attributes, grid_source_available: false, grid_power_w: null, limit_status: 'grid_meter_unavailable',
+  } };
+  templates.length = 0;
+  card.render();
+  assert.match(toggle().rendered, /GX grid · unavailable/);
+  assert.equal(binding(toggle(), '.disabled'), false);
+  binding(toggle(), '@change')();
+  assert.deepEqual(plain(calls), [
+    ['switch', 'turn_on', { entity_id: entityId }],
+    ['switch', 'turn_off', { entity_id: entityId }],
+  ]);
+});
+
+test('Settings preserves legacy external references without inventing their availability', () => {
+  const { card, states, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  states[`switch.${prefix}_measured_grid_import_limit`] = {
+    state: 'off', attributes: { grid_source_entity: 'sensor.external' },
+  };
+  const rendered = card.render();
+  assert.ok(rendered.includes('>sensor.external<'));
+  assert.ok(rendered.includes('>sensor.ev_power<'));
+});
+
+test('Settings keeps the actual external grid and consumer sensor IDs visible through an outage', () => {
+  const { card, calls, states, templates, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  const limit = `switch.${prefix}_measured_grid_import_limit`;
+  const consumer = `switch.${prefix}_grid_consumer`;
+  states[limit] = { state: 'on', attributes: {
+    grid_source_type: 'ha', grid_source_entity: 'sensor.external', grid_source_configured: true,
+    grid_source_available: true, grid_power_w: -200,
+  } };
+  states[consumer] = { state: 'on', attributes: {
+    source_type: 'ha', source_entity: 'sensor.load', source_configured: true, source_available: true, power_w: 50,
+  } };
+  const ready = card.render();
+  assert.ok(ready.includes('sensor.external · available'));
+  assert.ok(ready.includes('sensor.load · available'));
+  Object.assign(states[limit].attributes, { grid_source_available: false, grid_power_w: null });
+  Object.assign(states[consumer].attributes, { source_available: false, power_w: null });
+  templates.length = 0;
+  const outage = card.render();
+  assert.ok(outage.includes('sensor.external · unavailable'));
+  assert.ok(outage.includes('sensor.load · unavailable'));
+  assert.match(outage, /zero offset is applied/);
+  for (const label of ['Measured Grid Import Limit', 'Grid Consumer']) {
+    const toggle = templates.find(node => node.rendered.includes(`aria-label=${label}`));
+    binding(toggle, '@change')();
+  }
+  assert.deepEqual(plain(calls), [
+    ['switch', 'turn_off', { entity_id: limit }],
+    ['switch', 'turn_off', { entity_id: consumer }],
+  ]);
+});
+
 test('Settings Measured Grid Import Limit help opens while the toggle is disabled', () => {
   const { card, templates, states, prefix } = setup();
   states[`switch.${prefix}_measured_grid_import_limit`] = { state: 'off', attributes: {} };
@@ -559,7 +865,8 @@ test('Settings Measured Grid Import Limit help opens while the toggle is disable
   assert.equal(card._helpTopic.key, 'measured_grid_import_limit');
   const rendered = card._renderHelpDialog('settings', 'Settings');
   assert.match(rendered, /role="dialog" aria-modal="true" aria-label=Measured Grid Import Limit/);
-  assert.match(rendered, /Grid power sensor/i);
+  assert.match(rendered, /GX meter/);
+  assert.match(rendered, /external Home Assistant sensor/);
   assert.match(rendered, /Max Grid Setpoint/);
   assert.match(rendered, /Grid charging pauses/);
 });
@@ -677,6 +984,10 @@ for (const relative of ['off', 'on']) test(`every Settings help dialog has an ex
     if (key === 'price_formulas') {
       assert.match(binding(button, 'title'), /Import and Export price formulas.*effective prices/);
       assert.match(rendered, /\(price \+ 10\) \* 1\.21/);
+    }
+    if (key === 'grid_feed_in_control' || key === 'control_dc_coupled_feed_in') {
+      assert.match(rendered, /Price unavailable/);
+      assert.match(rendered, /last confirmed/);
     }
     if (key === 'control_mode' || key === 'schedule_actions') {
       assert.equal((rendered.match(/Example:/g) || []).length, key === 'control_mode' ? 5 : 2);
@@ -922,7 +1233,7 @@ for (const synchronous of [false, true]) {
     assert.equal(card._pendingThresholds.charge?.value, 9);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(card._pendingThresholds.charge, undefined);
-    assert.equal(card._lastServiceError.message, 'Threshold write failed');
+    assert.match(card.render(), /Service call failed: number\.set_value/);
     assert.deepEqual(chartCutoffs(result).filter(([type]) => type === 'charge'), [['charge', -6], ['charge', -6]]);
 
     dragToNine();
@@ -1165,4 +1476,297 @@ test('Overview explains held export and revised import targets when site load is
     assert.equal(fallback?.[1], `−${Math.abs(adjustment).toLocaleString()} W`);
     assert.ok(!rendered.includes('<dt>Site load</dt>'));
   }
+});
+
+test('History hides private details from a failed recorder request', async () => {
+  const { card, states, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'history' });
+  for (const key of ['grid_energy_cost', 'grid_energy_revenue']) {
+    states[`sensor.${prefix}_${key}`] = { state: '1', attributes: {} };
+  }
+  card.hass.callWS = async () => { throw new Error('private-history-endpoint'); };
+  card.render();
+  await new Promise(setImmediate);
+  const output = card.render();
+  assert.doesNotMatch(output, /private-history-endpoint/);
+  assert.match(output, /Unable to load cost statistics/);
+});
+
+async function recoveryCard(t, fields, admin = true) {
+  let status = {
+    connected: true, mode: 'off', latched: false, blocker: null, cleanup: [],
+    migration_pending: false, conflicts: [], required_unavailable: [], ...fields,
+  };
+  const fixture = await connectGx(t, () => status);
+  const { card, templates, states, prefix } = fixture;
+  states[`select.${prefix}_control_mode`].state = status.mode;
+  card.hass = { ...card.hass, user: { is_admin: admin } };
+  return {
+    ...fixture,
+    update(fields) { status = { ...status, ...fields }; },
+    render() {
+      templates.length = 0;
+      return card.render();
+    },
+    mode(name) { return modes(templates).find(node => binding(node, 'data-mode') === name); },
+    action(label) {
+      return templates.find(node => node.strings.join('').includes('<button') && node.rendered.includes(label));
+    },
+  };
+}
+
+test('Clearing the stop leaves Off until a separate mode choice', async t => {
+  const { calls, render, action, mode, update, prefix } = await recoveryCard(t, {
+    latched: true, stop_id: 'stop-secret', previous_mode: 'manual',
+  });
+  const output = render();
+  assert.doesNotMatch(output, /stop-secret|Resume previous/);
+  assert.equal(binding(mode('manual'), '?disabled'), true);
+  binding(mode('manual'), '@click')();
+  assert.deepEqual(calls, []);
+
+  update({ latched: false, stop_id: null, previous_mode: null });
+  await binding(action('Clear stop to Off'), '@click')();
+  assert.deepEqual(plain(calls), [['victron_charge_control', 'release_gx_stop', { stop_id: 'stop-secret' }]]);
+  assert.doesNotMatch(render(), /Clear stop to Off/);
+  assert.equal(binding(mode('off'), 'aria-pressed'), true);
+  assert.equal(binding(mode('manual'), '?disabled'), false);
+  await binding(mode('manual'), '@click')();
+  assert.deepEqual(plain(calls[1]), ['select', 'select_option', {
+    entity_id: `select.${prefix}_control_mode`, option: 'manual',
+  }]);
+});
+
+test('Missing or blocked GX status prevents active mode selections in Overview and Settings but leaves Off available', async t => {
+  for (const fields of [
+    { connected: false }, { migration_pending: true }, { blocker: 'Unavailable GX readings: soc' },
+    { cleanup: ['ram'] }, { conflicts: ['Dynamic ESS enabled'] }, { latched: true },
+  ]) {
+    const { card, calls, render, mode } = await recoveryCard(t, fields);
+    for (const view of ['overview', 'settings']) {
+      card.setConfig({ ...card.config, view });
+      render();
+      assert.equal(binding(mode('off'), '?disabled'), false);
+      assert.equal(binding(mode('auto'), '?disabled'), true);
+      binding(mode('auto'), '@click')();
+    }
+    assert.deepEqual(calls, []);
+  }
+  const { card, templates } = await connectGx(t, null);
+  card.render();
+  assert.equal(binding(modes(templates)[1], '?disabled'), true);
+});
+
+test('Settings shows the trip reason and pending cleanup where the stop can be cleared', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { card, action, render, update } = await recoveryCard(t, {
+    latched: true, stop_id: 'stop-secret', reason: 'GX connection lost', cleanup: ['ram', 'private-key'],
+  });
+  card.setConfig({ ...card.config, view: 'settings' });
+  const blocked = render();
+  assert.match(blocked, /Safety stop — GX connection lost/);
+  assert.match(blocked, /Pending cleanup — RAM grid setpoint/);
+  assert.doesNotMatch(blocked, /stop-secret|private-key/);
+  assert.equal(binding(action('Clear stop to Off'), '?disabled'), true);
+
+  update({ cleanup: [] });
+  t.mock.timers.tick(5000);
+  await new Promise(setImmediate);
+  const ready = render();
+  assert.match(ready, /Safety stop — GX connection lost/);
+  assert.doesNotMatch(ready, /Pending cleanup/);
+  assert.equal(binding(action('Clear stop to Off'), '?disabled'), false);
+});
+
+test('A stale stop button cannot clear a stop after losing admin access', async t => {
+  const { card, calls, render, action } = await recoveryCard(t, { latched: true, stop_id: 'stop-secret' });
+  render();
+  const release = binding(action('Clear stop to Off'), '@click');
+  card.hass = { ...card.hass, user: { is_admin: false } };
+  assert.match(render(), /administrator/);
+  assert.equal(action('Clear stop to Off'), undefined);
+  await release();
+  assert.deepEqual(calls, []);
+});
+
+test('An admin cannot clear a stop without its identifier', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { calls, render, action, update } = await recoveryCard(t, { latched: true, stop_id: 'stop-secret' });
+  render();
+  const release = binding(action('Clear stop to Off'), '@click');
+  update({ stop_id: null });
+  t.mock.timers.tick(5000);
+  await new Promise(setImmediate);
+  render();
+  assert.equal(action('Clear stop to Off'), undefined);
+  await release();
+  assert.deepEqual(calls, []);
+});
+
+test('A stop cannot be cleared until the GX and cleanup are ready', async t => {
+  for (const fields of [
+    { connected: false }, { migration_pending: true }, { blocker: 'Unavailable GX readings: soc' },
+    { cleanup: ['ram'] }, { conflicts: ['Dynamic ESS enabled'] },
+  ]) {
+    const { render, action, calls } = await recoveryCard(t, {
+      latched: true, stop_id: 'stop-secret', ...fields,
+    });
+    render();
+    const button = action('Clear stop to Off');
+    if (button) {
+      assert.equal(binding(button, '?disabled'), true);
+      await binding(button, '@click')();
+    }
+    assert.deepEqual(calls, []);
+  }
+});
+
+test('A rejected release refreshes the stop, hides private errors and prevents duplicate or stale actions', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { card, calls, render, action, update } = await recoveryCard(t, {
+    latched: true, stop_id: 'stop-a',
+  });
+  const notifications = [];
+  card.hass.callService = async (domain, service, data, _target, notifyOnError = true) => {
+    calls.push([domain, service, data]);
+    const error = new Error('private-service-error');
+    if (notifyOnError) notifications.push(error.message);
+    throw error;
+  };
+  render();
+  const release = binding(action('Clear stop to Off'), '@click');
+  update({ stop_id: 'stop-b' });
+  const pending = release();
+  render();
+  assert.equal(binding(action('Clear stop to Off'), '?disabled'), true);
+  await release();
+  await pending;
+  const output = render();
+  assert.deepEqual(notifications, []);
+  assert.doesNotMatch(output, /private-service-error|stop-a|stop-b/);
+  assert.match(output, /Check the latest GX status/);
+  await release();
+  assert.deepEqual(plain(calls), [['victron_charge_control', 'release_gx_stop', { stop_id: 'stop-a' }]]);
+});
+
+test('Resuming previous Auto preserves the edited plan and consumes the offer', async t => {
+  const { calls, render, action, update } = await recoveryCard(t, { resume_mode: 'auto' });
+  assert.match(render(), /keeps your saved plan.*Auto recalculates/i);
+  const resume = binding(action('Resume previous Auto'), '@click');
+  update({ resume_mode: null, mode: 'auto' });
+  await resume();
+  assert.doesNotMatch(render(), /Resume previous/);
+  await resume();
+  assert.deepEqual(plain(calls), [['victron_charge_control', 'resume_gx_mode', { mode: 'auto' }]]);
+});
+
+for (const [mode, label] of [['force_charge', 'Force Charge'], ['force_discharge', 'Force Discharge']]) {
+  test(`Resuming ${label} requires explicit confirmation`, async t => {
+    const { calls, render, action, browser } = await recoveryCard(t, { resume_mode: mode });
+    render();
+    const resume = binding(action(`Resume previous ${label}`), '@click');
+    let confirmed = false;
+    browser.confirm = message => {
+      assert.ok(message.includes(label));
+      return confirmed;
+    };
+    await resume();
+    assert.deepEqual(calls, []);
+    confirmed = true;
+    await resume();
+    assert.deepEqual(plain(calls), [['victron_charge_control', 'resume_gx_mode', { mode, confirm_force: true }]]);
+  });
+}
+
+test('Selecting a new mode consumes the migration offer through the original entity', async t => {
+  const { card, calls, mode, action, render, update, prefix } = await recoveryCard(t, { resume_mode: 'manual' });
+  card.setConfig({ ...card.config, view: 'settings' });
+  render();
+  const resume = binding(action('Resume previous Manual'), '@click');
+  update({ mode: 'auto', resume_mode: null });
+  await binding(mode('auto'), '@click')();
+  assert.doesNotMatch(render(), /Resume previous/);
+  await resume();
+  assert.deepEqual(plain(calls), [['select', 'select_option', {
+    entity_id: `select.${prefix}_control_mode`, option: 'auto',
+  }]]);
+});
+
+test('A missing feed-in reading blocks the first mode choice, even after declining Resume', async t => {
+  for (const fields of [{ resume_mode: 'auto' }, { requires_manual_activation: true, resume_mode: null }]) {
+    const { card, calls, render, mode, action } = await recoveryCard(t, {
+      ...fields, required_unavailable: ['feed_in'],
+    });
+    for (const view of ['overview', 'settings', 'history', 'plan']) {
+      card.setConfig({ ...card.config, view });
+      const output = render();
+      assert.match(output, /Control blocked/);
+      assert.match(output, /Unavailable GX readings — Maximum feed-in/);
+      if (view === 'history' || view === 'plan') continue;
+      assert.equal(binding(mode('off'), '?disabled'), false);
+      const buttons = [mode('manual'), mode('auto'), mode('force_charge'), mode('force_discharge')];
+      if (fields.resume_mode) buttons.push(action('Resume previous Auto'));
+      for (const button of buttons) {
+        assert.equal(binding(button, '?disabled'), true);
+        await binding(button, '@click')();
+      }
+    }
+    assert.deepEqual(calls, []);
+  }
+  for (const [current, label] of [['off', 'Control off'], ['manual', 'Control active']]) {
+    const { render, mode } = await recoveryCard(t, {
+      mode: current, requires_manual_activation: false, required_unavailable: ['feed_in'],
+    });
+    assert.ok(render().includes(label));
+    assert.equal(binding(mode('auto'), '?disabled'), false);
+  }
+});
+
+test('Resuming requires administrator access and all required GX readings', async t => {
+  for (const [admin, fields] of [[false, {}], [true, { required_unavailable: ['soc'] }], [true, { latched: null }]]) {
+    const { render, action, calls } = await recoveryCard(t, { resume_mode: 'manual', ...fields }, admin);
+    const output = render();
+    if (!admin) assert.match(output, /administrator/);
+    const resume = action('Resume previous Manual');
+    assert.equal(binding(resume, '?disabled'), true);
+    await binding(resume, '@click')();
+    assert.deepEqual(calls, []);
+  }
+});
+
+test('Previous Force also requires confirmation when selected from the ordinary mode buttons', async t => {
+  const { calls, render, mode, browser } = await recoveryCard(t, { resume_mode: 'force_charge' });
+  render();
+  browser.confirm = () => false;
+  await binding(mode('force_charge'), '@click')();
+  assert.deepEqual(calls, []);
+});
+
+test('A stalled refresh after release cannot lock out mode selection after a fresh poll', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { card, action, mode, render } = await recoveryCard(t, { latched: true, stop_id: 'stop-a' });
+  render();
+  card.hass.callWS = () => new Promise(() => {});
+  binding(action('Clear stop to Off'), '@click')();
+  await new Promise(setImmediate);
+  render();
+  assert.equal(binding(mode('auto'), '?disabled'), true);
+  card.hass.callWS = async () => ({ connected: true, mode: 'off', latched: false, blocker: null, cleanup: [] });
+  t.mock.timers.tick(5000);
+  await new Promise(setImmediate);
+  render();
+  assert.equal(binding(mode('auto'), '?disabled'), false);
+});
+
+test('Mode help explains Off, separate stop release and one-time Auto resume', () => {
+  const { card, templates, browser } = setup();
+  browser.addEventListener = () => {};
+  card.updateComplete = Promise.resolve();
+  card.render();
+  const help = templates.find(node => node.rendered.includes('aria-label=Help for Mode'));
+  binding(help, '@click')({ currentTarget: {} });
+  const output = card.render();
+  assert.match(output, /stops refreshing/i);
+  assert.match(output, /Clear stop to Off/);
+  assert.match(output, /Resume previous Auto/);
 });

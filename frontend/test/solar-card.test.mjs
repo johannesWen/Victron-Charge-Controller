@@ -1,3 +1,4 @@
+import { WebSocketPoller } from '../src/websocket-poller.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -15,7 +16,7 @@ function card({ now = '2026-10-15T00:15:00+02:00', templates = [] } = {}) {
     return rendered;
   };
   const context = vm.createContext({
-    ...forecast, live: value => value, html: render, svg: render, css: template, nothing: '',
+    ...forecast, WebSocketPoller, live: value => value, html: render, svg: render, css: template, nothing: '',
     LitElement: class { requestUpdate() {} disconnectedCallback() {} },
     document: { addEventListener() {}, removeEventListener() {} }, window: { addEventListener() {}, removeEventListener() {} },
     setTimeout, clearTimeout,
@@ -485,7 +486,7 @@ for (const commit of [true, false]) test(`threshold drag preserves Lit label nod
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const instance = card(), calls = [];
   instance.setConfig({ entity_prefix: 'garage' });
-  instance.hass.callService = (...args) => { calls.push(args); return Promise.resolve(); };
+  instance.hass.callService = async (domain, service, data) => { calls.push([domain, service, data]); };
   instance.classList = { add() {}, remove() {} };
   instance._addThresholdDragListeners = () => {};
   instance._removeThresholdDragListeners = () => {};
@@ -824,7 +825,7 @@ test('partial failure rolls back only failed period, blocks duplicate apply, and
   assert.equal(picker.selected.size, 0);
   await instance._applyPickerAction('discharge');
   assert.equal(calls.length, 4);
-  assert.equal(instance._lastServiceError.message, 'One quarter failed');
+  assert.match(instance._renderPlanPicker(), /Service call failed: victron_charge_control\.set_slot_action/);
   instance._closePicker();
 });
 
