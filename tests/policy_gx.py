@@ -28,6 +28,9 @@ class PolicyGX(GX):
     snapshot = {}
 
     def __init__(self, hass, data, on_report=None):
+        self.fail = set()
+        self.defer = set()
+        self.saving = None
         self.hass = hass
         self.mock = isinstance(hass, MagicMock)
         self.on_report = on_report
@@ -42,6 +45,13 @@ class PolicyGX(GX):
         super().__init__()
         if self.mock:
             self.control = Control(self, {}, self.save, lambda: None, clock=self.clock)
+
+    async def save(self, data):
+        if self.saving:
+            started, release = self.saving
+            started.set()
+            await release.wait()
+        await super().save(data)
 
     def clock(self):
         return self.hass.loop.time() + self.now if self.mock else monotonic()
@@ -88,7 +98,11 @@ class PolicyGX(GX):
         def write(value):
             if role == "dc_pv":
                 value = value.value[0]
+            if role in self.fail:
+                raise OSError("Simulated GX publish failure")
             self.writes.append((role, value))
+            if role in self.defer:
+                return
             name = self.sources[role]
             text = ("on" if value else "off") if role == "dc_pv" else str(value)
             if self.mock:
@@ -116,7 +130,11 @@ class PolicyGX(GX):
         def changed(event):
             role = next(k for k, name in self.sources.items() if name == event.data["entity_id"])
             reading = self._record(role, event.data["new_state"])
-            self.on_report(ROLES[role].path.format("0"), reading)
+            path = ROLES[role].path.format("0")
+            if role in ("ram", "permanent", "hold", "feed_in", "dc_pv"):
+                self.hass.loop.call_soon(self.on_report, path, reading)
+            else:
+                self.on_report(path, reading)
 
         self.unsubscribe = async_track_state_change_event(self.hass, list(self.sources.values()), changed)
 
