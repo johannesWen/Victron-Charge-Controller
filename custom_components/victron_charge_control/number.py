@@ -322,6 +322,8 @@ class VictronCCNumber(CoordinatorEntity[VictronChargeControlCoordinator], Number
         ) and self.coordinator.control_mode == "auto":
             self.coordinator.calculate_auto_schedule()
 
+        # An older command can still be awaiting persistence during HA cooldown.
+        self.coordinator.gx_tick()
         await self.coordinator.async_request_refresh()
         self.async_write_ha_state()
 

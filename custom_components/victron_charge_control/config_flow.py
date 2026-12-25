@@ -84,12 +84,12 @@ RECOVERY_OFFSETS = (
 MAX_RECOVERY_OFFSET = 4
 
 
-class _RecoveryOffsetSelector(selector.NumberSelector):
-    """Keep JSON booleans from being coerced into numeric offsets."""
+class _NumberSelector(selector.NumberSelector):
+    """Keep JSON booleans from being coerced into numbers."""
 
     def __call__(self, data: Any) -> float:
         if isinstance(data, bool):
-            raise vol.Invalid("Expected a numeric recovery offset")
+            raise vol.Invalid("Expected a number")
         return super().__call__(data)
 
 
@@ -104,7 +104,7 @@ def _recovery_fields(current: dict[str, Any]) -> dict:
     }
     for key, default, minimum in RECOVERY_OFFSETS:
         field = vol.Optional(key, description={"suggested_value": current.get(key, default)})
-        fields[field] = _RecoveryOffsetSelector(
+        fields[field] = _NumberSelector(
             selector.NumberSelectorConfig(min=minimum, max=MAX_RECOVERY_OFFSET, step=1)
         )
     return fields
@@ -315,48 +315,80 @@ class VictronChargeControlConfigFlow(_TariffForm, GXConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    @classmethod
-    @callback
-    def async_supports_options_flow(cls, config_entry: ConfigEntry) -> bool:
-        """The read-only GX connection is edited through Reconfigure."""
-        return not is_gx_entry(config_entry)
-
     @staticmethod
     @callback
     def async_get_options_flow(
         config_entry: ConfigEntry,
-    ) -> VictronChargeControlOptionsFlow:
+    ) -> OptionsFlow:
         """Get the options flow handler."""
+        if is_gx_entry(config_entry):
+            return GXOptionsFlow()
         return VictronChargeControlOptionsFlow(config_entry)
 
     async def async_step_user(self, user_input=None) -> ConfigFlowResult:
-        """Choose local GX monitoring or the existing entity controller."""
-        return self.async_show_menu(step_id="user", menu_options=["connect", "entities"])
+        """Set up new controllers through the direct GX connection."""
+        return self.async_show_menu(step_id="user", menu_options=["connect"])
 
-    async def async_step_entities(
-        self,
-        user_input: dict[str, Any] | None = None,
-    ) -> ConfigFlowResult:
-        """Handle the initial step — select Victron & EPEX entities."""
-        errors: dict[str, str] = {}
 
+class GXOptionsFlow(OptionsFlow):
+    """Safety settings for the direct connection."""
+
+    async def async_step_init(self, user_input=None) -> ConfigFlowResult:
+        runtime = getattr(self.config_entry, "runtime_data", None)
+        if runtime and runtime.control.latched:
+            self._stopped = runtime.control
+            self._stop_id = runtime.control.stop_id
+            return await self.async_step_gx_safety()
+        return await self.async_step_gx_watchdog()
+
+    async def async_step_gx_safety(self, user_input=None) -> ConfigFlowResult:
+        return self.async_show_menu(
+            step_id="gx_safety", menu_options=["gx_watchdog", "gx_release"],
+        )
+
+    async def async_step_gx_release(self, user_input=None) -> ConfigFlowResult:
+        """Only explicit confirmation in the options UI can clear the latch."""
+        control = self._stopped
         if user_input is not None:
-            # Prevent duplicate entries
-            await self.async_set_unique_id(DOMAIN)
-            self._abort_if_unique_id_configured()
-
-            errors = _validate_entities(self.hass, user_input)
-
-            if not errors:
-                return self.async_create_entry(
-                    title="Victron Charge Control",
-                    data=_clean_entity_data(user_input),
-                )
-
+            await control.flush()
+        runtime = getattr(self.config_entry, "runtime_data", None)
+        if (
+            not runtime or runtime.control is not control or not control.latched
+            or control.stop_id is not self._stop_id
+        ):
+            return self.async_abort(reason="stop_changed")
+        if user_input is not None and control.release():
+            await control.flush()
+            if control.latched or getattr(self.config_entry, "runtime_data", None) is not runtime:
+                return self.async_abort(reason="stop_changed")
+            return self.async_create_entry(title="", data=dict(self.config_entry.options))
         return self.async_show_form(
-            step_id="entities",
-            data_schema=self.add_suggested_values_to_schema(STEP_USER_DATA_SCHEMA, user_input or {}),
-            errors=errors,
+            step_id="gx_release",
+            errors={"base": "release_blocked"} if user_input is not None else {},
+            description_placeholders={
+                "reason": control.reason,
+                "blocker": control.blocker or "None",
+                "cleanup": ", ".join(control.cleanup) or "None",
+            },
+            data_schema=vol.Schema({}),
+        )
+
+    async def async_step_gx_watchdog(self, user_input=None) -> ConfigFlowResult:
+        """Change the next startup grace without resetting the running watchdog."""
+        key = CONF_SAFETY_STARTUP_GRACE_SECONDS
+        options = self.config_entry.options
+        if user_input is not None and user_input[key].is_integer():
+            return self.async_create_entry(title="", data={**options, key: int(user_input[key])})
+        return self.async_show_form(
+            step_id="gx_watchdog",
+            errors={key: "whole_seconds"} if user_input is not None else {},
+            data_schema=vol.Schema({
+                vol.Required(key, default=options.get(key, DEFAULT_SAFETY_STARTUP_GRACE_SECONDS)):
+                    _NumberSelector(selector.NumberSelectorConfig(
+                        min=0, max=600, step=1, unit_of_measurement="s",
+                        mode=selector.NumberSelectorMode.BOX,
+                    )),
+            }),
         )
 
 

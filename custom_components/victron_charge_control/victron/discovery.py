@@ -50,7 +50,14 @@ async def watch_addresses(hass: HomeAssistant, entry: ConfigEntry) -> None:
         return
     from homeassistant.components import ssdp
 
-    original = entry.data
+    def configuration():
+        """Learning an additional runtime guard does not change the connection."""
+        return {
+            key: value for key, value in entry.data.items()
+            if key not in ("runtime_guards", "gx_control_initialized")
+        }
+
+    original = configuration()
     checking: set[str] = set()
     cached: set[str] = set()
     registering = True
@@ -70,8 +77,8 @@ async def watch_addresses(hass: HomeAssistant, entry: ConfigEntry) -> None:
             return
         finally:
             checking.discard(host)
-        if entry.data is original:
-            hass.config_entries.async_update_entry(entry, data=candidate)
+        if configuration() == original:
+            hass.config_entries.async_update_entry(entry, data={**entry.data, "host": host})
             if reload:
                 hass.config_entries.async_schedule_reload(entry.entry_id)
 
@@ -79,7 +86,7 @@ async def watch_addresses(hass: HomeAssistant, entry: ConfigEntry) -> None:
     def discovered(info: SsdpServiceInfo, change: ssdp.SsdpChange) -> None:
         if (
             change is ssdp.SsdpChange.BYEBYE
-            or entry.data is not original
+            or configuration() != original
             or info.upnp.get("X_VrmPortalId") not in (None, original["installation_id"])
             or not (host := discovered_host(info))
             or host == entry.data["host"]
@@ -97,7 +104,7 @@ async def watch_addresses(hass: HomeAssistant, entry: ConfigEntry) -> None:
     entry.async_on_unload(await ssdp.async_register_callback(hass, discovered))
     while cached:
         await verify(cached.pop(), reload=False)
-        if entry.data is not original:
-            original = entry.data
+        if configuration() != original:
+            original = configuration()
             break
     registering = False

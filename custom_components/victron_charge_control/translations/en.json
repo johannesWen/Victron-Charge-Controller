@@ -4,8 +4,7 @@
       "user": {
         "title": "Victron Charge Control",
         "menu_options": {
-          "connect": "Connect directly to a local GX (read-only)",
-          "entities": "Control through existing Home Assistant entities"
+          "connect": "Connect directly to a local GX"
         }
       },
       "connect": {
@@ -40,61 +39,30 @@
       },
       "review": {
         "title": "Review GX installation",
-        "description": "Confirm installation **{installation_id}** running Venus OS **{firmware}** at **{host}** on MQTT port **{port}**. This connection is read-only. Control remains off."
+        "description": "Confirm **{installation_id}** running Venus OS **{firmware}** at **{host}** on port **{port}**. Setup is read-only. Control starts Off. Select an EPEX Spot import price sensor to enable the controller. Leave it empty for monitoring only.\n\n**Setup blockers** · {blockers}\n\n**ESS checks**\n\n{guards}\n\nConflicts prevent control but allow monitoring. Missing or invalid optional readings disable their respective features. Positive grid power means import. Positive battery power means charging.\n\n{capabilities}",
+        "data": {
+          "settings": "Settings service instance",
+          "hub4": "RAM override service instance",
+          "meter": "Grid meter instance for total power and energy",
+          "phase_count": "Confirmed grid phases",
+          "grid_source": "Grid power source",
+          "epex_spot_entity": "EPEX Spot import price (ct/kWh or EUR/kWh)",
+          "recovery": "Use configured ESS minimum for SOC recovery"
+        },
+        "data_description": {
+          "meter": "Choose one meter for both cumulative kWh counters. Select none to skip GX meter readings.",
+          "phase_count": "Confirm the installation topology. A missing phase or a changed count disables the phase total.",
+          "grid_source": "The selected source stays fixed through outages. Use Reconfigure to change it.",
+          "recovery": "Recovery needs a valid configured minimum. The active BatteryLife limit is diagnostic only."
+        }
       },
       "reauth_confirm": {
         "title": "Reconnect to the GX",
         "description": "Check the credentials and certificate for {host}. Continue to verify this GX and renew access."
       },
-      "entities": {
-        "title": "Victron Charge Control",
-        "description": "Select your Victron and EPEX Spot entities. Fields marked required must be configured. Optional fields can be left empty. The expected units are shown in each label.",
-        "data": {
-          "battery_soc_entity": "Battery SOC sensor (required, %)",
-          "gx_minimum_soc_entity": "Victron ESS minimum SOC (optional, %)",
-          "soc_recovery_offset": "SOC recovery start offset (percentage points)",
-          "soc_recovery_target_offset": "SOC recovery target offset (percentage points)",
-          "grid_setpoint_entity": "AC power setpoint (required, W)",
-          "epex_spot_entity": "EPEX import price sensor (ct/kWh or EUR/kWh)",
-          "max_grid_feed_in_entity": "Max grid feed-in entity (required, W)",
-          "grid_consumption_entity": "Grid consumption energy sensor (optional, kWh)",
-          "grid_feed_in_energy_entity": "Grid feed-in energy sensor (optional, kWh)",
-          "solar_surplus_entity": "Solar surplus sensor (optional, W)",
-          "dc_coupled_pv_feed_in_entity": "DC coupled PV feed-in switch (optional, on/off)",
-          "grid_consumer_entity": "Grid Consumer power sensor (optional, W or kW)",
-          "ac_grid_setpoint_entity": "AC grid setpoint (required, W)",
-          "max_discharge_power_entity": "Max discharge power entity (optional, W)",
-          "battery_power_entity": "Battery power sensor (optional, W or kW)",
-          "grid_power_entity": "Grid power sensor (optional, W or kW)",
-          "epex_export_entity": "EPEX export price sensor (optional)",
-          "import_price_formula": "Import price formula (ct/kWh)",
-          "export_price_formula": "Export price formula (ct/kWh)"
-        },
-        "data_description": {
-          "battery_soc_entity": "Choose the sensor that shows the battery charge level (0-100%). Used to keep the battery within your charge limits.",
-          "gx_minimum_soc_entity": "Select the entity reporting the minimum SOC configured on your GX to enable recovery charging in Auto and Manual. Leave empty to disable recovery.",
-          "soc_recovery_offset": "Start recovery at Charging Power when SOC is this many percentage points or more below the live GX minimum (1–4, default 2).",
-          "soc_recovery_target_offset": "Finish recovery this many percentage points above the live GX minimum (0–4, default 1). Choose 0 to finish at the minimum. Max SOC limits the buffer. If the GX minimum exceeds Max SOC, charging pauses at Max SOC.",
-          "grid_setpoint_entity": "Choose the permanent Victron ESS AC power setpoint in watts (W). It stays at your Idle Setpoint as a fallback when active control stops.",
-          "epex_spot_entity": "Choose the EPEX Spot price sensor in ct/kWh or EUR/kWh. It must include future prices in its attributes for automatic scheduling.",
-          "max_grid_feed_in_entity": "Choose the Victron ESS setting for maximum power sent to the grid, in watts (W). Used to limit feed-in based on electricity prices.",
-          "grid_consumption_entity": "Choose the meter that shows the total energy bought from the grid in kWh. Used to track energy use and cost. Leave empty to skip tracking.",
-          "grid_feed_in_energy_entity": "Choose the meter that shows the total energy sent to the grid in kWh. Used to track energy sold and money earned. Leave empty to skip tracking.",
-          "solar_surplus_entity": "Choose the sensor that shows unused solar power in watts (W). Used for Grid Consumer, solar charging, and discharge control. Leave empty if you do not use these features.",
-          "dc_coupled_pv_feed_in_entity": "Choose the Victron DC-coupled PV feed-in switch. When this control is enabled, the switch turns off in reduced feed-in mode and on in normal mode. Leave empty to skip this control.",
-          "grid_consumer_entity": "Choose the power sensor for a device you want to supply from solar and the grid. When Grid Consumer is enabled, the grid covers the power that unused solar cannot supply, within your set limits. Leave empty to disable this feature.",
-          "ac_grid_setpoint_entity": "Choose the AC grid setpoint (RAM) in watts (W) from the built-in Victron GX integration. Active control uses this value. Choose a different entity from the permanent AC power setpoint. If this entity becomes unavailable, the safety watchdog stops control.",
-          "max_discharge_power_entity": "Select the Victron maximum discharge power number in watts. Disable Discharge holds it at 0 W every five seconds during regular Charge windows, including at Max SOC, and releases it to -1 W afterwards. PV Charge is excluded. Leave empty to disable this feature.",
-          "battery_power_entity": "Select a battery power sensor: positive when charging, negative when discharging, in W or kW. Battery Power Control uses this feedback during regular Charge and full Discharge, including force modes. Invalid or older-than-120-second reports fall back to grid-only control. PV Charge and solar-only discharge are unchanged.",
-          "grid_power_entity": "Select a meter of net active power across all controlled phases, in W or kW, positive for import and negative for export. Measured Grid Import Limit uses this meter during every grid charge, with optional battery feedback. Battery Power Control also uses the meter in Force Charge and full Force Discharge when the import limit is off.",
-          "epex_export_entity": "Select the sell-back sensor with its forecast. Leave empty to use the import sensor as the market input for both directions.",
-          "import_price_formula": "Price used for charging and import cost, in ct/kWh. Enter a fixed rate such as 25, use a formula such as (price + 12) * 1.21, or leave empty for the sensor price.",
-          "export_price_formula": "Price used for discharging, feed-in control and export revenue, in ct/kWh. Enter a fixed rate such as 8, use a formula such as price - 2, or leave empty for the sensor price."
-        }
-      },
       "reconfigure": {
         "title": "Victron Charge Control",
-        "description": "Select both distinct setpoint entities to resume control. Existing schedules and settings are preserved. The permanent AC power setpoint is the idle fallback; active targets use the RAM AC grid setpoint.",
+        "description": "These legacy settings are preserved for migration. Control requires a direct GX connection.",
         "data": {
           "battery_soc_entity": "Battery SOC sensor (required, %)",
           "gx_minimum_soc_entity": "Victron ESS minimum SOC (optional, %)",
@@ -160,7 +128,12 @@
       "distinct_power_sources": "Select separate sensors for grid power and battery power.",
       "invalid_price_formula": "Use price, finite numbers, +, -, *, / and parentheses (up to 128 characters). Check for division by zero.",
       "tariff_changed": "This rate changed while the form was open. Submit again to apply your edit, or reopen the form to see the saved rate.",
-      "invalid_host": "Enter a hostname or IP address without a port, path or credentials."
+      "invalid_host": "Enter a hostname or IP address without a port, path or credentials.",
+      "gx_changed": "Available service instances changed. Review the current choices and confirm again.",
+      "gx_missing": "Restore the required readings or select services with valid targets, then try again.",
+      "gx_minimum_missing": "Restore the configured ESS minimum or disable recovery.",
+      "gx_meter_missing": "Select a GX meter or choose another grid power source.",
+      "gx_phase_missing": "Confirm one or three phases or choose another grid power source."
     },
     "abort": {
       "already_configured": "Already configured. Only one instance is supported.",
@@ -174,10 +147,31 @@
     }
   },
   "options": {
+    "abort": {
+      "stop_changed": "The controller or safety stop changed. Reopen options to review the current status."
+    },
     "step": {
+      "gx_safety": {
+        "title": "GX safety",
+        "menu_options": {
+          "gx_watchdog": "Configure the startup grace period",
+          "gx_release": "Release the GX safety stop"
+        }
+      },
+      "gx_watchdog": {
+        "title": "GX safety watchdog",
+        "description": "Choose how long to tolerate missing readings after the next startup. The first healthy sample ends the grace period. Active commands require valid data throughout.",
+        "data": {
+          "safety_startup_grace_seconds": "Startup grace period"
+        }
+      },
+      "gx_release": {
+        "title": "Release the GX safety stop?",
+        "description": "Control stopped because of {reason}.\n\n**Current blocker** · {blocker}\n\n**Pending cleanup** · {cleanup}\n\nResolve the cause and check for other controllers. Confirm to clear the stop once all checks pass. Control stays Off until you separately select a mode."
+      },
       "init": {
         "title": "Victron Charge Control — Settings",
-        "description": "Update your Victron and EPEX Spot entities. Fields marked required must be configured. Optional fields can be left empty. The expected units are shown in each label.",
+        "description": "Update saved legacy settings. Control requires a direct GX connection.",
         "data": {
           "battery_soc_entity": "Battery SOC sensor (required, %)",
           "gx_minimum_soc_entity": "Victron ESS minimum SOC (optional, %)",
@@ -231,6 +225,8 @@
       }
     },
     "error": {
+      "whole_seconds": "Enter a whole number of seconds from 0 to 600.",
+      "release_blocked": "The GX checks or cleanup are incomplete. Resolve the cause and retry.",
       "entity_not_found": "Entity not found. Make sure it exists.",
       "invalid_soc_recovery_offset": "Enter a whole number from 1 to 4.",
       "invalid_soc_recovery_target_offset": "Enter a whole number from 0 to 4.",
@@ -452,7 +448,27 @@
       "message": "Enter a fixed rate or formula in ct/kWh using price, finite numbers, +, -, *, / and parentheses (up to 128 characters). Check for division by zero, or leave the field empty to use the sensor price."
     }
   },
+  "issues": {
+    "gx_conflict": {
+      "title": "Another controller may be changing the GX grid setpoint",
+      "description": "Repeated readings for GX {installation} differ from the confirmed RAM target. Victron Charge Control stopped. Check for other writers, disable competing control and verify the RAM override is inactive. After cleanup finishes, open the integration options to release the safety stop."
+    }
+  },
   "services": {
+    "set_gx_mode": {
+      "name": "Set GX mode",
+      "description": "Select a controller mode after completing GX setup. Off stops refreshes and requests safe cleanup. Clear safety stops separately in integration options.",
+      "fields": {
+        "mode": {
+          "name": "Mode",
+          "description": "Choose Off, Auto, Manual, Force Charge or Force Discharge."
+        }
+      }
+    },
+    "gx_control_status": {
+      "name": "Get GX control status",
+      "description": "Show the mode, blockers, cleanup, warnings and latest command results. Confirmation means a matching report was observed. It cannot establish authorship, renewal or actual power."
+    },
     "set_slot_action": {
       "name": "Set Slot Action",
       "description": "Set one current or future priced interval from the charge plan. Past, missing-price and invalid intervals are rejected.",
@@ -475,6 +491,20 @@
         "password": "Username and password over TLS",
         "plaintext": "Plaintext without credentials (insecure)",
         "reuse": "Keep the saved TLS credentials"
+      }
+    },
+    "grid_source": {
+      "options": {
+        "phases": "Sum of all confirmed phases",
+        "meter": "Selected meter total",
+        "none": "No GX grid power"
+      }
+    },
+    "phase_count": {
+      "options": {
+        "1": "One phase",
+        "3": "Three phases",
+        "none": "Unconfirmed"
       }
     }
   }

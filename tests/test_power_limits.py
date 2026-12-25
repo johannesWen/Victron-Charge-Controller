@@ -1,6 +1,7 @@
 """Configurable number ranges are applied before control and enforced by HA."""
 
 from copy import deepcopy
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -8,8 +9,9 @@ import probatio
 import pytest
 from homeassistant.components.number.services import _async_set_value
 from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
 
-from custom_components import victron_charge_control as integration
 from custom_components.victron_charge_control.const import (
     CONF_IDLE_SETPOINT_LIMIT,
     CONF_POWER_LIMIT,
@@ -19,10 +21,10 @@ from custom_components.victron_charge_control.const import (
 from custom_components.victron_charge_control.number import (
     NUMBERS,
     VictronCCNumber,
-    async_setup_entry,
 )
 from tests.conftest import MockConfigEntry, MockState
 from tests.slots import utc_slot
+from tests.test_tariffs import select_mode, start_hass  # noqa: F401
 
 # Expected ranges at power=1201 and idle=7, including unchanged native steps.
 RANGES = [
@@ -140,55 +142,44 @@ async def test_direct_nonfinite_write_rejected(limited_number, value):
 
 @pytest.mark.parametrize("restored", [None, "99999", "-99999", "nan"])
 async def test_setup_bounds_numbers_before_first_control_and_preserves_schedule(
-    mock_hass, mock_config_entry, mock_store, restored,
+    start_hass, mock_store, restored,
 ):
-    mock_config_entry.options = {
-        CONF_POWER_LIMIT: 1201, CONF_IDLE_SETPOINT_LIMIT: 0,
-        CONF_USE_SOLCAST_FORECAST: False, "unrelated": "preserved",
-    }
+    async with start_hass(100, 20, "5") as (hass, controller):
+        entry = controller.config_entry
+        await select_mode(hass, "force_charge")
+        hass.config_entries.async_update_entry(entry, options={
+            CONF_POWER_LIMIT: 1201, CONF_IDLE_SETPOINT_LIMIT: 0,
+            CONF_USE_SOLCAST_FORECAST: False, "unrelated": "preserved",
+        })
+        ids = {
+            key: er.async_get(hass).async_get_entity_id("number", DOMAIN, f"{entry.entry_id}_{key}")
+            for key, *_ in RANGES
+        }
+        for entity_id in ids.values():
+            if restored is None:
+                hass.states.async_remove(entity_id)
+            else:
+                hass.states.async_set(entity_id, restored)
+
+    day = (dt_util.now().date() + timedelta(days=1)).isoformat()
     mock_store._data = {
-        "charge_hours": [["2026-05-02", 1]],
-        "discharge_hours": [["2026-05-02", 20]],
+        "charge_hours": [[day, 1]],
+        "discharge_hours": [[day, 20]],
         "blocked_charging_hours": [18],
     }
     stored = deepcopy(mock_store._data)
-    numbers = []
-    observed = []
-
-    async def setup_platforms(entry, _platforms):
-        controller = mock_hass.data[DOMAIN][entry.entry_id]
-        await async_setup_entry(mock_hass, entry, numbers.extend)
-        for number in numbers:
-            number.hass = mock_hass
-            number.async_get_last_state = AsyncMock(return_value=MockState(restored) if restored else None)
-            await number.async_added_to_hass()
-
-        async def first_control():
-            for number in numbers:
-                if number.entity_description.key not in {row[0] for row in RANGES}:
-                    continue
-                assert number.native_min_value <= number.native_value <= number.native_max_value
-            assert controller.idle_setpoint == 0
-            assert controller.charge_hours == [utc_slot("2026-05-02", 1)]
-            assert controller.discharge_hours == [utc_slot("2026-05-02", 20)]
-            observed.append(True)
-        controller.async_request_refresh = AsyncMock(side_effect=first_control)
-
-    mock_hass.config_entries.async_forward_entry_setups.side_effect = setup_platforms
-    with (
-        patch("homeassistant.helpers.update_coordinator.CoordinatorEntity.async_added_to_hass", new=AsyncMock()),
-        patch("custom_components.victron_charge_control.coordinator.async_track_state_change_event"),
-        patch("custom_components.victron_charge_control.coordinator.async_track_time_change"),
-        patch.object(integration, "async_register_commands"),
-        patch.object(integration, "async_setup_services", new=AsyncMock()),
-        patch.object(integration, "_async_register_card", new=AsyncMock()),
-    ):
-        assert await integration.async_setup_entry(mock_hass, mock_config_entry)
-    assert observed == [True]
-    assert mock_store._data == stored
-    assert mock_store.save_calls == []
-    assert mock_config_entry.options["unrelated"] == "preserved"
-    mock_hass.services.async_call.assert_not_called()
+    mock_store.save_calls.clear()
+    async with start_hass(100, 20, "5") as (hass, controller):
+        for entity_id in ids.values():
+            state = hass.states.get(entity_id)
+            assert state.attributes["min"] <= float(state.state) <= state.attributes["max"]
+        assert controller.idle_setpoint == 0
+        assert controller.charge_hours == [utc_slot(day, 1)]
+        assert controller.discharge_hours == [utc_slot(day, 20)]
+        assert mock_store._data == stored
+        assert mock_store.save_calls == []
+        assert controller.config_entry.options["unrelated"] == "preserved"
+        assert start_hass.gx.writes == [("ram", 0 if restored == "-99999" else 1201)]
 
 
 async def test_zero_idle_limit_accepts_only_zero(coordinator, mock_config_entry):

@@ -10,41 +10,25 @@ from __future__ import annotations
 
 from datetime import datetime
 from math import isfinite
-from typing import Any
 
-from .epex import get_entity_float
 
 def read_meter_delta(
-    hass: Any,
-    entity_id: str | None,
-    last_kwh: float | None,
-) -> tuple[float | None, float | None, float | None]:
-    """Compute a positive meter delta and the new baseline.
-
-    Returns ``(new_last_kwh, delta_kwh, _unused)`` where ``new_last_kwh``
-    is the updated baseline (only set when the meter is configured AND
-    produced a usable reading), and ``delta_kwh`` is the positive kWh
-    difference since ``last_kwh``, or ``None`` when no delta is
-    available. A missing or invalid baseline, a meter reset, or an
-    overflow re-baselines without contributing a delta.
-    """
-    if entity_id is None:
-        return None, None, None
-
-    current_kwh = get_entity_float(hass, entity_id)
+    current_kwh: float | None, last_kwh: float | None,
+) -> tuple[float | None, float | None]:
+    """Return a new baseline and positive delta for either GX or external kWh."""
     if current_kwh is None or not isfinite(current_kwh):
-        return None, None, None
+        return None, None
 
     if last_kwh is None or not isfinite(last_kwh):
-        return current_kwh, None, None
+        return current_kwh, None
 
     delta_kwh = current_kwh - last_kwh
     if delta_kwh < 0 or not isfinite(delta_kwh):
-        return current_kwh, None, None
+        return current_kwh, None
     if delta_kwh == 0:
-        return None, None, None
+        return None, None
 
-    return current_kwh, delta_kwh, None
+    return current_kwh, delta_kwh
 
 
 def accumulate_cost_tracking(

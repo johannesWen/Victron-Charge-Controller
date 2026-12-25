@@ -286,3 +286,24 @@ set_slot_action:
             - "charge"
             - "pv_charge"
             - "discharge"
+
+set_gx_mode:
+  name: Set GX mode
+  description: "Select a controller mode after completing GX setup. Off stops refreshes and requests safe cleanup. Clear safety stops separately in integration options."
+  fields:
+    mode:
+      name: Mode
+      description: Choose Off, Auto, Manual, Force Charge or Force Discharge.
+      required: true
+      selector:
+        select:
+          options:
+            - "off"
+            - "auto"
+            - "manual"
+            - "force_charge"
+            - "force_discharge"
+
+gx_control_status:
+  name: Get GX control status
+  description: "Show the mode, blockers, cleanup, warnings and latest command results. Confirmation means a matching report was observed. It cannot establish authorship, renewal or actual power."

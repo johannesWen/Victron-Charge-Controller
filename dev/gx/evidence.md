@@ -1,7 +1,7 @@
 # GX transport evidence for #215
 
-**Use one Hub and one observation-only Paho connection in the next prototype.**
-Keep production writes disabled. The Hub alone loses SOC receipts and the MQTT
+The prototype uses one Hub and one observation-only Paho connection.
+The Hub alone loses SOC receipts and the MQTT
 protocol supplies no command identifier to distinguish a read response from a
 delayed write report.
 
@@ -101,14 +101,113 @@ requests. A replaced broker certificate failed before login. Rotating the
 broker certificate in place also blocked automatic Hub reconnect and a new
 reader connection. Both used the original MQTT trust context.
 
-## Remaining production work
+## Command verification for #218
 
-The lab provisions trusted certificates directly. First-contact confirmation,
-pin storage, recovery after certificate changes and credential redaction
-still need integration tests. The Hub exposes a connection flag and retries
-automatically. The tests do not establish immediate loss notification or
-fresh identity on every reconnect. Before enabling control, invalidate stale
-data on either channel's loss, revalidate identity and capabilities, serialize
-writes and check fresh matching reports within a deadline. Test disconnects
-during dispatch and persisted cleanup separately. This proof covers a known
-offline submission and a command with a matching readback on the simulated GX.
+The [command tests](tests/test_commands.py) exercise the GX client against the
+same loopback broker. All five writes above came from the Hub with retain off.
+Only a fresh observation of the bound target on the synchronized reader can
+confirm a request. The reader uses MQTT 5 with `retainAsPublished`. With
+MQTT 3, Mosquitto cleared the flag on a retained 180 W publication sent to
+an existing subscriber and the test falsely confirmed RAM.
+
+For two 100 W permanent setpoint requests, the simulator started at 50 W.
+The table shows elapsed seconds from dispatch to observing each broker log
+entry and the final outcome, sampled every 10 ms in one run.
+
+| Fault | Hub write | First read | Second read | Outcome |
+| --- | ---: | ---: | ---: | --- |
+| Reject | 0.011 | 0.520 | 1.512 | Mismatch at 2.012 s, still 50 W |
+| Timeout | 0.011 | 0.519 | 1.520 | Timeout at 2.017 s, no reply |
+
+The checks share the five-second refresh schedule. Tests move a periodic read
+to 0.2, 1.0 and 1.8 seconds into a silent command window and count two reads
+in each case. A delayed echo from a superseded request needs another observation
+after a new read. A match cannot identify the writer, prove renewal of an
+unchanged override or establish actual power at the battery or grid.
+
+### Home Assistant stop and release
+
+The [broker cycle test](../../tests/test_gx_actions.py) recorded these writes
+on the loopback simulator and checked the same topics in Mosquitto's log.
+The test supplies a 6,500 W request with Disable Discharge through the
+controller's planner input. The Home Assistant mode action only offers
+Manual Idle and Off.
+
+| Stage | Observed writes |
+| --- | --- |
+| Permanent Idle | One correction from 50 W to 0 W. The delayed 0 W report arrived before active RAM. |
+| First command and five-second refresh | Two 5,000 W RAM requests and two 0 W discharge holds. The configured upper bound was 5,000 W. |
+| Observer disconnected, Dynamic ESS enabled, reconnect and entry reload | None. The stop and release obligation survived. Automated Auto and Manual selections failed. |
+| Dynamic ESS cleared | One 0 W RAM reset and one −1 discharge release. |
+| Clean Off for 5.3 seconds, then explicit release in integration options | None. Release left control Off. |
+| Separate Manual selection | One 0 W RAM request. |
+
+The trace ends before test teardown. Neither the 5,000 W request nor the
+hold replayed after reconnect. The run exercises simulated MQTT reports
+and cannot establish battery power or physical export behavior.
+
+### Control boundary tests
+
+The [controller tests](../../tests/test_gx_control.py) use a simulated
+clock and ordered GX reports. They check that permanent Idle corrections
+survive Off and restart even before the first RAM write. When a correction
+is still pending at restart, the controller waits a full minute before
+retrying a verified difference. The feed-in cap applies to negative Idle
+in permanent storage and RAM, including cleanup. An unknown or unverified
+limit clamps export to zero and prevents enabling DC PV feed-in.
+
+An unchanged RAM refresh retains the last confirmed target for takeover
+detection. A deviation pauses writes pending a fresh read, even across a
+stop or restart. Repeated deviation raises a Repair. Invalid evidence
+cannot authorize cleanup. The Home Assistant tests also open two release
+forms and verify that an old form cannot clear a later stop with the same
+reason.
+
+## Controller replay for #219
+
+The [controller replay](../../tests/test_gx_replay.py) uses Home Assistant
+2026.12.0, Python 3.14 and the isolated Mosquitto lab. With the native
+[protocol prerequisites](README.md#run-the-protocol-tests) and
+`requirements-dev.txt` installed, run the following from the repository root.
+
+```sh
+python -m pytest -q tests/test_gx_replay.py
+```
+
+For the v2.5.0 reference at `dc29262`, the Home Assistant fixture from
+`tests/test_tariffs.py` supplied simulated meter and Victron entities.
+After each action we refreshed the coordinator and recorded the desired
+action, RAM number service values, discharge override and History sensors.
+The native replay drove HA selectors, switches and schedule actions and
+recorded Hub writes with a separate subscriber. These are simulated
+commands and observations. No live hardware was involved.
+
+The table shows RAM watts in order, omitting identical refreshes and Off
+cleanup. The native run started with permanent Idle at 50 W. On activation
+the Hub corrected it to 0 W once in each scenario.
+
+| Input or HA action | v2.5.0 | Native GX replay |
+| --- | --- | --- |
+| Off, 8 ct/kWh, buy formula `price + 10`, sell formula `price / 2`. Import 100 → 101 kWh, export 20 → 21 kWh | €0.18 cost, €0.04 revenue, 1 kWh each way. Initial RAM 0 W. | Same totals. Zero writes through setup, meter changes and plan edits. |
+| Force Charge at 65% with Disable Discharge, reach 95% Max SOC, then Off | 3,000 → 0. Hold at 0 W until Off released it with −1. | 3,000 → 0. The Hub refreshed the hold at 0 W during the pause and released it with −1 on Off. |
+| Force Discharge with 1,000 W solar surplus, 65% → 10% Min SOC → 8% | −4,000 → −1,000 → 0 | −4,000 → −1,000 → 0 |
+| Manual charge slot, disable and restore charge permission | 3,000 → 0 → 3,000 | 3,000 → 0 → 3,000. Hold stayed at 0 W. |
+| Change to PV Charge, then Discharge, enable a 1,500 W Grid Consumer | 0 → −4,000 → −3,500 | 0 → −4,000 → −3,500. PV Charge released the hold with −1. The load adjustment took five seconds. |
+| Select fixed plan 1 with a charge slot, then Auto | 3,000 with hold at 0 W | 3,000 with hold at 0 W |
+| Force Charge with measured import limiting, then settled battery 2,500 W and grid 3,300 W, then grid loss | 3,000 → 3,800 → 0 | 3,000 → 3,800 → 0. Removing L2 paused charging with the other phases and separate meter still online. |
+
+In one native feedback run the Hub refreshed RAM and the discharge hold
+5.01 seconds after initial dispatch. The 3,800 W correction followed
+0.13 seconds later. The unchanged refresh left the feedback settling
+period intact.
+
+### Effective export price loss
+
+With import still priced at 8 ct/kWh, the separate export price went from
+5 to −1 ct/kWh, then unavailable, then back to 5. In Force Discharge,
+the broker recorded a change from 5,000 W max feed-in, DC PV enabled
+and −3,000 W RAM to 400 W max feed-in, DC PV disabled and −400 W RAM.
+HA showed **Price unavailable** during the outage. The only write during
+that interval was the −400 W RAM refresh. Once the price returned with
+control still active, the Hub restored the 5,000 W limit, enabled DC PV
+and resumed −3,000 W RAM.

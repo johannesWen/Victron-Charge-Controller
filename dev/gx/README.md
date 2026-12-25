@@ -62,3 +62,17 @@ The tests supply explicit trust to the HTTPS pairing session and MQTT
 clients. They observe certificate rejection at the pairing handler and
 in Mosquitto's trace, including a broker certificate reload on the same
 port. These results cover the simulator only.
+
+## Refresh and command verification
+
+The GX session tests check the reader's five-second requests for required
+endpoints, conflict checks, selected grid power and available battery power.
+The reader probes both extra runtime guards on every connection and keeps
+refreshing each guard the installation has offered. It requests other observed
+optional readings after 60 seconds, halfway to their freshness limit.
+
+The observer requires MQTT 5 to distinguish live retained publications from
+fresh reports. The Hub remains the only writer. During a command's two-second
+window, the reader makes up to two checks of the bound target. A periodic
+read after dispatch counts toward that budget. See the [command traces](evidence.md#command-verification-for-218)
+for rejection, silence and the limits of matching readback.

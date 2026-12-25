@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from custom_components.victron_charge_control import (
-    PLATFORMS,
     async_migrate_entry,
     async_setup_entry,
     async_unload_entry,
@@ -27,6 +26,7 @@ def mock_entry():
     entry = MagicMock()
     entry.entry_id = MOCK_ENTRY_ID
     entry.data = dict(MOCK_CONFIG_DATA)
+    entry.runtime_data.stop = AsyncMock()
     entry.add_update_listener = MagicMock(return_value=MagicMock())
     entry.async_on_unload = MagicMock()
     return entry
@@ -45,78 +45,13 @@ async def test_legacy_invalid_and_zero_rates_migrate_independently(mock_hass, mo
 class TestAsyncSetupEntry:
     """Tests for async_setup_entry."""
 
-    @pytest.mark.asyncio
-    @patch(
-        "custom_components.victron_charge_control.VictronChargeControlCoordinator"
-    )
-    @patch("custom_components.victron_charge_control.async_setup_services")
-    @patch("custom_components.victron_charge_control._async_register_card")
-    async def test_setup_entry(
-        self, mock_register_card, mock_setup_services, mock_coord_cls, mock_hass, mock_entry
-    ):
-        calls = []
-        mock_coordinator = MagicMock()
-        mock_coordinator.async_setup = AsyncMock()
-        mock_coordinator.async_setup.side_effect = lambda: calls.append("setup")
-        mock_hass.config_entries.async_forward_entry_setups.side_effect = (
-            lambda *_args: calls.append("platforms")
-        )
-        mock_coord_cls.return_value = mock_coordinator
-
-        result = await async_setup_entry(mock_hass, mock_entry)
-
-        assert result is True
-        assert DOMAIN in mock_hass.data
-        assert mock_entry.entry_id in mock_hass.data[DOMAIN]
-        mock_coordinator.async_setup.assert_called_once()
-        mock_hass.config_entries.async_forward_entry_setups.assert_called_once_with(
-            mock_entry, PLATFORMS
-        )
-        assert calls == ["platforms", "setup"]
-        mock_register_card.assert_awaited_once_with(mock_hass)
-
-    @pytest.mark.asyncio
-    @patch(
-        "custom_components.victron_charge_control.VictronChargeControlCoordinator"
-    )
-    @patch("custom_components.victron_charge_control.async_setup_services")
-    @patch("custom_components.victron_charge_control._async_register_card")
-    async def test_setup_entry_registers_services_once(
-        self, mock_register_card, mock_setup_services, mock_coord_cls, mock_hass, mock_entry
-    ):
-        mock_coordinator = MagicMock()
-        mock_coordinator.async_setup = AsyncMock()
-        mock_coord_cls.return_value = mock_coordinator
-
-        await async_setup_entry(mock_hass, mock_entry)
-
-        mock_setup_services.assert_called_once_with(mock_hass)
-        mock_register_card.assert_awaited_once_with(mock_hass)
-
-    @pytest.mark.asyncio
-    @patch(
-        "custom_components.victron_charge_control.VictronChargeControlCoordinator"
-    )
-    @patch("custom_components.victron_charge_control.async_setup_services")
-    @patch("custom_components.victron_charge_control._async_register_card")
-    async def test_setup_entry_skips_services_for_second_entry(
-        self, mock_register_card, mock_setup_services, mock_coord_cls, mock_hass, mock_entry
-    ):
-        mock_coordinator = MagicMock()
-        mock_coordinator.async_setup = AsyncMock()
-        mock_coord_cls.return_value = mock_coordinator
-        # Simulate an already-loaded entry.
-        mock_hass.data[DOMAIN] = {
-            "existing_entry": MagicMock(),
-            CARD_REGISTERED_KEY: True,
-        }
-
-        await async_setup_entry(mock_hass, mock_entry)
-
-        mock_setup_services.assert_not_called()
-        # The card registration is idempotent: it is invoked on every setup
-        # entry, but the helper is a no-op when CARD_REGISTERED_KEY is set.
-        mock_register_card.assert_awaited_once_with(mock_hass)
+    async def test_saved_legacy_entry_stays_dormant(self, mock_hass, mock_entry):
+        original = dict(mock_entry.data)
+        assert await async_setup_entry(mock_hass, mock_entry)
+        assert mock_entry.entry_id not in mock_hass.data.get(DOMAIN, {})
+        assert original == mock_entry.data
+        assert await async_unload_entry(mock_hass, mock_entry)
+        mock_hass.services.async_call.assert_not_called()
 
 
 class TestAsyncUnloadEntry:
