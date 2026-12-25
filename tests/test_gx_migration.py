@@ -19,7 +19,7 @@ from dev.gx.lab import simulator
 from dev.gx.tests.test_protocol import eventually, traffic
 
 from .conftest import MOCK_CONFIG_DATA
-from .test_gx_actions import MODE, OPTIMIZED, set_mode, status
+from .test_gx_actions import MODE, OPTIMIZED, reject_operator_script, set_mode, status
 from .test_gx_flow import controller_hass as controller_hass, gx as gx, gx_entry, connect_gx, finish_review
 from .test_gx_replay import HOLD, writes as writes
 from .test_tariffs import BUY, priced_actions, publish_intervals, set_tariff
@@ -378,3 +378,20 @@ async def test_resume_action_is_direct_one_time_and_confirms_force(controller_ha
     assert hass.states.is_state(MODE, "off")
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert not hass.services.has_service(DOMAIN, "resume_gx_mode")
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+@pytest.mark.parametrize("action", [
+    {"action": f"{DOMAIN}.resume_gx_mode", "data": {"mode": "force_charge", "confirm_force": True}},
+    {"action": f"{DOMAIN}.set_gx_mode", "data": {"mode": "force_charge"}},
+    {"action": "select.select_option", "data": {"entity_id": MODE, "option": "force_charge"}},
+])
+async def test_user_script_cannot_make_first_mode_choice(controller_hass, gx, writes, action):
+    hass = controller_hass
+    entry = await upgrade(hass, gx, mode="force_charge")
+    await bind(hass, gx, entry)
+    user = await hass.auth.async_create_user("Operator")
+    await reject_operator_script(hass, Context(user_id=user.id), [action])
+    assert hass.states.is_state(MODE, "off")
+    assert (await status(hass))["resume_mode"] == "force_charge"
+    assert writes == []

@@ -14,7 +14,10 @@ def is_gx_entry(entry: ConfigEntry) -> bool:
 
 async def is_direct_operator(hass: HomeAssistant, context: Context | None) -> bool:
     """Require a direct, active user instead of a script, automation or system context."""
-    if not context or not context.user_id or context.parent_id:
+    from homeassistant.helpers.script import script_stack_cv
+
+    # User-started HA scripts inherit the caller's user ID and parent ID.
+    if script_stack_cv.get() or not context or not context.user_id or context.parent_id:
         return False
     user = await hass.auth.async_get_user(context.user_id)
     return bool(user and user.is_active and not user.system_generated)
