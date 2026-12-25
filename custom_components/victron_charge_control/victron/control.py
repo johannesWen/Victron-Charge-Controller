@@ -183,7 +183,7 @@ class Control:
         if not command or command.state in ("blocked", "confirmed"):
             self.warnings.pop(role, None)
             return True
-        if command.state in ("pending", "sent"):
+        if command.in_flight:
             return False
         previous = self._recheck.get(role)
         if previous and previous[0] == command.sequence:
@@ -224,7 +224,7 @@ class Control:
         if ram.state == "confirmed":
             self._ram_confirmed = True
             self._failed_ram = 0
-        elif ram.state in ("timeout", "mismatch", "failed") and ram.sequence != self._last_failure:
+        elif ram.failed and ram.sequence != self._last_failure:
             self._last_failure = ram.sequence
             self._failed_ram += 1
             if self._failed_ram >= 2:
@@ -377,7 +377,7 @@ class Control:
 
     def _warnings(self) -> None:
         for role, command in self.commands.latest.items():
-            if command.state in ("timeout", "mismatch", "failed", "blocked"):
+            if command.failed or command.state == "blocked":
                 self.warnings[role] = command.reason or f"Verification {command.state}"
             elif command.state == "confirmed":
                 self.warnings.pop(role, None)

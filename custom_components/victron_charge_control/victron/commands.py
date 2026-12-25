@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from math import inf
 from time import monotonic
+from typing import Literal
 
 from victron_mqtt import GenericOnOff, NotConnectedError, PublishError, WritableMetric
 
@@ -21,13 +22,23 @@ class Command:
     instance: str | None
     requested: int | float
     value: int | None = None
-    state: str = "pending"
+    state: Literal[
+        "pending", "sent", "confirmed", "mismatch", "timeout", "failed", "blocked",
+    ] = "pending"
     sent_at: float | None = None
     deadline: float | None = None
     reads: int = 0
     observation: Reading | None = None
     reason: str | None = None
     verify_after: float | None = None
+
+    @property
+    def in_flight(self) -> bool:
+        return self.state in ("pending", "sent")
+
+    @property
+    def failed(self) -> bool:
+        return self.state in ("timeout", "mismatch", "failed")
 
     def fail(self, reason: str) -> None:
         self.state = "failed"
@@ -66,7 +77,7 @@ class Commands:
     def cancel(self) -> None:
         """Invalidate all expectations on stop or a change of authority."""
         for command in self.latest.values():
-            if command.state in ("pending", "sent"):
+            if command.in_flight:
                 command.fail("Cancelled")
         self.latest.clear()
 
@@ -76,7 +87,7 @@ class Commands:
 
     def _register(self, role: str, value: int | float) -> Command:
         previous = self.latest.get(role)
-        if previous and previous.state in ("pending", "sent"):
+        if previous and previous.in_flight:
             previous.fail("Superseded")
         self._sequence += 1
         client = self._client

@@ -145,3 +145,20 @@ Manual Idle and Off.
 The trace ends before test teardown. Neither the 5,000 W request nor the
 hold replayed after reconnect. The run exercises simulated MQTT reports
 and cannot establish battery power or physical export behavior.
+
+### Control boundary tests
+
+The [controller tests](../../tests/test_gx_control.py) use a simulated
+clock and ordered GX reports. They check that permanent Idle corrections
+survive Off and restart even before the first RAM write. When a correction
+is still pending at restart, the controller waits a full minute before
+retrying a verified difference. The feed-in cap applies to negative Idle
+in permanent storage and RAM, including cleanup. An unknown or unverified
+limit clamps export to zero and prevents enabling DC PV feed-in.
+
+An unchanged RAM refresh retains the last confirmed target for takeover
+detection. A deviation pauses writes pending a fresh read, even across a
+stop or restart. Repeated deviation raises a Repair. Invalid evidence
+cannot authorize cleanup. The Home Assistant tests also open two release
+forms and verify that an old form cannot clear a later stop with the same
+reason.

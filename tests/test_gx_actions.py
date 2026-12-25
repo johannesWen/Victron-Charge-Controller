@@ -1,6 +1,7 @@
 """Direct GX operation through Home Assistant and the isolated broker."""
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 
 import pytest
@@ -20,11 +21,20 @@ from .test_config_flow import flow_hass as flow_hass
 from .test_gx_flow import gx as gx, gx_entry
 
 
-async def test_watchdog_options_apply_on_startup_without_enabling_control(flow_hass, gx):
-    hass, _ = flow_hass
+@asynccontextmanager
+async def bound_entry(hass, gx):
+    """Run a bound entry for the duration of a broker scenario."""
     entry = gx_entry(gx, binding={"settings": "0", "hub4": "0"})
     await hass.config_entries.async_add(entry)
     try:
+        yield entry
+    finally:
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_watchdog_options_apply_on_startup_without_enabling_control(flow_hass, gx):
+    hass, _ = flow_hass
+    async with bound_entry(hass, gx) as entry:
         key = "safety_startup_grace_seconds"
         manager = hass.config_entries.options
         for current, value in ((90, 0), (0, 600), (600, 91)):
@@ -39,8 +49,6 @@ async def test_watchdog_options_apply_on_startup_without_enabling_control(flow_h
             assert result["type"] == "create_entry"
             assert entry.options[key] == value
         assert not any(path.startswith("W/") for _, path in traffic(gx))
-    finally:
-        assert await hass.config_entries.async_unload(entry.entry_id)
 
 
 OPTIMIZED = {
@@ -64,9 +72,7 @@ async def status(hass):
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
 async def test_manual_idle_and_off_through_ha_actions(flow_hass, gx):
     hass, _ = flow_hass
-    entry = gx_entry(gx, binding={"settings": "0", "hub4": "0"})
-    await hass.config_entries.async_add(entry)
-    try:
+    async with bound_entry(hass, gx) as entry:
         assert (await status(hass))["mode"] == "off"
         assert not any(path.startswith("W/") for _, path in traffic(gx))
         with pytest.raises(vol.Invalid):
@@ -85,8 +91,6 @@ async def test_manual_idle_and_off_through_ha_actions(flow_hass, gx):
         ]
         await set_mode(hass, "off")
         assert (await status(hass))["mode"] == "off"
-    finally:
-        assert await hass.config_entries.async_unload(entry.entry_id)
     assert not hass.services.has_service(DOMAIN, "set_gx_mode")
     assert not hass.services.has_service(DOMAIN, "gx_control_status")
 
@@ -113,9 +117,7 @@ def notifications(flow_hass):
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
 async def test_disconnect_latches_off_and_notifies_again_on_reload(flow_hass, gx, notifications):
     hass, _ = flow_hass
-    entry = gx_entry(gx, binding={"settings": "0", "hub4": "0"})
-    await hass.config_entries.async_add(entry)
-    try:
+    async with bound_entry(hass, gx) as entry:
         await set_mode(hass, "manual")
         await eventually(lambda: entry.runtime_data.status.readings["ram"].value == 0)
         await gx.control(mqtt_outage=True)
@@ -137,16 +139,12 @@ async def test_disconnect_latches_off_and_notifies_again_on_reload(flow_hass, gx
         with pytest.raises(ServiceValidationError):
             await set_mode(hass, "manual")
         assert (await status(hass))["mode"] == "off"
-    finally:
-        assert await hass.config_entries.async_unload(entry.entry_id)
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
 async def test_user_release_rechecks_health_and_requires_separate_mode_action(flow_hass, gx, notifications):
     hass, _ = flow_hass
-    entry = gx_entry(gx, binding={"settings": "0", "hub4": "0"})
-    await hass.config_entries.async_add(entry)
-    try:
+    async with bound_entry(hass, gx) as entry:
         await set_mode(hass, "manual")
         await eventually(lambda: entry.runtime_data.status.readings["ram"].value == 0)
         await gx.control(lost_soc=True)
@@ -173,17 +171,13 @@ async def test_user_release_rechecks_health_and_requires_separate_mode_action(fl
         assert (await status(hass))["reason"] is None
         await set_mode(hass, "manual")
         assert (await status(hass))["mode"] == "manual"
-    finally:
-        assert await hass.config_entries.async_unload(entry.entry_id)
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
 async def test_confirmed_takeover_creates_persistent_repair_until_user_release(flow_hass, gx):
     hass, _ = flow_hass
-    entry = gx_entry(gx, binding={"settings": "0", "hub4": "0"})
-    await hass.config_entries.async_add(entry)
     registry = ir.async_get(hass)
-    try:
+    async with bound_entry(hass, gx) as entry:
         await set_mode(hass, "manual")
         await eventually(lambda: entry.runtime_data.status.readings["ram"].value == 0)
         async with connection(gx, "other-controller") as other:
@@ -203,16 +197,12 @@ async def test_confirmed_takeover_creates_persistent_repair_until_user_release(f
         result = await manager.async_configure(menu["flow_id"], {})
         assert result["type"] == "create_entry"
         assert not registry.async_get_issue(DOMAIN, repair.issue_id)
-    finally:
-        assert await hass.config_entries.async_unload(entry.entry_id)
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
 async def test_broker_cycle_with_owned_hold_reconnect_and_blocked_cleanup(flow_hass, gx):
     """Trace real commands and reports across channel loss, DESS and entry reload."""
     hass, _ = flow_hass
-    entry = gx_entry(gx, binding={"settings": "0", "hub4": "0"})
-    await hass.config_entries.async_add(entry)
     permanent = "settings/0/Settings/CGwacs/AcPowerSetPoint"
     hold = "hub4/0/Overrides/MaxDischargePower"
     trace = []
@@ -227,7 +217,7 @@ async def test_broker_cycle_with_owned_hold_reconnect_and_blocked_cleanup(flow_h
     def writes():
         return [(path, value) for op, path, value in trace if op == "W"]
 
-    try:
+    async with bound_entry(hass, gx) as entry:
         async with connection(gx, "cycle-recorder") as recorder:
             recorder.on_subscribe = lambda *_: loop.call_soon_threadsafe(subscribed.set)
             recorder.on_message = observe
@@ -276,8 +266,6 @@ async def test_broker_cycle_with_owned_hold_reconnect_and_blocked_cleanup(flow_h
             assert [topic for _, topic in traffic(gx) if topic.startswith("W/")] == [
                 f"W/aabbccddeeff/{path}" for path, _ in writes()
             ]
-    finally:
-        assert await hass.config_entries.async_unload(entry.entry_id)
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
@@ -336,8 +324,6 @@ async def test_entry_rebind_cannot_transfer_cleanup_to_another_actuator(flow_has
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
 async def test_release_form_cannot_clear_a_later_stop_with_the_same_reason(flow_hass, gx):
     hass, _ = flow_hass
-    entry = gx_entry(gx, binding={"settings": "0", "hub4": "0"})
-    await hass.config_entries.async_add(entry)
     manager = hass.config_entries.options
 
     async def trip_and_recover():
@@ -349,7 +335,7 @@ async def test_release_form_cannot_clear_a_later_stop_with_the_same_reason(flow_
         await gx.control(lost_soc=False)
         await eventually(lambda: not entry.runtime_data.control.blocker and not entry.runtime_data.control.cleanup)
 
-    try:
+    async with bound_entry(hass, gx) as entry:
         await trip_and_recover()
         stale = await manager.async_init(entry.entry_id)
         await manager.async_configure(stale["flow_id"], {"next_step_id": "gx_release"})
@@ -360,5 +346,3 @@ async def test_release_form_cannot_clear_a_later_stop_with_the_same_reason(flow_
         result = await manager.async_configure(stale["flow_id"], {})
         assert result["type"] == "abort" and result["reason"] == "stop_changed"
         assert (await status(hass))["latched"]
-    finally:
-        assert await hass.config_entries.async_unload(entry.entry_id)
