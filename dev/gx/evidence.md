@@ -1,7 +1,7 @@
 # GX transport evidence for #215
 
-**Use one Hub and one observation-only Paho connection in the next prototype.**
-Keep production writes disabled. The Hub alone loses SOC receipts and the MQTT
+The prototype uses one Hub and one observation-only Paho connection.
+The Hub alone loses SOC receipts and the MQTT
 protocol supplies no command identifier to distinguish a read response from a
 delayed write report.
 
@@ -101,14 +101,26 @@ requests. A replaced broker certificate failed before login. Rotating the
 broker certificate in place also blocked automatic Hub reconnect and a new
 reader connection. Both used the original MQTT trust context.
 
-## Remaining production work
+## Command verification for #218
 
-The lab provisions trusted certificates directly. First-contact confirmation,
-pin storage, recovery after certificate changes and credential redaction
-still need integration tests. The Hub exposes a connection flag and retries
-automatically. The tests do not establish immediate loss notification or
-fresh identity on every reconnect. Before enabling control, invalidate stale
-data on either channel's loss, revalidate identity and capabilities, serialize
-writes and check fresh matching reports within a deadline. Test disconnects
-during dispatch and persisted cleanup separately. This proof covers a known
-offline submission and a command with a matching readback on the simulated GX.
+The [command tests](tests/test_commands.py) exercise the GX client against the
+same loopback broker. All five writes above came from the Hub with retain off.
+Only a fresh observation of the bound target on the synchronized reader can
+confirm a request. The reader uses MQTT 5 with `retainAsPublished`. With
+MQTT 3, Mosquitto cleared the flag on a retained 180 W publication sent to
+an existing subscriber and the test falsely confirmed RAM.
+
+For two 100 W permanent setpoint requests, the simulator started at 50 W.
+The table shows elapsed seconds from dispatch to observing each broker log
+entry and the final outcome, sampled every 10 ms in one run.
+
+| Fault | Hub write | First read | Second read | Outcome |
+| --- | ---: | ---: | ---: | --- |
+| Reject | 0.011 | 0.520 | 1.512 | Mismatch at 2.012 s, still 50 W |
+| Timeout | 0.011 | 0.519 | 1.520 | Timeout at 2.017 s, no reply |
+
+The checks share the five-second refresh schedule. Tests move a periodic read
+to 0.2, 1.0 and 1.8 seconds into a silent command window and count two reads
+in each case. A delayed echo from a superseded request needs another observation
+after a new read. A match cannot identify the writer, prove renewal of an
+unchanged override or establish actual power at the battery or grid.

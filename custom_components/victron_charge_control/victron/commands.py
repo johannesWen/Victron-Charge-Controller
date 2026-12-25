@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from math import inf
 from time import monotonic
 
-from victron_mqtt import GenericOnOff, WritableMetric
+from victron_mqtt import GenericOnOff, NotConnectedError, PublishError, WritableMetric
 
 from .client import GXClient
 from .metrics import Reading
@@ -103,15 +103,24 @@ class Commands:
         if status.readings[role].state not in ("valid", "inactive"):
             return self.block(role, value, "GX target unavailable")
         command = self._register(role, value)
+        if command.session is None:
+            command.fail("Lost GX session")
+            return command
         command.value = target
         command.sent_at = self._clock()
         if role not in self._uncertain:
             command.verify_after = command.sent_at
         self._uncertain.add(role)
         command.deadline = command.sent_at + 2
-        payload = GenericOnOff.ON if target else GenericOnOff.OFF
-        metric.set(payload if role == "dc_pv" else target)
-        command.state = "sent"
+        try:
+            if role == "dc_pv":
+                metric.set(GenericOnOff.ON if target else GenericOnOff.OFF)
+            else:
+                metric.set(target)
+        except (NotConnectedError, PublishError, OSError, ValueError):
+            command.fail("GX write failed")
+        else:
+            command.state = "sent"
         return command
 
     def tick(self) -> None:
@@ -151,4 +160,6 @@ class Commands:
                 # failure, require a second observation following a new read.
                 if command.observation and command.verify_after is None:
                     command.verify_after = now
-                self._client.request_read(role)
+                since = command.sent_at if command.reads == 1 else None
+                if not self._client.request_read(role, since=since):
+                    command.fail("GX read failed")

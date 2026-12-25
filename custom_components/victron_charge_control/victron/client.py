@@ -101,12 +101,12 @@ class GXClient:
             return None
         return self._data.get("binding", {}).get(SERVICES[ROLES[role].service])
 
-    def request_read(self, role: str) -> bool:
+    def request_read(self, role: str, *, since: float | None = None) -> bool:
         """Check a bound target on the independent observer connection."""
         instance = self.instance(role)
         if not instance or not self.generation:
             return False
-        return self._session.request_read(ROLES[role].path.format(instance))
+        return self._session.request_read(ROLES[role].path.format(instance), since)
 
     def metric(self, role: str) -> WritableMetric | None:
         """Resolve only allowlisted writable metrics on the bound GX."""
@@ -161,8 +161,7 @@ class GXClient:
             # Test the flag on every snapshot access as well as between reads.
             while self._session.ready:
                 if self._clock() >= self._next_refresh:
-                    self._session.refresh()
-                    self._next_refresh = self._clock() + 5
+                    self._next_refresh = self._session.refresh()
                 await asyncio.sleep(0.1)
             await self._session.stop()
             await asyncio.sleep(delay)
@@ -201,9 +200,11 @@ class _Session:
         self._data = data
         self._expected = expected
         self.generation = uuid4().hex
+        self._last_read: dict[str, float] = {}
         self._reader = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
             client_id=f"vcc-{uuid4().hex}",
+            protocol=mqtt.MQTTv5,
             reconnect_on_failure=False,
         )
         self._subscribed = asyncio.Event()
@@ -348,14 +349,26 @@ class _Session:
         self._pending = None
         return GXIdentity(installation, firmware)
 
-    def refresh(self) -> None:
-        """Get fresh receipt times for unchanged readings on the reader only."""
+    def refresh(self) -> float:
+        """Verification reads also refresh their target for five seconds."""
+        now = self._clock()
+        next_refresh = now + 5
         for path in self.reports.refresh_paths(self._data.get("binding", {})):
-            self.request_read(path)
+            last = self._last_read.get(path)
+            if last is None or now >= last + 5:
+                self.request_read(path)
+            else:
+                next_refresh = min(next_refresh, last + 5)
+        return next_refresh
 
-    def request_read(self, path: str) -> bool:
+    def request_read(self, path: str, since: float | None = None) -> bool:
+        if since is not None and self._last_read.get(path, since) > since:
+            return True
         result = self._reader.publish(f"R/{self._expected}/{path}", b"")
-        return result.rc == mqtt.MQTT_ERR_SUCCESS
+        if result.rc != mqtt.MQTT_ERR_SUCCESS:
+            return False
+        self._last_read[path] = self._clock()
+        return True
 
     def _suback(self, mid: int) -> None:
         if mid == self._tree_mid:
@@ -394,7 +407,11 @@ class _Session:
                 return
             if self._tree_mid is None:
                 self._expected = value
-                _, self._tree_mid = self._reader.subscribe(f"N/{installation}/#")
+                # Preserve the retain flag even for live publications to an
+                # existing subscription. MQTT 3 would strip it at the broker.
+                _, self._tree_mid = self._reader.subscribe(
+                    f"N/{installation}/#", options=mqtt.SubscribeOptions(retainAsPublished=True)
+                )
         if not error:
             self.values[path] = value
         reading = self.reports.record(path, value, received_at, error)

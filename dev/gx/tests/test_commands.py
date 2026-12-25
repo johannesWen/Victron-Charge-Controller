@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from time import monotonic
 
 import pytest
+from victron_mqtt import NotConnectedError, PublishError, WritableMetric
 
 from victron.client import GXClient
 from victron.commands import Commands
@@ -140,3 +141,79 @@ async def test_guards_and_invalidated_endpoints_checked_again_at_dispatch():
             await eventually(lambda: client.status.readings["ram"].state == "removed")
             assert commands.send("ram", 180).state == "blocked"
         assert not any(t.startswith("W/") for _, t in traffic(lab))
+
+
+async def test_retained_wrong_instance_cross_target_and_late_reports_do_not_confirm():
+    now = 0.0
+    async with (
+        simulator(reports=GUARDS) as lab,
+        bound(lab, lambda: now) as (client, commands),
+        connection(lab, "inject") as gx,
+    ):
+        await lab.control(write_mode="timeout")
+        command = commands.send("ram", 180)
+        now = 0.1
+        gx.publish(f"N/aabbccddeeff/{RAM}", '{"value":180}', retain=True)
+        other = "hub4/2/Overrides/Setpoint"
+        gx.publish(f"N/aabbccddeeff/{other}", '{"value":180}')
+        gx.publish(f"N/aabbccddeeff/{WRITES[0][2]}", '{"value":180}')
+        await eventually(lambda: client.status.readings["permanent"].value == 180)
+        commands.tick()
+        assert command.state == "sent" and command.observation is None
+        now = 2.01
+        gx.publish(f"N/aabbccddeeff/{RAM}", '{"value":180}')
+        await eventually(lambda: client.status.readings["ram"].received_at == now)
+        commands.tick()
+        assert command.state == "timeout"
+
+
+@pytest.mark.parametrize("error", [NotConnectedError, PublishError])
+async def test_failure_during_publication_is_registered_and_never_queued(monkeypatch, error):
+    async with simulator(reports=GUARDS) as lab, bound(lab) as (client, commands):
+        def reject(metric, value):
+            assert commands.latest["ram"].state == "pending"
+            raise error("simulated failure")
+
+        monkeypatch.setattr(WritableMetric, "set", reject)
+        command = commands.send("ram", 180)
+        assert command.state == "failed"
+        commands.tick()
+        assert command.reason
+        assert not any(t.startswith("W/") for _, t in traffic(lab))
+
+
+async def test_read_dispatch_failure_ends_verification(monkeypatch):
+    now = 0.0
+    async with simulator(reports=GUARDS) as lab, bound(lab, lambda: now) as (client, commands):
+        await lab.control(write_mode="timeout")
+        command = commands.send("ram", 180)
+        monkeypatch.setattr(client, "request_read", lambda role, since=None: False)
+        now = 0.5
+        commands.tick()
+        assert command.state == "failed"
+
+
+@pytest.mark.parametrize("periodic_offset", [0.2, 1.0, 1.8])
+async def test_periodic_refresh_and_verification_share_the_two_read_budget(periodic_offset):
+    now = 0.0
+    async with simulator(reports=GUARDS) as lab, bound(lab, lambda: now) as (client, commands):
+        await lab.control(write_mode="timeout")
+        start = 5.0 - periodic_offset
+        now = start
+        command = commands.send("ram", 180)
+        reader = reader_id(lab)
+        probe = (reader, f"R/aabbccddeeff/{RAM}")
+        for offset in sorted([0.5, 1.5, periodic_offset]):
+            now = start + offset
+            commands.tick()
+            if offset == periodic_offset:
+                await eventually(lambda: (reader, f"R/aabbccddeeff/{WRITES[0][2]}") in traffic(lab))
+        now = start + 2.0
+        commands.tick()
+        assert command.state == "timeout"
+        # Drain the reader before counting probes.
+        assert client.request_read("hold")
+        await eventually(lambda: (reader, f"R/aabbccddeeff/{WRITES[3][2]}") in traffic(lab))
+        assert traffic(lab).count(probe) == 2
+        now = start + 6.5
+        await eventually(lambda: traffic(lab).count(probe) == 3)
