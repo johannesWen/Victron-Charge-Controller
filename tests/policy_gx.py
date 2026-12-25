@@ -38,6 +38,7 @@ class PolicyGX(GX):
         self.hass = hass
         self.mock = isinstance(hass, MagicMock)
         self.on_report = on_report
+        self.battery_power_configured = False
         self.binding = data.get("binding", {"settings": "0", "hub4": "0"})
         self.sources = SOURCES.copy()
         for role, key in (
@@ -63,6 +64,8 @@ class PolicyGX(GX):
     def _record(self, role, state):
         value = state.state if state else None
         stamp = self.clock()
+        if role == "battery_power":
+            self.battery_power_configured = True
         if role == "battery_power" and state:
             unit = state.attributes.get("unit_of_measurement")
             if unit not in ("W", "kW"):
