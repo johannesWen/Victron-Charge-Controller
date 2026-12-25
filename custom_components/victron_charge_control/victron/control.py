@@ -542,6 +542,16 @@ class Control:
         self.tick()
         return True
 
+    def retire(self, resolved: bool) -> bool:
+        """Freeze a reviewed Off controller while its replacement is installed."""
+        if self.mode != MODE_OFF or self._saving or self._closing:
+            return False
+        if not resolved and (self.cleanup or self.latched):
+            return False
+        self._closing = self._restoring = True
+        self.commands.cancel()
+        return True
+
     async def shutdown(self) -> None:
         """Give safety cleanup one verification window while MQTT is still live."""
         self._closing = True

@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import voluptuous as vol
 from homeassistant.components import persistent_notification
@@ -33,6 +34,68 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 
+def _control_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
+    key = f"{DOMAIN}.gx_control.{entry.entry_id}"
+    if epoch := entry.data.get("gx_control_epoch"):
+        key += f".{epoch}"
+    return Store(hass, 1, key, atomic_writes=True)
+
+
+def _control_target(data) -> dict:
+    binding = data.get("binding", {})
+    return {
+        "installation_id": data.get("installation_id"),
+        "settings": binding.get("settings"),
+        "hub4": binding.get("hub4"),
+    }
+
+
+async def prepare_replacement(hass: HomeAssistant, entry: ConfigEntry, new_data: dict, *, resolved: bool) -> bool:
+    """Check the original GX even if unavailable. Keep its file intact on interruption."""
+    original = entry.data
+    target = _control_target(original)
+    if target == _control_target(new_data):
+        return True
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if coordinator:
+        if (
+            coordinator.control_mode != MODE_OFF or not coordinator.schedule_ready
+            or coordinator.legacy_release_entity or coordinator.migration_hold
+        ):
+            return False
+        await entry.runtime_data.control.flush()
+    try:
+        record = await _control_store(hass, entry).async_load()
+    except Exception:
+        _LOGGER.exception("Cannot verify old GX obligations")
+        return False
+    if record is None:
+        if original.get("gx_control_initialized"):
+            return False
+    elif not isinstance(record, dict) or not isinstance(record.get("state"), dict):
+        return False
+    elif state := record["state"]:
+        if record.get("target") != target:
+            return False
+        if not resolved and (
+            state.get("hold") or state.get("ram") is not None or state.get("permanent")
+            or state.get("reason") or state.get("conflict") or state.get("feed_unverified")
+        ):
+            return False
+
+    # A mode change or reload can overlap the disk read. Freeze the old
+    # controller synchronously before the flow switches the entry mapping.
+    if entry.data is not original or hass.data.get(DOMAIN, {}).get(entry.entry_id) is not coordinator:
+        return False
+    if coordinator and (
+        coordinator.control_mode != MODE_OFF or not entry.runtime_data.control.retire(resolved)
+    ):
+        return False
+    new_data["gx_control_epoch"] = uuid4().hex
+    new_data.pop("gx_control_initialized", None)
+    return True
+
+
 class GXRuntime:
     """Keep control on the HA event loop and own both channels until cleanup ends."""
 
@@ -43,13 +106,9 @@ class GXRuntime:
         self._client = GXClient(
             entry.data, on_report=self._report, on_auth_failed=lambda: entry.async_start_reauth(hass)
         )
-        self._store = Store(hass, 1, f"{DOMAIN}.gx_control.{entry.entry_id}", atomic_writes=True)
+        self._store = _control_store(hass, entry)
         binding = entry.data.get("binding", {})
-        self._target = {
-            "installation_id": entry.data.get("installation_id"),
-            "settings": binding.get("settings"),
-            "hub4": binding.get("hub4"),
-        }
+        self._target = _control_target(entry.data)
         source = entry.data.get(CONF_EPEX_SPOT_ENTITY)
         self.configured = (
             not self.migration_pending
