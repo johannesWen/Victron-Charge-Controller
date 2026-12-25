@@ -40,13 +40,14 @@
       },
       "review": {
         "title": "Review GX installation",
-        "description": "Confirm **{installation_id}** running Venus OS **{firmware}** at **{host}** on port **{port}**. Setup is read-only. Control starts Off. Use the Set GX mode action to enable Manual Idle after checking for other controllers.\n\n**Setup blockers** · {blockers}\n\n**ESS checks**\n\n{guards}\n\nConflicts prevent control but allow monitoring. Missing or invalid optional readings disable their respective features. Positive grid power means import. Positive battery power means charging.\n\n{capabilities}",
+        "description": "Confirm **{installation_id}** running Venus OS **{firmware}** at **{host}** on port **{port}**. Setup is read-only. Control starts Off. Select an EPEX Spot import price sensor to enable the controller. Leave it empty for monitoring only.\n\n**Setup blockers** · {blockers}\n\n**ESS checks**\n\n{guards}\n\nConflicts prevent control but allow monitoring. Missing or invalid optional readings disable their respective features. Positive grid power means import. Positive battery power means charging.\n\n{capabilities}",
         "data": {
           "settings": "Settings service instance",
           "hub4": "RAM override service instance",
           "meter": "Grid meter instance for total power and energy",
           "phase_count": "Confirmed grid phases",
           "grid_source": "Grid power source",
+          "epex_spot_entity": "EPEX Spot import price (ct/kWh or EUR/kWh)",
           "recovery": "Use configured ESS minimum for SOC recovery"
         },
         "data_description": {
@@ -503,11 +504,11 @@
   "services": {
     "set_gx_mode": {
       "name": "Set GX mode",
-      "description": "Manual holds the permanent and RAM grid setpoints at Idle (0 W). Off stops refreshes and requests safe cleanup. A safety stop can only be cleared in integration options.",
+      "description": "Select a controller mode after completing GX setup. Off stops refreshes and requests safe cleanup. Clear safety stops separately in integration options.",
       "fields": {
         "mode": {
           "name": "Mode",
-          "description": "Choose Manual Idle or Off."
+          "description": "Choose Off, Auto, Manual, Force Charge or Force Discharge."
         }
       }
     },

@@ -57,7 +57,7 @@ RUNTIME_GUARD_PATHS = (ROLES["acquired"].path, ROLES["scheduled"].path)
 SERVICES = {"settings": "settings", "hub4": "hub4", "grid": "meter"}
 
 
-def _instance(value) -> bool:
+def valid_instance(value) -> bool:
     return (
         isinstance(value, str) and len(value) <= 10
         and value.isascii() and value.isdecimal() and str(int(value)) == value
@@ -85,7 +85,7 @@ class Reports:
 
     def record(self, path: str, value, now: float, error: str | None = None) -> Reading | None:
         parts = path.split("/", 2)
-        if len(parts) != 3 or not _instance(parts[1]):
+        if len(parts) != 3 or not valid_instance(parts[1]):
             return None
         key = next((key for key, role in ROLES.items() if role.path.format(parts[1]) == path), None)
         if key is None:
@@ -131,7 +131,7 @@ class Reports:
         for key, role in ROLES.items():
             service = role.service
             instance = binding.get(SERVICES.get(service))
-            if service != "system" and not _instance(instance):
+            if service != "system" and not valid_instance(instance):
                 continue
             path = role.path.format(instance)
             if path in RUNTIME_GUARD_PATHS and path not in self.known_guards:

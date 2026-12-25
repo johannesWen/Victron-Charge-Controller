@@ -16,7 +16,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import selector
 from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
 
-from ..const import DOMAIN
+from ..const import CONF_EPEX_SPOT_ENTITY, DOMAIN
 from .client import IdentityError, UnsupportedFirmware, inspect_gx
 from .discovery import discovered_host, valid_host
 from .metrics import ROLES, SERVICES, Reading, Reports
@@ -279,6 +279,10 @@ class GXConfigFlow(ConfigFlow):
         add("grid_source", ["phases", "meter", "none"], "phases" if phases in (1, 3) else "none")
         recovery = attempted.get("recovery", saved.get("recovery", False))
         fields[vol.Required("recovery", default=recovery)] = bool
+        source = attempted.get(CONF_EPEX_SPOT_ENTITY, self._saved.get(CONF_EPEX_SPOT_ENTITY))
+        fields[vol.Optional(CONF_EPEX_SPOT_ENTITY, default=source or vol.UNDEFINED)] = (
+            selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor"))
+        )
         return vol.Schema(fields), defaults
 
     def _review_instances(self, service: str, selected: dict):
@@ -370,14 +374,25 @@ class GXConfigFlow(ConfigFlow):
 
     def _finish(self, user_input) -> ConfigFlowResult:
         """Bind the reviewed GX without changing the HA controller identity."""
-        self._gx["runtime_guards"] = sorted(self._reports.known_guards)
+        # Replacing credentials must not erase the controller's inputs, formulas
+        # or pending tariff changes. Discard old secrets when changing transport.
+        connection_fields = {
+            "host", "port", "security", "username", "password", "mqtt_pin", "https_pin",
+            "https_port", "pairing_id", "binding", "runtime_guards",
+        }
+        self._gx = {
+            **{k: v for k, v in self._saved.items() if k not in connection_fields},
+            **self._gx,
+            "runtime_guards": sorted(self._reports.known_guards),
+        }
         if self.source == "reauth":
             self._gx["binding"] = self._saved.get("binding", {})
         else:
-            self._gx["binding"] = user_input
+            binding = dict(user_input)
+            if source := binding.pop(CONF_EPEX_SPOT_ENTITY, None):
+                self._gx[CONF_EPEX_SPOT_ENTITY] = source
+            self._gx["binding"] = binding
         if self._entry:
-            if self._saved.get("gx_control_initialized"):
-                self._gx["gx_control_initialized"] = True
             return self.async_update_reload_and_abort(self._entry, data=self._gx)
         self._abort_if_unique_id_configured()
         return self.async_create_entry(

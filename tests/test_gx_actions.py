@@ -70,6 +70,21 @@ async def status(hass):
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_unpriced_entry_is_read_only_even_with_optimized_ess(flow_hass, gx):
+    hass, _ = flow_hass
+    entry = gx_entry(gx, binding={"settings": "0", "hub4": "0"})
+    await hass.config_entries.async_add(entry)
+    try:
+        assert entry.runtime_data.status.readings["soc"].value == 65
+        with pytest.raises(ServiceValidationError):
+            await set_mode(hass, "manual")
+        assert (await status(hass))["mode"] == "off"
+    finally:
+        assert await hass.config_entries.async_unload(entry.entry_id)
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
 async def test_manual_idle_and_off_through_ha_actions(flow_hass, gx):
     hass, _ = flow_hass
     async with bound_entry(hass, gx) as entry:
@@ -346,3 +361,28 @@ async def test_release_form_cannot_clear_a_later_stop_with_the_same_reason(flow_
         result = await manager.async_configure(stale["flow_id"], {})
         assert result["type"] == "abort" and result["reason"] == "stop_changed"
         assert (await status(hass))["latched"]
+
+
+async def test_review_adds_import_source_to_approved_binding(flow_hass, gx):
+    hass, _ = flow_hass
+    manager = hass.config_entries.flow
+    menu = await manager.async_init(DOMAIN, context={"source": "user"})
+    flow_id = menu["flow_id"]
+    await manager.async_configure(flow_id, {"next_step_id": "connect"})
+    await manager.async_configure(flow_id, {
+        "host": "127.0.0.1", "port": gx.port, "security": "password",
+    })
+    await manager.async_configure(flow_id, {})
+    review = await manager.async_configure(flow_id, {
+        "username": gx.username, "password": gx.password,
+    })
+    assert review["step_id"] == "review"
+    result = await manager.async_configure(flow_id, {"epex_spot_entity": "sensor.epex_spot"})
+    entry = result["result"]
+    try:
+        assert entry.data["epex_spot_entity"] == "sensor.epex_spot"
+        assert "epex_spot_entity" not in entry.data["binding"]
+        assert (await status(hass))["mode"] == "off"
+    finally:
+        assert await hass.config_entries.async_unload(entry.entry_id)
+    assert not any(path.startswith("W/") for _, path in traffic(gx))

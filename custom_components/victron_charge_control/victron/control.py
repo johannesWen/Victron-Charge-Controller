@@ -19,8 +19,8 @@ from .metrics import Reading, Status
 class Targets:
     """Planner decision. Missing RAM means Idle, other omissions leave settings alone."""
 
-    ram: int | None = None
-    feed_in: int | None = None
+    ram: int | float | None = None
+    feed_in: int | float | None = None
     hold: bool = False
     dc_pv: bool | None = None
 
@@ -40,15 +40,14 @@ class Control:
         self, client: GXClient, state: dict | None, save: Callable[[dict], Awaitable[None]],
         notify: Callable[[], None], *, clock: Callable[[], float] = monotonic,
         grace: int = DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
+        configured: bool = True,
         idle: int | float = DEFAULT_IDLE_SETPOINT,
         minimum: int | float = DEFAULT_MIN_GRID_SETPOINT,
         maximum: int | float = DEFAULT_MAX_GRID_SETPOINT,
     ) -> None:
-        if not minimum <= 0 <= maximum:
-            raise ValueError("Grid limits must permit zero")
-        self._minimum = minimum
-        self._maximum = maximum
-        self._idle = min(max(idle, minimum), maximum)
+        self._configured = configured
+        self.set_limits(idle, minimum, maximum)
+        self.ram_sent: Callable[[float | None, int, float], None] | None = None
         self._targets = Targets()
         self._closing = False
         self._ram: int | None = None
@@ -114,6 +113,18 @@ class Control:
             else:
                 self._saved = None
                 self.reason = _STORAGE_ERROR
+
+    def set_limits(self, idle: float, minimum: float, maximum: float) -> None:
+        """Apply restored limits without changing operator settings."""
+        if not minimum <= 0 <= maximum:
+            raise ValueError("Grid limits must permit zero")
+        self._minimum = minimum
+        self._maximum = maximum
+        self._idle = min(max(idle, minimum), maximum)
+
+    def now(self) -> float:
+        """Monotonic time on the same clock as GX reports and commands."""
+        return self._clock()
 
     @property
     def latched(self) -> bool:
@@ -277,6 +288,8 @@ class Control:
             if role == "ram" and self.mode != MODE_OFF and command.sent_at is not None:
                 if self._issued_ram != command.value:
                     self._ram_confirmed = False
+                if self.ram_sent and not command.failed:
+                    self.ram_sent(self._issued_ram, command.value, command.sent_at)
                 self._issued_ram = command.value
             if role == "hold" and target == 0 and command.sent_at is not None:
                 self._issued_hold = True
@@ -395,6 +408,8 @@ class Control:
             status = None
         if self._saved is None:
             self.blocker = _STORAGE_ERROR
+        elif not self._configured:
+            self.blocker = "Incomplete GX configuration"
         elif status is None:
             self.blocker = "GX disconnected"
         elif not status.guards.clear:
@@ -409,7 +424,7 @@ class Control:
             if not status or not status.guards.clear or self._clock() >= self._grace:
                 self._stop(self.blocker)
 
-        if status and status.guards.clear and self._saved is not None:
+        if self._configured and status and status.guards.clear and self._saved is not None:
             self.commands.tick()
             self._warnings()
             if self.mode != MODE_OFF:
@@ -434,7 +449,7 @@ class Control:
             if self.mode != MODE_OFF:
                 self._stop()
         elif (
-            self._closing or mode not in CONTROL_MODES or self.latched or self.cleanup
+            not self._configured or self._closing or mode not in CONTROL_MODES or self.latched or self.cleanup
             or self.mode == MODE_OFF and self._saving
         ):
             return False

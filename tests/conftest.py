@@ -127,6 +127,7 @@ class MockState:
 
 
 class MockConfigEntry:
+    hass = None
     """Mock config entry."""
 
     def __init__(
@@ -138,6 +139,9 @@ class MockConfigEntry:
         self.data = data or dict(MOCK_CONFIG_DATA)
         self.options = {}
         self.pref_disable_polling = False
+        if self.hass is not None:
+            from .policy_gx import PolicyGX
+            self.runtime_data = PolicyGX(self.hass, self.data)
         self._async_on_unload: list = []
 
     def async_on_unload(self, func):
@@ -146,13 +150,13 @@ class MockConfigEntry:
 
 
 @pytest.fixture
-def mock_config_entry() -> MockConfigEntry:
+def mock_config_entry(mock_hass) -> MockConfigEntry:
     """Create a mock config entry."""
     return MockConfigEntry()
 
 
 @pytest.fixture
-def mock_hass() -> MagicMock:
+def mock_hass(monkeypatch) -> MagicMock:
     """Create a mock Home Assistant instance."""
     hass = MagicMock()
     hass.data = {}
@@ -207,6 +211,7 @@ def mock_hass() -> MagicMock:
         side_effect=lambda coro, name: _async_create_task(coro)
     )
     hass.config_entries.async_entries.return_value = []
+    monkeypatch.setattr(MockConfigEntry, "hass", hass)
     return hass
 
 
