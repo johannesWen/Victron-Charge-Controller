@@ -233,3 +233,27 @@ async def test_selected_external_meter_status_omits_reference_and_follows_availa
     unavailable = await status(hass)
     assert unavailable["capabilities"]["grid_power"] == "unavailable"
     assert unavailable["measured"]["grid_power"] is None
+
+
+@pytest.mark.parametrize("valid", [True, False])
+async def test_release_identity_is_limited_to_tag_and_commit(
+    installation, controller_hass, monkeypatch, tmp_path, valid,
+):
+    from custom_components.victron_charge_control import diagnostics
+
+    # Load the HA hook against a minimal local package, including untrusted metadata.
+    monkeypatch.setattr(diagnostics, "__file__", str(tmp_path / "diagnostics.py"))
+    (tmp_path / "manifest.json").write_text('{"version":"3.0.0"}')
+    tag = "v3.0.0-rc.3" if valid else "v3.0.0-rc.3-pairing_pin_784"
+    (tmp_path / "build.json").write_text(json.dumps({
+        "tag": tag, "commit": "f" * 40, "ignored": "pairing_pin_784",
+    }))
+    result = await diagnostics.async_get_config_entry_diagnostics(controller_hass, installation)
+    build = result["build"]
+    assert_redacted(result, installation)
+    assert build["version"] == "3.0.0"
+    if valid:
+        assert build["tag"] == tag
+        assert build["commit"] == "f" * 40
+    else:
+        assert "tag" not in build and "commit" not in build
