@@ -8,6 +8,7 @@ with verified TLS and a second observation-only connection for raw reports.
 
 import asyncio
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 import json
 import logging
@@ -214,6 +215,9 @@ class GXClient:
             self._session = None
 
 
+_gx_logging = ContextVar("gx_logging", default=False)
+
+
 class _Session:
     """One generation. Callbacks retain only their own generation's state."""
 
@@ -243,6 +247,23 @@ class _Session:
         self.values: dict[str, Any] = {}
         self.hub: Hub | None = None
         self._ready = False
+        self._filtered: set[logging.Logger] = set()
+
+    def _safe_record(self, record: logging.LogRecord) -> bool:
+        """Hub logs raw payloads and credentials, including exception chains."""
+        if _gx_logging.get():
+            return False
+        message = record.getMessage()
+        if self._expected and self._expected in message:
+            # Mark this Hub's network thread when it first logs the installation.
+            # Later callbacks can log the payload alone, without a topic.
+            if record.threadName and record.threadName.startswith("paho-mqtt-client-"):
+                _gx_logging.set(True)
+            return False
+        return not any(
+            secret and secret in message
+            for secret in (self._data.get(key) for key in ("host", "username", "password"))
+        )
 
     @property
     def ready(self) -> bool:
@@ -327,16 +348,11 @@ class _Session:
         for path in RUNTIME_GUARD_PATHS:
             reader.publish(f"R/{installation}/{path}", b"")
 
-        # Hub logs the username during construction and connect. Suppress
-        # records containing our credentials only while it sets up auth.
-        def safe_record(record: logging.LogRecord) -> bool:
-            return not any(
-                secret and secret in record.getMessage()
-                for secret in (data.get("username"), data.get("password"))
-            )
-
-        logger = logging.getLogger("victron_mqtt.hub")
-        logger.addFilter(safe_record)
+        # Child logger records bypass filters on the package logger.
+        self._filtered = logging.getLogger("victron_mqtt").getChildren()
+        for logger in self._filtered:
+            logger.addFilter(self._safe_record)
+        token = _gx_logging.set(True)
         try:
             self.hub = Hub(
                 host=data["host"],
@@ -349,9 +365,9 @@ class _Session:
                 update_frequency_seconds=0,
             )
             await self.hub.connect()
+            await self.hub.wait_for_first_refresh()
         finally:
-            logger.removeFilter(safe_record)
-        await self.hub.wait_for_first_refresh()
+            _gx_logging.reset(token)
         await self._full.wait()
         if self._failure:
             raise self._failure
@@ -459,5 +475,10 @@ class _Session:
         self._reader.on_disconnect = None
         self._reader.disconnect()
         await asyncio.to_thread(self._reader.loop_stop)
-        if self.hub:
-            await self.hub.disconnect()
+        try:
+            if self.hub:
+                await self.hub.disconnect()
+        finally:
+            for logger in self._filtered:
+                logger.removeFilter(self._safe_record)
+            self._filtered.clear()

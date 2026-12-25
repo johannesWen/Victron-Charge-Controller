@@ -124,3 +124,21 @@ async def test_download_build_capabilities_and_disconnect_evidence(installation,
     assert stopped["counters"]["disconnects"] == 1
     assert stopped["last_error"] == "hub_disconnected"
     assert_redacted(stopped, installation)
+
+
+@pytest.mark.parametrize("gx", [{"reports": {"platform/0/ProductName": "sensor.private_tariff_27b"}}], indirect=True)
+async def test_device_strings_and_log_records_are_private(gx, controller_hass, caplog):
+    import logging
+
+    from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
+
+    hass = controller_hass
+    caplog.set_level(logging.DEBUG, logger="victron_mqtt")
+    await gx.control(firmware="v3.85~N/aabbccddeeff/private_topic")
+    entry = gx_entry(gx, https_pin="pairing_pin_784", epex_spot_entity="sensor.private_tariff_27b")
+    await hass.config_entries.async_add(entry)
+    report = await async_get_config_entry_diagnostics(hass, entry)
+    assert report["firmware"] == "v3.85"
+    assert report["model"] == "Unknown"
+    assert_redacted(report, entry)
+    assert_redacted([r.getMessage() for r in caplog.records if r.name.startswith("victron_mqtt")], entry)

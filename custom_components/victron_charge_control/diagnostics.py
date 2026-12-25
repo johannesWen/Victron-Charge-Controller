@@ -12,6 +12,13 @@ from homeassistant.core import HomeAssistant
 from .victron.status import gx_status
 
 
+# Device-provided names and version suffixes can contain installation details.
+_MODELS = {
+    "Cerbo GX", "Cerbo GX MK2", "Cerbo-S GX", "Venus GX", "Color Control GX",
+    "Ekrano GX", "Octo GX", "MultiPlus-II GX", "EasySolar-II GX", "GX simulator",
+}
+
+
 def _build() -> dict:
     """Identify local installs by content even when RCs share a manifest version."""
     root = Path(__file__).parent
@@ -43,10 +50,11 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigE
     report = await hass.async_add_executor_job(_build)
     runtime = entry.runtime_data if entry.state is ConfigEntryState.LOADED else None
     identity = runtime.identity if runtime else None
+    firmware = re.match(r"v?\d{1,3}\.\d{2}(?:\.\d{1,3})?(?:~\d{1,3})?", identity.firmware) if identity else None
     return {
         **report,
-        "model": identity.model if identity else None,
-        "firmware": identity.firmware if identity else None,
+        "model": identity.model if identity and identity.model in _MODELS else "Unknown",
+        "firmware": firmware[0] if firmware else None,
         "status": gx_status(runtime) if runtime else None,
         "counters": runtime.counters if runtime else {},
         "last_error": runtime.last_error if runtime else entry.state.value,
