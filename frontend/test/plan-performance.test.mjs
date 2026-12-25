@@ -1,3 +1,4 @@
+import { WebSocketPoller } from '../src/websocket-poller.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -19,7 +20,7 @@ function setup() {
     removeEventListener: name => listeners.delete(name),
   };
   const context = vm.createContext({
-    ...forecast, live: value => value, normalizeView, html: (strings, ...values) => {
+    ...forecast, WebSocketPoller, live: value => value, normalizeView, html: (strings, ...values) => {
       if (strings[0].includes('class="price-formula-field"')) formulaField = { strings, values };
       return template(strings, ...values);
     }, svg: template, css: template, nothing: '', document,
@@ -155,6 +156,31 @@ test('visible Plan refreshes at the next minute, suspends hidden/disconnected, a
   assert.equal(timers.size, 1);
   card.setConfig({ view: 'settings' }); flush();
   assert.equal(timers.size, 0);
+});
+
+test('Plan drops GX control evidence while hidden or switching HA connections', async t => {
+  const { card, connect, visibility, flush, push } = setup();
+  const messages = [];
+  push(card.hass.states, {
+    connection: new EventTarget(),
+    callWS: message => new Promise(resolve => messages.push({ message, resolve })),
+  });
+  connect();
+  t.after(() => card.disconnectedCallback());
+  assert.deepEqual(JSON.parse(JSON.stringify(messages[0].message)), { type: 'victron_charge_control/gx_control_status' });
+  messages[0].resolve({ connected: true, mode: 'manual' });
+  await new Promise(setImmediate);
+  assert.match(flush(), /Control active/);
+  visibility(true);
+  visibility(false);
+  assert.match(flush(), /GX status unavailable/);
+  push(card.hass.states, { connection: new EventTarget() });
+  flush();
+  messages[2].resolve({ connected: false, mode: 'off' });
+  await new Promise(setImmediate);
+  messages[1].resolve({ connected: true, mode: 'manual' });
+  await new Promise(setImmediate);
+  assert.match(flush(), /GX offline/);
 });
 
 test('pending actions, fixed hours, names and activation expire at their own ten-second deadlines without HA', () => {

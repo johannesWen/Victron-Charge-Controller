@@ -1,3 +1,4 @@
+import { WebSocketPoller } from '../src/websocket-poller.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -18,7 +19,7 @@ function setup({ mode = 'auto', charge = 'on', discharge = 'off', prefix = 'gara
     return rendered;
   };
   const context = vm.createContext({
-    ...forecast, live: value => value, normalizeView, html: template, svg: template, css: template, nothing: '',
+    ...forecast, WebSocketPoller, live: value => value, normalizeView, html: template, svg: template, css: template, nothing: '',
     LitElement: class {
       connectedCallback() { this.isConnected = true; }
       disconnectedCallback() { this.isConnected = false; }
@@ -65,7 +66,7 @@ async function connectGx(t, status) {
   const fixture = setup();
   const { card } = fixture;
   card.hass = { ...card.hass, callWS: async message => {
-    if (message.type === 'victron_charge_control/gx_control_status') return status;
+    if (message.type === 'victron_charge_control/gx_control_status') return typeof status === 'function' ? status() : status;
     throw new Error('Unsupported request');
   } };
   card.connectedCallback();
@@ -84,6 +85,41 @@ test('All four views show live GX connection and control next to existing card c
     assert.match(output, /Control active/);
   }
   assert.deepEqual(calls, []);
+});
+
+test('GX polling drops old data on disconnect and retries read failures without showing private errors', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { card } = setup();
+  const connection = new EventTarget();
+  const pending = [];
+  card.hass = { ...card.hass, connection, callWS: () => new Promise((resolve, reject) => pending.push({ resolve, reject })) };
+  card.connectedCallback();
+  t.after(() => card.disconnectedCallback());
+  pending[0].resolve({ connected: true, mode: 'auto' });
+  await new Promise(setImmediate);
+  assert.match(card.render(), /GX connected/);
+  t.mock.timers.tick(5000);
+  connection.dispatchEvent(new Event('disconnected'));
+  assert.match(card.render(), /GX status unavailable/);
+  connection.dispatchEvent(new Event('ready'));
+  pending[2].reject(new Error('private-error'));
+  pending[1].resolve({ connected: true, mode: 'auto' });
+  await new Promise(setImmediate);
+  assert.doesNotMatch(card.render(), /private-error|GX connected|Control active/);
+  t.mock.timers.tick(5000);
+  pending[3].resolve({ connected: false, mode: 'off', blocker: 'GX disconnected' });
+  await new Promise(setImmediate);
+  assert.match(card.render(), /GX offline · Control blocked/);
+});
+
+test('A stalled GX status request cannot leave active control on screen indefinitely', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let status = { connected: true, mode: 'auto' };
+  const { card } = await connectGx(t, () => status);
+  assert.match(card.render(), /Control active/);
+  status = new Promise(() => {});
+  t.mock.timers.tick(10000);
+  assert.match(card.render(), /GX status unavailable/);
 });
 
 test('Overview distinguishes recovery charging from a regular charge slot', () => {

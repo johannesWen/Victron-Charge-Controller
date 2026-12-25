@@ -2,6 +2,7 @@ import { LitElement, html, svg, css, nothing } from 'lit';
 import { live } from 'lit/directives/live.js';
 import { CARD_VERSION } from 'virtual:integration-version';
 import { normalizeView } from './view.mjs';
+import { WebSocketPoller } from './websocket-poller.mjs';
 import { ForecastPoller, buildForecastCharts, forecastAreas, forecastTime, normalizePlan } from './solar-forecast.mjs';
 
 // ────────────────────────────────────────────────────────────
@@ -455,6 +456,13 @@ class VictronChargeControllerCard extends LitElement {
     this._warnedMissingFixedPlans = false;
     this._planChartMode = 'price';
     this._gxStatus = null;
+    this._gxPoller = new WebSocketPoller(
+      () => this._callWS({ type: 'victron_charge_control/gx_control_status' }),
+      status => {
+        this._gxStatus = typeof status?.connected === 'boolean' ? status : null;
+        this.requestUpdate();
+      }, 5000,
+    );
     this._solarForecast = { usable: false, reason: 'Loading PV forecast' };
     this._forecastPoller = new ForecastPoller(message => this._callWS(message), state => {
       this._solarForecast = state;
@@ -462,7 +470,7 @@ class VictronChargeControllerCard extends LitElement {
       this.requestUpdate();
     });
     this._onForecastVisibilityBound = () => {
-      this._syncSolarForecast();
+      this._syncPolling();
       this._syncPlanTimers();
       if (!document.hidden) this.requestUpdate();
     };
@@ -473,6 +481,7 @@ class VictronChargeControllerCard extends LitElement {
   set hass(value) {
     const previousSnapshot = this._integrationSnapshot;
     const previousContext = this._hassContext;
+    if (this._hass?.connection !== value?.connection || value?.connected === false) this._gxStatus = null;
     this._hass = value;
     const snapshot = this._getIntegrationSnapshot();
     const context = [value?.connection, value?.connection?.connected, value?.connected,
@@ -509,32 +518,31 @@ class VictronChargeControllerCard extends LitElement {
 
   connectedCallback() {
     super.connectedCallback();
-    this._refreshGxStatus();
     document.addEventListener('visibilitychange', this._onForecastVisibilityBound);
-    this._syncSolarForecast();
+    this._syncPolling();
     this._syncPlanTimers();
     this.requestUpdate();
   }
 
   updated() {
-    this._syncSolarForecast();
+    this._syncPolling();
     this._syncPlanTimers();
     if (this.isConnected === false) this._chartPeriods = {};
     if (this._pickerBar && (this.config?.view !== 'plan' || this._planPage !== 'auto')) this._closePicker();
   }
 
-  async _refreshGxStatus() {
-    try {
-      this._gxStatus = await this._callWS({ type: 'victron_charge_control/gx_control_status' });
-    } catch {
-      this._gxStatus = null;
-    }
-    this.requestUpdate();
+  _refreshGxStatus() {
+    return this._gxPoller.refresh();
   }
 
-  _syncSolarForecast() {
-    const active = this.isConnected && !document.hidden && this.config?.view === 'plan' && this._planPage === 'auto' && !!this.hass;
+  _syncPolling() {
+    const visible = this.isConnected && !document.hidden && !!this.hass;
+    const active = visible && this.config?.view === 'plan' && this._planPage === 'auto';
     this._forecastPoller.setActive(active, this.hass?.connection);
+    const connection = this.hass?.connection;
+    const canRead = visible && this.hass.connected !== false && !!(this.hass.callWS || connection?.sendMessagePromise);
+    if (!canRead || connection !== this._gxPoller.connection) this._gxStatus = null;
+    this._gxPoller.setActive(canRead, connection);
   }
 
   _syncPlanTimers() {
@@ -564,6 +572,8 @@ class VictronChargeControllerCard extends LitElement {
   disconnectedCallback() {
     super.disconnectedCallback();
     this._forecastPoller.stop();
+    this._gxPoller.stop();
+    this._gxStatus = null;
     clearTimeout(this._planRefreshTimer);
     this._planRefreshTimer = null;
     clearTimeout(this._pendingExpiryTimer);
@@ -3071,7 +3081,7 @@ class VictronChargeControllerCard extends LitElement {
     this._planNameEditing = false;
     this._planNameDraft = '';
     if (typeof page === 'number') this._fixedPlanNumber = page;
-    this._syncSolarForecast();
+    this._syncPolling();
     this.requestUpdate();
   }
 
