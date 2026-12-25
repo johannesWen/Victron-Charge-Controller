@@ -1,13 +1,10 @@
 # Battery Power Control
 
-Select the optional **Battery power sensor** (`battery_power_entity`) during integration setup,
-or in Settings → Devices & Services → Victron Charge Control → Configure or Reconfigure.
-The sensor must report W or kW, with **positive power for charging and negative power for discharging**.
+Check that the GX reports **Battery power** in W, positive for charging and negative for discharging.
 Enable **Battery Power Control** in Overview → Settings or beside the power sliders in Settings → Charge / Discharge.
 It defaults off and restores its on/off state after restart. No extra tuning parameters are needed.
-The switch exposes the battery sensor and its signed watts in `source_entity` and `power_w`,
-and the optional grid meter in `grid_source_entity` and `grid_power_w`.
-Without a configured sensor the card disables the toggle and explains how to configure it.
+The switch exposes signed battery and grid watts in `power_w` and `grid_power_w`.
+Check `source_configured`, `source_available`, `grid_source_type` and `grid_source_available` to distinguish a missing capability from a temporary outage. Only an external grid meter has a `grid_source_entity`. Native measurements work even with their HA sensors disabled or renamed.
 
 During regular Charge and full Discharge, including Force Charge and Force Discharge,
 Charge Power and Discharge Power become desired battery watts while feedback is active.
@@ -15,7 +12,7 @@ Feedback does not apply to PV Charge, solar-only discharge at Min SOC, Idle, or 
 
 ## Paired grid and battery feedback
 
-Select **Grid power sensor** during setup, Configure or Reconfigure. Choose a separate meter that measures
+Choose a GX or external [grid power source](../getting-started/setup.md#2-review-gx-capabilities) that measures
 net active power at the grid connection across the same phases as the controlled grid setpoint.
 The meter must report W or kW, with **positive power for grid import and negative power for export**.
 A household load meter, an energy counter and the requested grid setpoint measure different quantities.
@@ -32,7 +29,7 @@ of battery power give a −1,500 W grid request.
 
 ## Battery-only feedback
 
-With **Measured Grid Import Limit** off, scheduled charging and SOC recovery use battery-only feedback. Scheduled full Discharge also uses battery-only feedback. Clearing the grid sensor field in Configure or Reconfigure restores battery-only feedback for the Force modes.
+With **Measured Grid Import Limit** off, scheduled charging and SOC recovery use battery-only feedback. Scheduled full Discharge also uses battery-only feedback. Choosing **No GX grid power** under **Reconfigure** restores battery-only feedback for the Force modes.
 
 `grid target = applied grid watts + desired signed battery watts − measured battery watts`
 
@@ -52,7 +49,7 @@ for an eligible action. The `feedback_status` attribute reads `disabled` when th
 At startup the controller uses the normal grid target until feedback is ready. Each report must
 be at most 120 seconds old and follow the five-second settling interval after a changed actuator
 write. Repeating a RAM command at the same setpoint leaves the settling interval unchanged.
-Home Assistant’s `last_reported` timestamp advances even when a meter reports the same value again.
+Repeated reports of the same value count as fresh readings.
 
 In paired mode the grid and battery report timestamps must be at most 12 seconds apart.
 Either meter can report first. With **Measured Grid Import Limit** enabled during charging, a new grid reading updates the allowance immediately. If the battery report is delayed, invalid or stale, the grid meter continues to limit charging until a fresh, settled pair arrives. Loss of the grid reading pauses grid charging. See [Measured grid import limit](../reference/grid-setpoints.md#measured-grid-import-limit).
@@ -60,8 +57,7 @@ Either meter can report first. With **Measured Grid Import Limit** enabled durin
 With measured limiting off, paired feedback holds its last fresh correction while waiting for the second meter within the pairing window. Stale, invalid or mismatched readings restore the normal grid target, including solar and Grid Consumer adjustments.
 The switch tooltip shows the current status. You can turn the switch off during a sensor outage.
 
-Use a sensor that reports current battery power promptly. The freshness check detects missing
-Home Assistant reports, not old measurements repeatedly republished by the source.
+Check that the source reports current power promptly. Repeatedly publishing old measurements can hide a fault.
 Delayed measurements can make the grid target oscillate despite the five-second settling period.
 
 SOC protection, grid setpoint bounds, reduced feed-in limits and device limits still apply.

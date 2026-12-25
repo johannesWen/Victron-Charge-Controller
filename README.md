@@ -16,15 +16,23 @@ Victron Charge Controller schedules battery charging and discharging in Home Ass
 It uses EPEX Spot prices to charge during cheap periods and discharge during expensive periods.
 You can also set a schedule or control your Victron ESS from a dashboard or automation.
 
+**v3.0.0 candidate** connects directly to one local Venus OS GX over MQTT. **v2 remains stable.**
+
+- **Using v2?** Follow the [v2.5.0 installation](https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/docs/getting-started/installation.md), [entity setup](https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/docs/getting-started/setup.md) and [operating guides](https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/docs/index.md).
+- **Trying v3?** [Back up before upgrading](docs/getting-started/migration.md) and keep the existing entry. A rollback requires the matching pre-upgrade HA backup and v2 dependencies.
+- **New installation?** Check [compatibility and single-writer rules](docs/getting-started/installation.md) before [connecting your GX](docs/getting-started/setup.md). Candidate testing uses a simulator. A matching GX report cannot prove actual power.
+
 > [!WARNING]
 > **Use at your own risk.** Victron Charge Controller is provided “as is” without any warranty.
 > To the extent permitted by law, the authors and copyright holders accept no liability for any
 > damage resulting from its use, including damage to batteries, inverters, or other equipment.
 > See the [MIT License](LICENSE) for details.
 
-**[Install Victron Charge Controller](https://johanneswen.github.io/Victron-Charge-Controller/getting-started/installation/)** · [Documentation](https://johanneswen.github.io/Victron-Charge-Controller/) · [Contributing](dev/README.md)
+[Documentation](https://johanneswen.github.io/Victron-Charge-Controller/) · [Contributing](dev/README.md)
 
 ## Lovelace card views
+
+These screenshots predate v3. See the [dashboard guide](docs/dashboard-card.md) for GX connection status, command readbacks and safety stops.
 
 | Overview | History |
 | :---: | :---: |
@@ -34,10 +42,10 @@ You can also set a schedule or control your Victron ESS from a dashboard or auto
 | :---: | :---: |
 | <img src="docs/assets/screenshots/plan_card.png" width="376" alt="Electricity prices and scheduled charging and discharging for today and tomorrow"><br><br><img src="docs/assets/screenshots/forecast_card.png" width="376" alt="PV forecast overlaid on electricity prices for both days"> | <img src="docs/assets/screenshots/settings_card.png" width="390" alt="Battery limits, grid settings, price formulas and blocked hours"> |
 
-## Prerequisites
+## Candidate prerequisites
 
 | Component | Purpose |
 | --- | --- |
-| Home Assistant | Runs the integration and dashboard. |
-| Victron GX (Built-in) | Provides battery data and writable power controls. |
+| Home Assistant 2026.12.0+ | Runs the integration and dashboard. |
+| Local GX running Venus OS 3.50+ | Requires compatible ESS capabilities. Prefer token pairing from 3.80. No separate Victron HA integration is required. |
 | [EPEX Spot](https://github.com/mampfes/ha_epex_spot) | Provides hourly or 15-minute electricity prices for today and tomorrow. |

@@ -31,3 +31,14 @@ Use the following actions in automations or **Developer Tools → Actions**.
 | `victron_charge_control.remove_fixed_plan` | Delete a fixed plan (deactivates it first when active). |
 | `victron_charge_control.calculate_schedule` | Recalculate the automatic schedule from EPEX Spot prices. |
 | `victron_charge_control.clear_schedule` | Clear scheduled and blocked hours. An active fixed plan still applies. |
+
+## GX control actions
+
+Administrators can use **Developer Tools → Actions** to inspect and operate the controller. Release and migration resume require direct administrator action. Automations cannot perform them.
+
+| Action | Use |
+| --- | --- |
+| `victron_charge_control.gx_control_status` | Read channel health, mode, blockers, cleanup, measurements and [command outcomes](../dashboard-card.md#overview). |
+| `victron_charge_control.set_gx_mode` | Pass a [control mode](entities.md) in `mode`. Selecting Off stops active refreshes. Selecting Auto normally rebuilds the plan. |
+| `victron_charge_control.release_gx_stop` | After [resolving the stop](../troubleshooting.md#controller-switched-to-off-or-stopped-updating), pass the current `stop_id` from status. Control stays Off. |
+| `victron_charge_control.resume_gx_mode` | For a [one-time migration resume](../getting-started/migration.md#check-what-was-restored), pass `resume_mode` from status as `mode`. Force modes also require `confirm_force: true` and can start immediately. |
