@@ -5,7 +5,6 @@ from math import isfinite
 from unittest.mock import AsyncMock
 
 import pytest
-from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.victron_charge_control.const import (
     CONF_BATTERY_POWER_ENTITY, CONF_GRID_POWER_ENTITY,
@@ -120,7 +119,9 @@ async def test_pair_spanning_settling_deadline_clears_correction(grid_feedback, 
     report(values[first], source=first)
     await clock.advance(10.2)
     report(values[second], source=second)
-    await coord.async_request_refresh()
+    if second == GRID:
+        await coord.async_request_refresh()
+    await clock.drain()
     assert float(states[RAM].state) == 2000
     assert switch.extra_state_attributes["feedback_status"] == "fallback"
 
@@ -207,7 +208,7 @@ async def test_overflowing_feedback_returns_to_open_loop_and_recovers(
     coord.charge_power = coord.discharge_power = power
     report(grid, source=GRID)
     report(battery)
-    await coord.async_request_refresh()
+    await clock.drain()
     assert switch.extra_state_attributes["feedback_status"] == "fallback"
     assert coord.data.target_setpoint == float(states[RAM].state) == expected
     terms = coord.data.setpoint_calculation
@@ -256,7 +257,7 @@ async def test_reports_straddling_changed_setpoint_clear_correction(grid_feedbac
     assert float(states[RAM].state) == 2700
     await clock.advance(5)
     report("200")
-    await coord.async_request_refresh()
+    await clock.drain()
     assert float(states[RAM].state) == 2200
     assert switch.extra_state_attributes["feedback_status"] == "fallback"
 
@@ -282,17 +283,19 @@ async def test_reports_spanning_write_before_settling_clear_and_recover(
     await coord.async_request_refresh()
     assert float(states[RAM].state) == 2700
     await clock.advance(1.5)
-    successful = coord.hass.services.async_call.side_effect
+    gx = coord.config_entry.runtime_data
     if failed_clear:
-        coord.hass.services.async_call.side_effect = HomeAssistantError("offline")
+        gx.fail.add("ram")
     report(values[second], source=second)
-    await coord.async_request_refresh()
+    if second == GRID:
+        await coord.async_request_refresh()
+    await clock.drain()
     assert switch.extra_state_attributes["feedback_status"] == "fallback"
     assert coord.data.target_setpoint == 2200
     if failed_clear:
         assert float(states[RAM].state) == 2700
-        coord.hass.services.async_call.side_effect = successful
-        await coord.async_request_refresh()
+        gx.fail.clear()
+        await clock.advance(5)
     assert float(states[RAM].state) == 2200
     await clock.advance(5)
     report(values[first], source=first)
@@ -307,22 +310,23 @@ async def test_reports_spanning_write_before_settling_clear_and_recover(
 async def test_failed_grid_write_retries_only_while_its_pair_is_fresh(grid_feedback):
     coord, switch, clock, report, states, _ = grid_feedback
     await switch.async_turn_on()
-    successful = coord.hass.services.async_call.side_effect
-    coord.hass.services.async_call.side_effect = HomeAssistantError("offline")
-    await clock.advance(5)
-    report("600", source=GRID)
-    report("100")
+    gx = coord.config_entry.runtime_data
+    await clock.advance(125)
+    gx.fail.add("ram")
+    report("600", source=GRID, age=120)
+    report("100", age=120)
     await coord.async_request_refresh()
     assert coord.data.target_setpoint == 2500
-    # New readings keep the sources fresh while the first write is unconfirmed.
-    for _ in range(24):
-        await clock.advance(5)
-        report("1600", source=GRID)
-        report("100")
-        await coord.async_request_refresh()
-        assert coord.data.target_setpoint == 2500
-    coord.hass.services.async_call.side_effect = successful
-    await clock.advance(5)
+    assert float(states[RAM].state) == 2000
+    gx.fail.clear()
+    gx.writes.clear()
+
+    # Fresh inputs cannot extend the failed correction past the pair's age limit.
+    await clock.advance(0.001)
+    report("1600", source=GRID)
+    report("100")
+    await clock.drain()
+    assert ("ram", 2500) not in gx.writes
     assert float(states[RAM].state) == 2000
     await clock.advance(5)
     report("1600", source=GRID)
@@ -334,18 +338,18 @@ async def test_failed_grid_write_retries_only_while_its_pair_is_fresh(grid_feedb
 async def test_grid_feedback_retries_same_target_before_accepting_new_pair(grid_feedback):
     coord, switch, clock, report, states, _ = grid_feedback
     await switch.async_turn_on()
-    successful = coord.hass.services.async_call.side_effect
+    gx = coord.config_entry.runtime_data
     await clock.advance(5)
-    coord.hass.services.async_call.side_effect = HomeAssistantError("offline")
+    gx.fail.add("ram")
     report("600", source=GRID)
     report("100")
     await coord.async_request_refresh()
     assert float(states[RAM].state) == 2000
-    await clock.advance(5)
+    await clock.advance(4)
     report("1600", source=GRID)
     report("100")
-    coord.hass.services.async_call.side_effect = successful
-    await coord.async_request_refresh()
+    gx.fail.clear()
+    await clock.advance(1)
     assert float(states[RAM].state) == 2500
     await clock.advance(5)
     assert float(states[RAM].state) == 2500
@@ -359,19 +363,16 @@ async def test_fallback_after_uncertain_write_requires_settling(grid_feedback):
     coord, switch, clock, report, states, _ = grid_feedback
     await switch.async_turn_on()
     await clock.advance(5)
-    successful = coord.hass.services.async_call.side_effect
+    gx = coord.config_entry.runtime_data
 
-    async def lost_response(domain, service, data, **kwargs):
-        await successful(domain, service, data, **kwargs)
-        raise HomeAssistantError("response lost")
-
-    coord.hass.services.async_call.side_effect = lost_response
+    gx.defer.add("ram")
     report("600", source=GRID)
     report("100")
     await coord.async_request_refresh()
-    assert float(states[RAM].state) == 2500
-    await clock.advance(5)
-    coord.hass.services.async_call.side_effect = successful
+    assert gx.writes[-1] == ("ram", 2500)
+    await clock.advance(2)
+    assert gx.reads[-2:] == ["ram", "ram"]
+    gx.defer.clear()
     report("unavailable", source=GRID)
     await clock.drain()
     assert float(states[RAM].state) == 2000
@@ -449,11 +450,11 @@ async def test_scheduled_action_uses_battery_only_and_disabled_uses_normal_targe
 @pytest.mark.parametrize("mode", [MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE])
 async def test_paired_feedback_yields_to_soc_hysteresis_and_discharge_hold(grid_feedback, mode):
     coord, switch, clock, report, states, _ = grid_feedback
-    limit = "number.discharge_limit"
+    limit = coord.config_entry.runtime_data.sources["hold"]
     states[limit] = MockState("-1", {"unit_of_measurement": "W"})
     states["sensor.solar"] = MockState("700", {"unit_of_measurement": "W"})
     coord.update_entity_references({
-        **METER_CONFIG, "max_discharge_power_entity": limit, "solar_surplus_entity": "sensor.solar",
+        **METER_CONFIG, "solar_surplus_entity": "sensor.solar",
     })
     coord.min_soc, coord.max_soc, coord.soc_hysteresis = 20, 90, 5
     coord.control_mode = mode
@@ -480,51 +481,68 @@ async def test_paired_feedback_yields_to_soc_hysteresis_and_discharge_hold(grid_
         assert coord.data.setpoint_calculation["battery_feedback_w"] == 0
 
 
-@pytest.mark.parametrize("change", ["remove", "replace", "ram", "permanent", "grid_outage"])
+@pytest.mark.parametrize("change", ["remove", "replace", "grid_outage"])
 async def test_change_during_paired_write_clears_old_command(grid_feedback, change):
     coord, switch, clock, report, states, _ = grid_feedback
     await switch.async_turn_on()
     await clock.advance(5)
-    successful = coord.hass.services.async_call.side_effect
+    gx = coord.config_entry.runtime_data
+    gx.writes.clear()
     started, release = asyncio.Event(), asyncio.Event()
-
-    async def delayed(domain, service, data, **kwargs):
-        if data.get("entity_id") == RAM and data["value"] == 2500:
-            started.set()
-            await release.wait()
-        await successful(domain, service, data, **kwargs)
-
-    coord.hass.services.async_call.side_effect = delayed
-    report("600", source=GRID)
-    report("100")
-    task = asyncio.create_task(coord.async_request_refresh())
-    await asyncio.wait_for(started.wait(), 1)
+    gx.saving = started, release
     config = METER_CONFIG.copy()
-    if change == "grid_outage":
-        report("unavailable", source=GRID)
-    else:
-        if change == "remove":
-            del config[CONF_GRID_POWER_ENTITY]
-        elif change == "replace":
-            report("1600", source="sensor.new_grid")
-            config[CONF_GRID_POWER_ENTITY] = "sensor.new_grid"
+    try:
+        report("600", source=GRID)
+        report("100")
+        await asyncio.wait_for(started.wait(), 1)
+        assert coord.data.target_setpoint == 2500
+        if change == "grid_outage":
+            report("unavailable", source=GRID)
         else:
-            field = "ac_grid_setpoint_entity" if change == "ram" else "grid_setpoint_entity"
-            config[field] = "number.new_setpoint"
-            states["number.new_setpoint"] = MockState("0")
-        coord.update_entity_references(config)
-    release.set()
-    await task
-    await clock.drain()
-    ram = config["ac_grid_setpoint_entity"]
-    assert float(states[ram].state) == 2000
+            if change == "remove":
+                del config[CONF_GRID_POWER_ENTITY]
+            elif change == "replace":
+                report("1600", source="sensor.new_grid")
+                config[CONF_GRID_POWER_ENTITY] = "sensor.new_grid"
+            coord.update_entity_references(config)
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+        await clock.drain()
+    assert ("ram", 2500) not in gx.writes
+    assert float(states[RAM].state) == 2000
     assert switch.extra_state_attributes["feedback_status"] in ("waiting", "fallback")
     await clock.advance(5)
     report("100")
     if change != "remove":
         report("1600", source=config[CONF_GRID_POWER_ENTITY])
     await coord.async_request_refresh()
-    assert float(states[ram].state) == (3900 if change == "remove" else 3500)
+    assert float(states[RAM].state) == (3900 if change == "remove" else 3500)
+
+
+@pytest.mark.parametrize("role", ["ram", "permanent"])
+async def test_legacy_entity_change_cannot_redirect_paired_write(grid_feedback, role):
+    coord, switch, clock, report, states, _ = grid_feedback
+    await switch.async_turn_on()
+    await clock.advance(5)
+    gx = coord.config_entry.runtime_data
+    gx.defer.add("ram")
+    report("600", source=GRID)
+    report("100")
+    await clock.drain()
+    assert gx.writes[-1] == ("ram", 2500)
+    field = "ac_grid_setpoint_entity" if role == "ram" else "grid_setpoint_entity"
+    states["number.new_setpoint"] = MockState("0")
+    coord.update_entity_references({**METER_CONFIG, field: "number.new_setpoint"})
+    states[RAM] = MockState("2500")
+    gx.defer.clear()
+    await clock.advance(5)
+    report("1600", source=GRID)
+    report("100")
+    await clock.drain()
+    assert gx.writes[-1] == ("ram", 3500)
+    assert states["number.new_setpoint"].state == "0"
+    coord.hass.services.async_call.assert_not_called()
 
 
 async def test_restart_requires_settled_pair_after_first_write(grid_feedback):
@@ -536,6 +554,8 @@ async def test_restart_requires_settled_pair_after_first_write(grid_feedback):
     await coord.async_request_refresh()
     assert float(states[RAM].state) == 2500
     await coord.async_shutdown()
+    await coord.config_entry.runtime_data.control.shutdown()
+    assert float(states[RAM].state) == 0
     entry = MockConfigEntry(data=METER_CONFIG)
     replacement = VictronChargeControlCoordinator(coord.hass, entry)
     replacement.charge_power = 2000
