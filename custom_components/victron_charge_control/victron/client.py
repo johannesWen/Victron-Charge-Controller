@@ -1,4 +1,4 @@
-"""Read-only local GX session.
+"""Local GX session.
 
 Copyright Tomer (tomer-w) and contributors.
 Adapted from tomer-w/ha-victron-mqtt, custom_components/victron_mqtt/hub.py
@@ -19,11 +19,18 @@ from typing import Any
 from uuid import uuid4
 
 import paho.mqtt.client as mqtt
-from victron_mqtt import CannotConnectError, Hub
+from victron_mqtt import CannotConnectError, Hub, WritableMetric
 
-from .metrics import RUNTIME_GUARD_PATHS, Reading, Reports, Status
+from .metrics import ROLES, RUNTIME_GUARD_PATHS, SERVICES, Reading, Reports, Status
 from .trust import AuthenticationError, TrustError, mqtt_context
 
+_WRITABLE = {
+    "permanent": "system_ac_power_set_point",
+    "ram": "hub4_ac_grid_setpoint",
+    "feed_in": "system_ess_max_feed_in_power",
+    "hold": "hub4_max_discharge_power",
+    "dc_pv": "system_settings_overvoltage_feedin",
+}
 _SERIAL = "system/0/Serial"
 _FIRMWARE = "platform/0/Firmware/Installed/Version"
 # Hub leaves Paho's reconnect_delay_set minimum at its default of one second.
@@ -82,6 +89,38 @@ class GXClient:
         self._monitor: asyncio.Task | None = None
 
     @property
+    def generation(self) -> str | None:
+        """Only a synchronized pair of connections can supply evidence."""
+        if self._session and self._session.ready:
+            return self._session.generation
+        return None
+
+    def instance(self, role: str) -> str | None:
+        """Return the selected service instance for a target."""
+        if role not in _WRITABLE:
+            return None
+        return self._data.get("binding", {}).get(SERVICES[ROLES[role].service])
+
+    def request_read(self, role: str, *, since: float | None = None) -> bool:
+        """Check a bound target on the independent observer connection."""
+        instance = self.instance(role)
+        if not instance or not self.generation:
+            return False
+        return self._session.request_read(ROLES[role].path.format(instance), since)
+
+    def metric(self, role: str) -> WritableMetric | None:
+        """Resolve only allowlisted writable metrics on the bound GX."""
+        instance = self.instance(role)
+        if not instance or not self._data.get("installation_id") or not self.generation:
+            return None
+        for device in self._session.hub.devices.values():
+            if device.device_id == instance:
+                metric = device.get_metric(_WRITABLE[role])
+                if isinstance(metric, WritableMetric):
+                    return metric
+        return None
+
+    @property
     def status(self) -> Status | None:
         """Expose current capabilities of the confirmed service instances."""
         if self._session and self._session.ready:
@@ -122,8 +161,7 @@ class GXClient:
             # Test the flag on every snapshot access as well as between reads.
             while self._session.ready:
                 if self._clock() >= self._next_refresh:
-                    self._session.refresh()
-                    self._next_refresh = self._clock() + 5
+                    self._next_refresh = self._session.refresh()
                 await asyncio.sleep(0.1)
             await self._session.stop()
             await asyncio.sleep(delay)
@@ -161,9 +199,12 @@ class _Session:
         self._clock = clock
         self._data = data
         self._expected = expected
+        self.generation = uuid4().hex
+        self._last_read: dict[str, float] = {}
         self._reader = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
             client_id=f"vcc-{uuid4().hex}",
+            protocol=mqtt.MQTTv5,
             reconnect_on_failure=False,
         )
         self._subscribed = asyncio.Event()
@@ -174,7 +215,7 @@ class _Session:
         self._on_report = on_report
         self._pending: list[tuple[str, Reading]] | None = []
         self.values: dict[str, Any] = {}
-        self._hub: Hub | None = None
+        self.hub: Hub | None = None
         self._ready = False
 
     @property
@@ -187,8 +228,8 @@ class _Session:
         if (
             now - self._last_check >= _HUB_RECONNECT_DELAY
             or not self._reader.is_connected()
-            or not self._hub
-            or not self._hub.connected
+            or not self.hub
+            or not self.hub.connected
         ):
             self._ready = False
         self._last_check = now
@@ -271,7 +312,7 @@ class _Session:
         logger = logging.getLogger("victron_mqtt.hub")
         logger.addFilter(safe_record)
         try:
-            self._hub = Hub(
+            self.hub = Hub(
                 host=data["host"],
                 port=data["port"],
                 username=username,
@@ -281,10 +322,10 @@ class _Session:
                 installation_id=installation,
                 update_frequency_seconds=0,
             )
-            await self._hub.connect()
+            await self.hub.connect()
         finally:
             logger.removeFilter(safe_record)
-        await self._hub.wait_for_first_refresh()
+        await self.hub.wait_for_first_refresh()
         await self._full.wait()
         if self._failure:
             raise self._failure
@@ -308,10 +349,26 @@ class _Session:
         self._pending = None
         return GXIdentity(installation, firmware)
 
-    def refresh(self) -> None:
-        """Get fresh receipt times for unchanged readings on the reader only."""
+    def refresh(self) -> float:
+        """Verification reads also refresh their target for five seconds."""
+        now = self._clock()
+        next_refresh = now + 5
         for path in self.reports.refresh_paths(self._data.get("binding", {})):
-            self._reader.publish(f"R/{self._expected}/{path}", b"")
+            last = self._last_read.get(path)
+            if last is None or now >= last + 5:
+                self.request_read(path)
+            else:
+                next_refresh = min(next_refresh, last + 5)
+        return next_refresh
+
+    def request_read(self, path: str, since: float | None = None) -> bool:
+        if since is not None and self._last_read.get(path, since) > since:
+            return True
+        result = self._reader.publish(f"R/{self._expected}/{path}", b"")
+        if result.rc != mqtt.MQTT_ERR_SUCCESS:
+            return False
+        self._last_read[path] = self._clock()
+        return True
 
     def _suback(self, mid: int) -> None:
         if mid == self._tree_mid:
@@ -350,7 +407,11 @@ class _Session:
                 return
             if self._tree_mid is None:
                 self._expected = value
-                _, self._tree_mid = self._reader.subscribe(f"N/{installation}/#")
+                # Preserve the retain flag even for live publications to an
+                # existing subscription. MQTT 3 would strip it at the broker.
+                _, self._tree_mid = self._reader.subscribe(
+                    f"N/{installation}/#", options=mqtt.SubscribeOptions(retainAsPublished=True)
+                )
         if not error:
             self.values[path] = value
         reading = self.reports.record(path, value, received_at, error)
@@ -369,5 +430,5 @@ class _Session:
         self._reader.on_disconnect = None
         self._reader.disconnect()
         await asyncio.to_thread(self._reader.loop_stop)
-        if self._hub:
-            await self._hub.disconnect()
+        if self.hub:
+            await self.hub.disconnect()

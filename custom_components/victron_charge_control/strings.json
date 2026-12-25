@@ -4,7 +4,7 @@
       "user": {
         "title": "Victron Charge Control",
         "menu_options": {
-          "connect": "Connect directly to a local GX (read-only)",
+          "connect": "Connect directly to a local GX",
           "entities": "Control through existing Home Assistant entities"
         }
       },
@@ -40,7 +40,7 @@
       },
       "review": {
         "title": "Review GX installation",
-        "description": "Confirm **{installation_id}** running Venus OS **{firmware}** at **{host}** on port **{port}**. This connection is read-only. Control remains off.\n\n**Setup blockers** · {blockers}\n\n**ESS checks**\n\n{guards}\n\nConflicts prevent control but allow monitoring. Missing or invalid optional readings disable their respective features. Positive grid power means import. Positive battery power means charging.\n\n{capabilities}",
+        "description": "Confirm **{installation_id}** running Venus OS **{firmware}** at **{host}** on port **{port}**. Setup is read-only. Control starts Off. Use the Set GX mode action to enable Manual Idle after checking for other controllers.\n\n**Setup blockers** · {blockers}\n\n**ESS checks**\n\n{guards}\n\nConflicts prevent control but allow monitoring. Missing or invalid optional readings disable their respective features. Positive grid power means import. Positive battery power means charging.\n\n{capabilities}",
         "data": {
           "settings": "Settings service instance",
           "hub4": "RAM override service instance",
@@ -193,7 +193,28 @@
     }
   },
   "options": {
+    "abort": {
+      "stop_changed": "The controller or safety stop changed. Reopen options to review the current status."
+    },
     "step": {
+      "gx_safety": {
+        "title": "GX safety",
+        "menu_options": {
+          "gx_watchdog": "Configure the startup grace period",
+          "gx_release": "Release the GX safety stop"
+        }
+      },
+      "gx_watchdog": {
+        "title": "GX safety watchdog",
+        "description": "Choose how long to tolerate missing readings after the next startup. The first healthy sample ends the grace period. Active commands require valid data throughout.",
+        "data": {
+          "safety_startup_grace_seconds": "Startup grace period"
+        }
+      },
+      "gx_release": {
+        "title": "Release the GX safety stop?",
+        "description": "Control stopped because of {reason}.\n\n**Current blocker** · {blocker}\n\n**Pending cleanup** · {cleanup}\n\nResolve the cause and check for other controllers. Confirm to clear the stop once all checks pass. Control stays Off until you separately select a mode."
+      },
       "init": {
         "title": "Victron Charge Control — Settings",
         "description": "Update your Victron and EPEX Spot entities. Fields marked required must be configured. Optional fields can be left empty. The expected units are shown in each label.",
@@ -250,6 +271,8 @@
       }
     },
     "error": {
+      "whole_seconds": "Enter a whole number of seconds from 0 to 600.",
+      "release_blocked": "The GX checks or cleanup are incomplete. Resolve the cause and retry.",
       "entity_not_found": "Entity not found. Make sure it exists.",
       "invalid_soc_recovery_offset": "Enter a whole number from 1 to 4.",
       "invalid_soc_recovery_target_offset": "Enter a whole number from 0 to 4.",
@@ -471,7 +494,27 @@
       "message": "Enter a fixed rate or formula in ct/kWh using price, finite numbers, +, -, *, / and parentheses (up to 128 characters). Check for division by zero, or leave the field empty to use the sensor price."
     }
   },
+  "issues": {
+    "gx_conflict": {
+      "title": "Another controller may be changing the GX grid setpoint",
+      "description": "Repeated readings for GX {installation} differ from the confirmed RAM target. Victron Charge Control stopped. Check for other writers, disable competing control and verify the RAM override is inactive. After cleanup finishes, open the integration options to release the safety stop."
+    }
+  },
   "services": {
+    "set_gx_mode": {
+      "name": "Set GX mode",
+      "description": "Manual holds the permanent and RAM grid setpoints at Idle (0 W). Off stops refreshes and requests safe cleanup. A safety stop can only be cleared in integration options.",
+      "fields": {
+        "mode": {
+          "name": "Mode",
+          "description": "Choose Manual Idle or Off."
+        }
+      }
+    },
+    "gx_control_status": {
+      "name": "Get GX control status",
+      "description": "Show the mode, blockers, cleanup, warnings and latest command results. Confirmation means a matching report was observed. It cannot establish authorship, renewal or actual power."
+    },
     "set_slot_action": {
       "name": "Set Slot Action",
       "description": "Set one current or future priced interval from the charge plan. Past, missing-price and invalid intervals are rejected.",

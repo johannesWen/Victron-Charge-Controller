@@ -376,6 +376,8 @@ class GXConfigFlow(ConfigFlow):
         else:
             self._gx["binding"] = user_input
         if self._entry:
+            if self._saved.get("gx_control_initialized"):
+                self._gx["gx_control_initialized"] = True
             return self.async_update_reload_and_abort(self._entry, data=self._gx)
         self._abort_if_unique_id_configured()
         return self.async_create_entry(

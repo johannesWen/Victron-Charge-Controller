@@ -63,7 +63,7 @@ async def test_manual_password_requires_mqtt_trust(flow_hass, gx):
     assert entry.data["installation_id"] == "aabbccddeeff"
     assert entry.data["mqtt_pin"] == fingerprint(gx.mqtt_tls)
     assert entry.data["password"] == gx.password
-    assert not entry.supports_options
+    assert entry.supports_options
     duplicate = await manager.async_init(DOMAIN, context={"source": "user"})
     assert duplicate["reason"] == "single_instance_allowed"
     assert entry.state.value == "loaded"
@@ -212,7 +212,7 @@ async def rejected_plaintext_login():
 
     async def reject(reader, writer):
         received.append(await reader.read(1024))
-        writer.write(b"\x20\x02\x00\x05")  # MQTT 3.1.1 CONNACK, not authorized
+        writer.write(b"\x20\x03\x00\x87\x00")  # MQTT 5 CONNACK, not authorized
         await writer.drain()
         writer.close()
 
