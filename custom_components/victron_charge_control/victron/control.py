@@ -200,7 +200,7 @@ class Control:
         """A single out-of-order report suspends dispatch until a fresh read."""
         reading = status.readings["ram"]
         if reading.state not in ("valid", "inactive"):
-            return True
+            return False
         command = self.commands.latest.get("ram")
         if self._ram_confirmed:
             if reading.value == self._issued_ram:

@@ -595,3 +595,22 @@ async def test_identical_refresh_does_not_hide_takeover_during_verification():
     await control.flush()
     assert control.conflict and control.latched
     assert gx.writes == [("ram", 1000)] * 2
+
+
+async def test_invalid_ram_after_takeover_cannot_authorize_hold_release():
+    gx = GX()
+    control = gx.control()
+    control.select("manual", Targets(ram=1000, hold=True))
+    await control.flush()
+    for instant, value in [(1, 1000), (2, 300), (3, 300), (4, "bad")]:
+        gx.now = instant
+        gx.sample(ram=value, hold=0)
+        control.tick()
+    await control.flush()
+    assert control.conflict and "hold" in control.cleanup
+    assert ("hold", -1) not in gx.writes
+    gx.now = 5
+    gx.sample(ram=None)
+    control.tick()
+    await control.flush()
+    assert ("hold", -1) in gx.writes
