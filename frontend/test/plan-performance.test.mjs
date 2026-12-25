@@ -311,10 +311,11 @@ test('Settings sends formula text, uses the latest entity state, and preserves e
   const rejected = fire('blur');
   edit(' (price + 3) * 1.25 ');
   push({ ...card.hass.states, [buy]: { state: 'price + 7' } });
-  rejectSave(new Error('Invalid price formula'));
+  rejectSave(new Error('Invalid price formula. token=leaked-credential'));
   await rejected;
   rendered = flush();
-  assert.match(rendered, /Service call failed: Invalid price formula/);
+  assert.doesNotMatch(rendered, /leaked-credential/);
+  assert.match(rendered, /Service call failed: Could not save the price formula/);
   assert.match(rendered, /\.value= \(price \+ 3\) \* 1\.25 /);
   field('buy_price', 'Import price formula');
   await fire('blur');

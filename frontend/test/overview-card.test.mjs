@@ -922,7 +922,7 @@ for (const synchronous of [false, true]) {
     assert.equal(card._pendingThresholds.charge?.value, 9);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(card._pendingThresholds.charge, undefined);
-    assert.equal(card._lastServiceError.message, 'Threshold write failed');
+    assert.match(card.render(), /Service call failed: number\.set_value/);
     assert.deepEqual(chartCutoffs(result).filter(([type]) => type === 'charge'), [['charge', -6], ['charge', -6]]);
 
     dragToNine();
@@ -1165,4 +1165,18 @@ test('Overview explains held export and revised import targets when site load is
     assert.equal(fallback?.[1], `−${Math.abs(adjustment).toLocaleString()} W`);
     assert.ok(!rendered.includes('<dt>Site load</dt>'));
   }
+});
+
+test('History hides private details from a failed recorder request', async () => {
+  const { card, states, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'history' });
+  for (const key of ['grid_energy_cost', 'grid_energy_revenue']) {
+    states[`sensor.${prefix}_${key}`] = { state: '1', attributes: {} };
+  }
+  card.hass.callWS = async () => { throw new Error('private-history-endpoint'); };
+  card.render();
+  await new Promise(setImmediate);
+  const output = card.render();
+  assert.doesNotMatch(output, /private-history-endpoint/);
+  assert.match(output, /Unable to load cost statistics/);
 });

@@ -687,7 +687,7 @@ class VictronChargeControllerCard extends LitElement {
       await this._callService('text', 'set_value', {
         entity_id: this._eid('text', key),
         value: DECIMAL_COMMA.test(value) ? value.replace(',', '.') : value,
-      });
+      }, undefined, 'Could not save the price formula. Check the expression and try again.');
     }
     // A later edit may have started while the service call was pending.
     if (this._priceFormulaDrafts[key] === draft) {
@@ -712,19 +712,16 @@ class VictronChargeControllerCard extends LitElement {
       </label>`;
   }
 
-  _callService(domain, service, data, onFail) {
+  _callService(domain, service, data, onFail, message = `${domain}.${service}`) {
     let result;
     try {
       result = this.hass.callService(domain, service, data);
     } catch (err) {
       result = Promise.reject(err);
     }
-    return Promise.resolve(result).then(() => true).catch(err => {
-      console.error(
-        `[victron-charge-controller-card] service ${domain}.${service} failed:`,
-        err,
-      );
-      this._lastServiceError = { message: String(err?.message || err), ts: Date.now() };
+    return Promise.resolve(result).then(() => true).catch(() => {
+      // HA errors can echo service data or private connection details.
+      this._lastServiceError = { message, ts: Date.now() };
       if (onFail) onFail();
       this.requestUpdate();
       return false;
@@ -2650,13 +2647,13 @@ class VictronChargeControllerCard extends LitElement {
         };
         this.requestUpdate();
       })
-      .catch((err) => {
+      .catch(() => {
         if (this._costStatsState.key !== key) return;
         this._costStatsState = {
           status: 'error',
           key,
           points: [],
-          error: err?.message || 'Unable to load cost statistics',
+          error: 'Unable to load cost statistics.',
         };
         this.requestUpdate();
       });

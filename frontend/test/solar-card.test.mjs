@@ -824,7 +824,7 @@ test('partial failure rolls back only failed period, blocks duplicate apply, and
   assert.equal(picker.selected.size, 0);
   await instance._applyPickerAction('discharge');
   assert.equal(calls.length, 4);
-  assert.equal(instance._lastServiceError.message, 'One quarter failed');
+  assert.match(instance._renderPlanPicker(), /Service call failed: victron_charge_control\.set_slot_action/);
   instance._closePicker();
 });
 
