@@ -763,12 +763,66 @@ class VictronChargeControllerCard extends LitElement {
     });
   }
 
+  _gxReady() {
+    const status = this._gxStatus;
+    return !this._modePending && status?.connected === true && !status.migration_pending && !status.blocker
+      && !status.cleanup?.length && !status.conflicts?.length;
+  }
+
+  _canSelectMode(mode) {
+    return CONTROL_MODES.includes(this._val('select', 'control_mode')) && CONTROL_MODES.includes(mode)
+      && (mode === 'off' || (this._gxReady() && this._gxStatus.latched === false));
+  }
+
+  _confirmPreviousForce(mode) {
+    return !mode.startsWith('force_') || window.confirm(
+      `Resume ${MODE_META[mode].label}? This can start immediately, even outside the plan.`,
+    );
+  }
+
   _selectMode(mode) {
-    if (!CONTROL_MODES.includes(this._val('select', 'control_mode')) || !CONTROL_MODES.includes(mode)) return;
-    this._callService('select', 'select_option', {
+    if (!this._canSelectMode(mode)) return;
+    if (mode === this._gxStatus?.resume_mode && !this._confirmPreviousForce(mode)) return;
+    return this._runModeAction('select', 'select_option', {
       entity_id: this._eid('select', 'control_mode'),
       option: mode,
     });
+  }
+
+  _canReleaseGxStop(stopId) {
+    return this.hass.user?.is_admin && this._gxReady() && this._gxStatus.mode === 'off'
+      && this._gxStatus.latched && !!stopId && this._gxStatus.stop_id === stopId;
+  }
+
+  _releaseGxStop(stopId) {
+    if (!this._canReleaseGxStop(stopId)) return;
+    return this._runModeAction('victron_charge_control', 'release_gx_stop', { stop_id: stopId });
+  }
+
+  _canResumeGxMode(mode) {
+    return this.hass.user?.is_admin && this._gxReady() && this._gxStatus.mode === 'off'
+      && !this._gxStatus.latched && !this._gxStatus.required_unavailable?.length
+      && this._gxStatus.resume_mode === mode;
+  }
+
+  _resumeGxMode(mode) {
+    if (!this._canResumeGxMode(mode) || !this._confirmPreviousForce(mode)) return;
+    const data = { mode };
+    if (mode.startsWith('force_')) data.confirm_force = true;
+    return this._runModeAction('victron_charge_control', 'resume_gx_mode', data);
+  }
+
+  async _runModeAction(domain, service, data) {
+    this._modePending = true;
+    this._lastServiceError = null;
+    this.requestUpdate();
+    try {
+      await this._callService(domain, service, data);
+      await this._refreshGxStatus();
+    } finally {
+      this._modePending = false;
+      this.requestUpdate();
+    }
   }
 
   _pressButton(key) {
@@ -1735,13 +1789,39 @@ class VictronChargeControllerCard extends LitElement {
     return format(parseFloat(sensor?.state));
   }
 
+  _renderGxRecovery(status) {
+    if (!status || status.migration_pending) return nothing;
+    if (status.latched) {
+      return html`
+        <div class="gx-recovery">
+          ${this.hass.user?.is_admin && status.stop_id ? html`
+            <button class="mode-btn" ?disabled=${!this._canReleaseGxStop(status.stop_id)}
+              @click=${() => this._releaseGxStop(status.stop_id)}>Clear stop to Off</button>
+            Choose a mode separately after clearing the stop.
+          ` : 'Ask a Home Assistant administrator to clear the safety stop.'}
+        </div>`;
+    }
+    const resume = status.resume_mode;
+    if (!CONTROL_MODES.includes(resume) || resume === 'off' || status.mode !== 'off') return nothing;
+    return html`
+      <div class="gx-recovery">
+        <button class="mode-btn" ?disabled=${!this._canResumeGxMode(resume)}
+          @click=${() => this._resumeGxMode(resume)}>Resume previous ${MODE_META[resume].label}</button>
+        ${this.hass.user?.is_admin
+          ? 'Choosing an active mode ends this one-time offer.'
+          : 'Ask a Home Assistant administrator to resume.'}
+        ${resume === 'auto' ? 'Resume keeps your saved plan, including edits. Selecting Auto recalculates it.' : nothing}
+      </div>`;
+  }
+
   _renderModeSection(showStatus = false) {
     const mode     = this._val('select', 'control_mode');
-    const disabled = !CONTROL_MODES.includes(mode);
+    const status = this._gxStatus;
 
     return html`
       <!-- Mode & Status -->
       ${this._renderSection('Mode', 'mdi:cog', html`
+        ${this._renderGxRecovery(status)}
         <div class="mode-group">
           ${CONTROL_MODES.map(m => {
             const meta = MODE_META[m];
@@ -1749,7 +1829,7 @@ class VictronChargeControllerCard extends LitElement {
               <button
                 class="mode-btn ${mode === m ? 'active' : ''}"
                 data-mode=${m}
-                ?disabled=${disabled}
+                ?disabled=${!this._canSelectMode(m)}
                 aria-pressed=${mode === m}
                 @click=${() => this._selectMode(m)}
                 title=${meta.label}
@@ -1779,6 +1859,7 @@ class VictronChargeControllerCard extends LitElement {
 
   _renderOverviewView() {
     return html`
+      ${this._renderServiceErrorBanner()}
       ${this._renderModeSection(true)}
       ${this._renderSection('Grid Setpoint', 'mdi:transmission-tower', this._renderSetpointCalculation())}
       ${this._renderSection('Settings', 'mdi:cog', html`
@@ -3839,6 +3920,11 @@ class VictronChargeControllerCard extends LitElement {
       .control-row.relative-mode-toggle > .control-label { flex: 0; }
 
       /* ── Mode selector ─────────────────────────── */
+      .gx-recovery {
+        display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+        margin-bottom: 12px; font-size: 0.9em; color: var(--vcc-text2);
+      }
+      .gx-recovery .mode-btn { font-size: inherit; color: var(--vcc-accent); }
       .mode-group {
         display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 8px;
       }
