@@ -2832,19 +2832,13 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if self._store_load_failed:
             self.hass.async_create_task(self.async_request_refresh())
             return
-        action, setpoint, calculation, reduced, price = self._latest_dispatch = self._dispatch()
+        self._latest_dispatch = self._dispatch()
         if self.data is not None:
+            action, setpoint, calculation, reduced, price = self._latest_dispatch
             self.data = replace(
-                self.data, desired_action=action, target_setpoint=setpoint,
-                setpoint_calculation=calculation, grid_feed_in_active=reduced,
-                grid_feed_in_price_unavailable=self.grid_feed_in_control_enabled and price is None,
-                applied_max_grid_feed_in=self._reading("feed_in").value,
-                discharge_solar_only=self._discharge_solar_only,
-                discharge_blocked_by_soc=self._discharge_blocked_by_soc,
-                soc_recovery_target=self._soc_recovery_target,
-                soc_recovery_pause_reason=self._soc_recovery_pause_reason,
-                soc_recovery_paused_by_max_soc=(
-                    self._soc_recovery_target is not None and self._charge_blocked_by_soc
+                self.data,
+                **self._control_fields(
+                    action, setpoint, calculation, reduced, price is None, self._reading("feed_in").value,
                 ),
             )
             self.async_update_listeners()
@@ -3068,22 +3062,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 result.extend(slot_attributes(slot) for slot in zip(splits, splits[1:]))
             return result
 
-        scheduled = self.control_mode in (MODE_AUTO, MODE_MANUAL)
-        recovery_target = self._soc_recovery_target if scheduled else None
-        recovery_pause_reason = self._soc_recovery_pause_reason if scheduled else None
-        grid_charge_paused = self._grid_charge_paused
-        if recovery_target is not None and recovery_pause_reason is None and grid_charge_paused:
-            recovery_pause_reason = self.grid_import_limit_status
         return ChargeControlData(
-            desired_action=ACTION_IDLE if grid_charge_paused else action,
-            soc_recovery_target=recovery_target,
-            soc_recovery_pause_reason=recovery_pause_reason,
-            soc_recovery_paused_by_max_soc=recovery_target is not None and self._charge_blocked_by_soc,
-            target_setpoint=setpoint,
-            setpoint_calculation=(
-                calculation if calculation is not None
-                and all(math.isfinite(value) for value in calculation.values())
-                else None
+            **self._control_fields(
+                action, setpoint, calculation, feed_in_active, price_view.export_eur_per_kwh is None, applied_feed_in,
             ),
             charge_hours=public_slots(self._charge_hours),
             discharge_hours=public_slots(self._discharge_hours),
@@ -3100,11 +3081,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             epex_attributes=price_view.attributes,
             prices_today=price_view.prices_today,
             prices_tomorrow=price_view.prices_tomorrow,
-            grid_feed_in_active=feed_in_active,
-            grid_feed_in_price_unavailable=(
-                self.grid_feed_in_control_enabled and price_view.export_eur_per_kwh is None
-            ),
-            applied_max_grid_feed_in=applied_feed_in,
             grid_energy_cost=self.grid_energy_cost,
             grid_energy_revenue=self.grid_energy_revenue,
             grid_energy_import=self.grid_energy_import,
@@ -3115,6 +3091,33 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             last_cost_update=self._last_cost_update,
             solar_surplus_mean=self._solar_surplus_mean,
             solar_surplus_window_samples=len(self._solar_samples),
+        )
+
+    def _control_fields(
+        self, action: str, setpoint: float, calculation: dict[str, float] | None,
+        feed_in_active: bool, price_unavailable: bool, applied_feed_in: float | None,
+    ) -> dict[str, Any]:
+        """Keep protective updates and full planning snapshots consistent."""
+        scheduled = self.control_mode in (MODE_AUTO, MODE_MANUAL)
+        recovery_target = self._soc_recovery_target if scheduled else None
+        recovery_pause_reason = self._soc_recovery_pause_reason if scheduled else None
+        grid_charge_paused = self._grid_charge_paused
+        if recovery_target is not None and recovery_pause_reason is None and grid_charge_paused:
+            recovery_pause_reason = self.grid_import_limit_status
+        return dict(
+            desired_action=ACTION_IDLE if grid_charge_paused else action,
+            soc_recovery_target=recovery_target,
+            soc_recovery_pause_reason=recovery_pause_reason,
+            soc_recovery_paused_by_max_soc=recovery_target is not None and self._charge_blocked_by_soc,
+            target_setpoint=setpoint,
+            setpoint_calculation=(
+                calculation if calculation is not None
+                and all(math.isfinite(value) for value in calculation.values())
+                else None
+            ),
+            grid_feed_in_active=feed_in_active,
+            grid_feed_in_price_unavailable=self.grid_feed_in_control_enabled and price_unavailable,
+            applied_max_grid_feed_in=applied_feed_in,
             discharge_solar_only=self._discharge_solar_only,
             discharge_blocked_by_soc=self._discharge_blocked_by_soc,
         )

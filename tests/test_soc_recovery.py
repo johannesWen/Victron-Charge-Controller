@@ -1606,6 +1606,8 @@ async def test_meter_pauses_recovery_without_losing_live_target_or_charge_permis
             assert status.attributes["soc_recovery_paused_by_max_soc"] is False
             assert hass.states.get(meter).attributes["limit_status"] == reason
             assert float(hass.states.get(RAM).state) == idle
+            hass.states.async_set(SOC, "18.5" if reading == "6000" else "18.6")
+            assert hass.states.get(ACTION).attributes["soc_recovery_pause_reason"] == reason
 
         hass.states.async_set(SOC, "19")
         # Net export beyond the fallback's settling range establishes new headroom.
