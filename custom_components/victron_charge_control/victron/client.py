@@ -1,0 +1,288 @@
+"""Read-only local GX session.
+
+Copyright Tomer (tomer-w) and contributors.
+Adapted from tomer-w/ha-victron-mqtt, custom_components/victron_mqtt/hub.py
+(763a71b3e6260b3c0da63de2c004ea3f50402271, Apache-2.0). Use public Hub APIs
+with verified TLS and a second observation-only connection for raw reports.
+"""
+
+import asyncio
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+import json
+import logging
+import re
+import ssl
+from types import MappingProxyType
+from typing import Any
+from uuid import uuid4
+
+import paho.mqtt.client as mqtt
+from victron_mqtt import CannotConnectError, Hub
+
+from .trust import AuthenticationError, TrustError, mqtt_context
+
+_SERIAL = "system/0/Serial"
+_FIRMWARE = "platform/0/Firmware/Installed/Version"
+
+
+@dataclass(frozen=True)
+class GXIdentity:
+    """Identity observed during a full publish."""
+
+    installation_id: str
+    firmware: str
+
+
+class UnsupportedFirmware(Exception):
+    """The reported firmware does not support this connection method."""
+
+
+class IdentityError(Exception):
+    """The broker did not identify one matching installation."""
+
+
+class GXClient:
+    """Own both channels for one config entry."""
+
+    def __init__(
+        self,
+        data: Mapping[str, Any],
+        *,
+        on_auth_failed: Callable[[], None] | None = None,
+    ) -> None:
+        self._data = data
+        self._on_auth_failed = on_auth_failed
+        self._expected = data.get("installation_id")
+        self._session: _Session | None = None
+        self._monitor: asyncio.Task | None = None
+
+    @property
+    def snapshot(self) -> Mapping[str, Any] | None:
+        """Expose current reports only for a synchronized session."""
+        if self._session and self._session.ready:
+            return MappingProxyType(self._session.values.copy())
+        return None
+
+    async def start(self) -> GXIdentity:
+        """Validate once before starting entry-scoped supervision."""
+        try:
+            identity = await self._open()
+        except BaseException:
+            await self.stop()
+            raise
+        self._expected = identity.installation_id
+        self._monitor = asyncio.create_task(self._supervise())
+        return identity
+
+    async def _open(self) -> GXIdentity:
+        self._session = _Session(self._data, self._expected)
+        return await self._session.start()
+
+    async def _supervise(self) -> None:
+        delay = 1
+        while self._session:
+            # The public Hub API has a connection flag but no loss callback.
+            # Test the flag on every snapshot access as well as between reads.
+            while self._session.ready:
+                await asyncio.sleep(0.1)
+            await self._session.stop()
+            await asyncio.sleep(delay)
+            try:
+                await self._open()
+            except (AuthenticationError, TrustError):
+                await self._session.stop()
+                if self._on_auth_failed:
+                    self._on_auth_failed()
+                return
+            except (ConnectionError, IdentityError, UnsupportedFirmware):
+                delay = min(delay * 2, 60)
+            else:
+                delay = 1
+
+    async def stop(self) -> None:
+        """Cancel reconnects and release both clients even during setup."""
+        if self._monitor:
+            self._monitor.cancel()
+            await asyncio.gather(self._monitor, return_exceptions=True)
+            self._monitor = None
+        if self._session:
+            await self._session.stop()
+            self._session = None
+
+
+class _Session:
+    """One generation. Callbacks retain only their own generation's state."""
+
+    def __init__(self, data: Mapping[str, Any], expected: str | None) -> None:
+        self._data = data
+        self._expected = expected
+        self._reader = mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION2,
+            client_id=f"vcc-{uuid4().hex}",
+            reconnect_on_failure=False,
+        )
+        self._subscribed = asyncio.Event()
+        self._failure: Exception | None = None
+        self._tree_mid = None
+        self._full = asyncio.Event()
+        self.values: dict[str, Any] = {}
+        self._hub: Hub | None = None
+        self._ready = False
+
+    @property
+    def ready(self) -> bool:
+        if self._ready and not (self._reader.is_connected() and self._hub and self._hub.connected):
+            self._ready = False
+        return self._ready
+
+    async def start(self) -> GXIdentity:
+        """Discover the installation before connecting the Hub."""
+        try:
+            async with asyncio.timeout(20):
+                return await self._connect()
+        except AuthenticationError:
+            raise AuthenticationError("GX MQTT authentication failed") from None
+        except ssl.SSLCertVerificationError:
+            raise TrustError("GX MQTT certificate verification failed") from None
+        except (CannotConnectError, OSError):
+            raise ConnectionError("Could not reach GX") from None
+
+    async def _connect(self) -> GXIdentity:
+        data = self._data
+        reader = self._reader
+        username, password = data.get("username"), data.get("password")
+        tls = None
+        if data["security"] == "plaintext":
+            if username or password:
+                raise AuthenticationError()
+        elif data["security"] in ("pair", "password") and username and password:
+            tls = await asyncio.to_thread(mqtt_context, data.get("mqtt_pin"))
+            reader.tls_set_context(tls)
+            reader.username_pw_set(username, password)
+        else:
+            raise AuthenticationError()
+
+        loop = asyncio.get_running_loop()
+
+        def connected(client, userdata, flags, reason, properties):
+            if reason.is_failure:
+                error = AuthenticationError if reason.value in (134, 135) else ConnectionError
+                loop.call_soon_threadsafe(self._fail, error())
+            else:
+                client.subscribe(f"N/+/{_SERIAL}")
+
+        def subscribed(client, userdata, mid, reasons, properties):
+            if any(reason.is_failure for reason in reasons):
+                loop.call_soon_threadsafe(self._fail, AuthenticationError())
+            else:
+                loop.call_soon_threadsafe(self._suback, mid)
+
+        reader.on_disconnect = lambda *_: loop.call_soon_threadsafe(self._fail, ConnectionError())
+        reader.on_connect = connected
+        reader.on_subscribe = subscribed
+        reader.on_message = lambda _, __, msg: loop.call_soon_threadsafe(self._receive, msg)
+        # Paho sets the TLS handshake timeout from keepalive. Cancelling a
+        # thread await cannot cancel connect(), so join it before teardown.
+        connecting = asyncio.create_task(
+            asyncio.to_thread(reader.connect, data["host"], data["port"], keepalive=10)
+        )
+        try:
+            await asyncio.shield(connecting)
+        except asyncio.CancelledError:
+            await asyncio.gather(connecting, return_exceptions=True)
+            raise
+        reader.loop_start()
+        await self._subscribed.wait()
+        if self._failure:
+            raise self._failure
+        installation = self.values[_SERIAL]
+
+        # Hub logs the username during construction and connect. Suppress
+        # records containing our credentials only while it sets up auth.
+        def safe_record(record: logging.LogRecord) -> bool:
+            return not any(
+                secret and secret in record.getMessage()
+                for secret in (data.get("username"), data.get("password"))
+            )
+
+        logger = logging.getLogger("victron_mqtt.hub")
+        logger.addFilter(safe_record)
+        try:
+            self._hub = Hub(
+                host=data["host"],
+                port=data["port"],
+                username=username,
+                password=password,
+                use_ssl=tls is not None,
+                ssl_context=tls,
+                installation_id=installation,
+                update_frequency_seconds=0,
+            )
+            await self._hub.connect()
+        finally:
+            logger.removeFilter(safe_record)
+        await self._hub.wait_for_first_refresh()
+        await self._full.wait()
+        if self._failure:
+            raise self._failure
+        firmware = self.values.get(_FIRMWARE)
+        if not isinstance(firmware, str):
+            raise UnsupportedFirmware
+        match = re.fullmatch(r"v?(\d{1,3})\.(\d{2})(?:[.~-].*)?", firmware)
+        minimum = (3, 80) if data["security"] == "pair" else (3, 50)
+        if not match or tuple(map(int, match.groups())) < minimum:
+            raise UnsupportedFirmware
+        self._ready = True
+        if not self.ready:
+            raise ConnectionError
+        return GXIdentity(installation, firmware)
+
+    def _suback(self, mid: int) -> None:
+        if mid == self._tree_mid:
+            self._subscribed.set()
+
+    def _fail(self, error: Exception) -> None:
+        if self._failure:
+            return
+        self._failure = error
+        self._ready = False
+        self._subscribed.set()
+        self._full.set()
+
+    def _receive(self, message: mqtt.MQTTMessage) -> None:
+        if self._failure:
+            return
+        _, installation, path = message.topic.split("/", 2)
+        if message.retain and path != _SERIAL:
+            return
+        if path == "full_publish_completed":
+            self._full.set()
+            return
+        try:
+            value = json.loads(message.payload)["value"]
+        except (ValueError, KeyError, TypeError):
+            self.values.pop(path, None)
+            if path == _SERIAL:
+                self._fail(IdentityError())
+            return
+        if path == _SERIAL:
+            if not installation or value != installation or self._expected not in (None, value):
+                self._fail(IdentityError())
+                return
+            if self._tree_mid is None:
+                self._expected = value
+                _, self._tree_mid = self._reader.subscribe(f"N/{installation}/#")
+        self.values[path] = value
+
+    async def stop(self) -> None:
+        """Release both connections."""
+        self._fail(ConnectionError())
+        self._reader.on_connect = None
+        self._reader.on_subscribe = None
+        self._reader.on_message = None
+        self._reader.on_disconnect = None
+        self._reader.disconnect()
+        await asyncio.to_thread(self._reader.loop_stop)
+        if self._hub:
+            await self._hub.disconnect()

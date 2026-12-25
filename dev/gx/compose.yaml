@@ -19,4 +19,6 @@ services:
     <<: *lab
     profiles: [test]
     network_mode: none
+    volumes:
+      - ../../custom_components/victron_charge_control/victron:/lab/custom_components/victron_charge_control/victron:ro
     command: python -m pytest dev/gx/tests

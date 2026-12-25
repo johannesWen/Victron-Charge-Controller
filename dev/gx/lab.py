@@ -63,6 +63,7 @@ class Lab:
     _process: asyncio.subprocess.Process = field(init=False, repr=False)
     host: str = ""
     ssdp_port: int = 0
+    anonymous_port: int = 0
     pairing_requests: int = 0
     username: str = "simulator"
     password: str = field(default_factory=secrets.token_urlsafe, repr=False)
@@ -107,6 +108,7 @@ def _broker_config(root, lab, bind):
     subprocess.run(["mosquitto_passwd", "-U", users], check=True)
     config = root / "mosquitto.conf"
     config.write_text(
+        "per_listener_settings true\n"
         f"listener {lab.port} {bind}\n"
         "allow_anonymous false\n"
         f"password_file {users}\n"
@@ -114,6 +116,9 @@ def _broker_config(root, lab, bind):
         f"keyfile {root}/mqtt.key\n"
         "log_type all\nlog_dest stderr\nlog_timestamp false\n"
     )
+    if lab.anonymous_port:
+        with config.open("a") as stream:
+            stream.write(f"listener {lab.anonymous_port} {LOCAL}\nallow_anonymous true\n")
     return config
 
 
@@ -151,7 +156,7 @@ async def _mqtt(root, lab, bind, gx):
 
 
 @asynccontextmanager
-async def simulator(*, compose=False):
+async def simulator(*, compose=False, anonymous=False):
     """Use ephemeral loopback ports except behind Docker's loopback mappings."""
     if compose and not Path("/.dockerenv").is_file():
         raise RuntimeError("The fixed Compose listeners require Docker")
@@ -163,6 +168,10 @@ async def simulator(*, compose=False):
         with socket.socket() as sock:
             sock.bind((LOCAL, 8883 if compose else 0))
             lab = Lab(sock.getsockname()[1], mqtt_tls, https_tls, root)
+            if anonymous:
+                with socket.socket() as plain:
+                    plain.bind((LOCAL, 0))
+                    lab.anonymous_port = plain.getsockname()[1]
 
         async def pair(request):
             lab.pairing_requests += 1
