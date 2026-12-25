@@ -41,7 +41,7 @@ def _control_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
     return Store(hass, 1, key, atomic_writes=True)
 
 
-def _control_target(data) -> dict:
+def control_target(data) -> dict:
     binding = data.get("binding", {})
     return {
         "installation_id": data.get("installation_id"),
@@ -53,8 +53,8 @@ def _control_target(data) -> dict:
 async def prepare_replacement(hass: HomeAssistant, entry: ConfigEntry, new_data: dict, *, resolved: bool) -> bool:
     """Check the original GX even if unavailable. Keep its file intact on interruption."""
     original = entry.data
-    target = _control_target(original)
-    if target == _control_target(new_data):
+    target = control_target(original)
+    if target == control_target(new_data):
         return True
     coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     if coordinator:
@@ -108,7 +108,7 @@ class GXRuntime:
         )
         self._store = _control_store(hass, entry)
         binding = entry.data.get("binding", {})
-        self._target = _control_target(entry.data)
+        self._target = control_target(entry.data)
         source = entry.data.get(CONF_EPEX_SPOT_ENTITY)
         self.configured = (
             not self.migration_pending

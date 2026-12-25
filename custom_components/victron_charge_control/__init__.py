@@ -147,7 +147,9 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 data.pop(key, None)
             else:
                 data[key] = fixed
-                data[CONF_REPLAN_TARIFFS] = True
+                # A v2 fixed-rate conversion alone must not undo the first resumed plan.
+                if is_gx_entry(entry):
+                    data[CONF_REPLAN_TARIFFS] = True
     if not is_gx_entry(entry):
         data["migration_pending"] = True
     hass.config_entries.async_update_entry(entry, data=data, options=options, minor_version=3)

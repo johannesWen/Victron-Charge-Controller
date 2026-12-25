@@ -1947,7 +1947,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 data[key] = formula
             else:
                 data.pop(key, None)
-            if self.control_mode == MODE_AUTO:
+            # Changing tariffs invalidates a reviewed wizard summary, even while Off.
+            data.pop("pending_gx", None)
+            if self.control_mode == MODE_AUTO or data.get("previous_mode") == MODE_AUTO:
                 data[CONF_REPLAN_TARIFFS] = True
             self.hass.config_entries.async_update_entry(self.config_entry, data=data)
             self._set_price_sources(data)
@@ -2149,6 +2151,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         ):
             return
         if self.control_mode != MODE_AUTO:
+            if self.control_mode == MODE_OFF and entry_data.get("previous_mode") == MODE_AUTO:
+                return
             if self._tariff_save_request is None or self._tariff_save_request[0] is not entry_data:
                 self._tariff_save_request = (entry_data, None)
             return
