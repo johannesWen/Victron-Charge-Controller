@@ -49,7 +49,7 @@ ROLES = {
     "import": Role("grid/{}/Ac/Energy/Forward", "Grid import", "kWh"),
     "export": Role("grid/{}/Ac/Energy/Reverse", "Grid export", "kWh"),
 }
-RUNTIME_GUARDS = ("acquired", "scheduled")
+RUNTIME_GUARD_PATHS = (ROLES["acquired"].path, ROLES["scheduled"].path)
 SERVICES = {"settings": "settings", "hub4": "hub4", "grid": "meter"}
 
 
@@ -96,7 +96,7 @@ class Reports:
         role = next((role for role in ROLES.values() if role.path.format(parts[1]) == path), None)
         if not role:
             return None
-        if role.path in (ROLES[key].path for key in RUNTIME_GUARDS):
+        if role.path in RUNTIME_GUARD_PATHS:
             self.known_guards.add(role.path)
         if error:
             state = error

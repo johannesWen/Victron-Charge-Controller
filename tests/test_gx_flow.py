@@ -13,7 +13,7 @@ from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
 
 from custom_components.victron_charge_control.const import DOMAIN
 from dev.gx.lab import fingerprint, simulator
-from dev.gx.tests.test_protocol import eventually, traffic
+from dev.gx.tests.test_protocol import connection, eventually, traffic
 
 from .test_config_flow import flow_hass as flow_hass  # noqa: PLC0414
 
@@ -273,6 +273,7 @@ async def test_cached_ssdp_move_requires_trusted_certificate_and_installation(
         assert not listeners
 
 
+@pytest.mark.parametrize("gx", [{"reports": {"system/0/Control/ScheduledCharge": 0}}], indirect=True)
 async def test_live_ssdp_move_after_initial_cached_address_reload(flow_hass, gx):
     hass, _ = flow_hass
     hass.config.components.add("ssdp")
@@ -293,6 +294,7 @@ async def test_live_ssdp_move_after_initial_cached_address_reload(flow_hass, gx)
             listeners[0](current, ssdp.SsdpChange.UPDATE)
             await hass.async_block_till_done(wait_background_tasks=True)
             assert entry.data["host"] == "localhost"
+            assert entry.data["runtime_guards"] == ["system/0/Control/ScheduledCharge"]
             assert entry.state.value == "loaded"
             assert first.snapshot is None
             assert entry.runtime_data.snapshot is not None
@@ -605,3 +607,32 @@ async def test_new_candidate_before_submit_requires_review(flow_hass, gx):
     assert retry["errors"] == {"base": "gx_changed"}
     assert "Choose a meter instance" in retry["description_placeholders"]["blockers"]
     assert not hass.config_entries.async_entries(DOMAIN)
+
+
+@pytest.mark.parametrize("gx", [{"reports": {
+    "settings/0/Settings/CGwacs/Hub4Mode": 1,
+    "settings/0/Settings/CGwacs/BatteryLife/State": 8,
+    **{f"settings/0/Settings/CGwacs/BatteryLife/Schedule/Charge/{i}/Day": -1 for i in range(5)},
+}}], indirect=True)
+async def test_runtime_guard_discovered_after_setup_stays_required_across_reload(flow_hass, gx):
+    hass, _ = flow_hass
+    entry = gx_entry(gx, binding={"settings": "0", "hub4": "0"})
+    await hass.config_entries.async_add(entry)
+    first = entry.runtime_data
+    path = "system/0/DynamicEss/ChargeControlAcquired"
+    try:
+        assert first.status.guards.clear
+        async with connection(gx, "late-guard") as publisher:
+            publisher.publish(f"N/aabbccddeeff/{path}", '{"value":0}')
+            await eventually(lambda: first.status.readings["acquired"].value == 0)
+        assert first.status.guards.clear
+        await hass.config_entries.async_reload(entry.entry_id)
+        assert entry.runtime_data is not first
+        status = entry.runtime_data.status
+        assert not status.guards.clear
+        assert status.readings["acquired"].state == "unavailable"
+        assert status.readings["scheduled"].state == "missing"
+        assert entry.data["runtime_guards"] == [path]
+        assert not any(topic.startswith("W/") for _, topic in traffic(gx))
+    finally:
+        assert await hass.config_entries.async_unload(entry.entry_id)

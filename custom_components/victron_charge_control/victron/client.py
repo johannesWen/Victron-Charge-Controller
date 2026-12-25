@@ -21,7 +21,7 @@ from uuid import uuid4
 import paho.mqtt.client as mqtt
 from victron_mqtt import CannotConnectError, Hub
 
-from .metrics import ROLES, RUNTIME_GUARDS, Reading, Reports, Status, bound_paths
+from .metrics import RUNTIME_GUARD_PATHS, Reading, Reports, Status, bound_paths
 from .trust import AuthenticationError, TrustError, mqtt_context
 
 _SERIAL = "system/0/Serial"
@@ -257,8 +257,8 @@ class _Session:
         installation = self.values[_SERIAL]
         # Neither runtime guard is in the Hub topic catalogue. Ask after the
         # reader SUBACK, before the Hub initiates the full publish.
-        for key in RUNTIME_GUARDS:
-            reader.publish(f"R/{installation}/{ROLES[key].path}", b"")
+        for path in RUNTIME_GUARD_PATHS:
+            reader.publish(f"R/{installation}/{path}", b"")
 
         # Hub logs the username during construction and connect. Suppress
         # records containing our credentials only while it sets up auth.
