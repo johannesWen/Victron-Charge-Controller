@@ -198,10 +198,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if config_entry_count == 1:
         await async_setup_services(hass)
 
-    # Register the bundled card (idempotent: skips if already registered,
-    # e.g. by ``async_setup`` for YAML setups or a previous config entry).
-    await _async_register_card(hass)
-
     _LOGGER.info("Victron Charge Control loaded")
     return True
 
