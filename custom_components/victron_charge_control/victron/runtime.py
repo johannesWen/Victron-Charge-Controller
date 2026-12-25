@@ -150,6 +150,8 @@ class GXRuntime:
         self._ready = False
         self._next_update = 0.0
         self._generation: str | None = None
+        self._pending_reports = False
+        self._next_publish = 0.0
         self.control: Control | None = None
         self._stopping = False
         self._cancel_timer = None
@@ -200,6 +202,7 @@ class GXRuntime:
             self.last_communication = datetime.now(UTC) - timedelta(seconds=monotonic() - reading.received_at)
         if self.coordinator:
             self.coordinator.gx_report(path, reading)
+            self._pending_reports = True
         elif not self._ready and self.configured and path in (ROLES["soc"].path, self._minimum_path):
             if generation := self._client.generation:
                 self._startup_soc.append((generation, path, reading))
@@ -287,8 +290,11 @@ class GXRuntime:
             if (now := monotonic()) >= self._next_update:
                 self._next_update = now + RAM_REFRESH_SECONDS
                 self.coordinator.gx_tick()
-            elif generation != self._generation:
-                # A dropped channel invalidates the mirrors even while Off.
+                self._pending_reports = False
+            elif generation != self._generation or (self._pending_reports and now >= self._next_publish):
+                # Coalesce report bursts while Off, but publish channel loss immediately.
+                self._next_publish = now + 1
+                self._pending_reports = False
                 self.coordinator.async_update_listeners()
             self._generation = generation
         self.control.tick()

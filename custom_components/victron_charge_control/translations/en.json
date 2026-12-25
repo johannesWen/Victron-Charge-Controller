@@ -280,6 +280,9 @@
       "observed_discharge_hold": {
         "name": "Observed discharge hold"
       },
+      "last_gx_communication": {
+        "name": "Last GX communication"
+      },
       "desired_action": {
         "name": "Desired Action"
       },

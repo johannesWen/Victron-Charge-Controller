@@ -51,6 +51,7 @@ async def async_setup_entry(
     async_add_entities(
         [
             *(GXObservationSensor(coordinator, entry, role) for role in _GX_SENSORS),
+            LastGXCommunicationSensor(coordinator, entry),
             DesiredActionSensor(coordinator, entry),
             TargetSetpointSensor(coordinator, entry),
             CurrentPriceSensor(coordinator, entry),
@@ -140,6 +141,26 @@ class GXObservationSensor(VictronCCBaseSensor):
         if self._role in ("ram", "permanent", "hold", "feed_in"):
             return {"observation_state": self._reading.state}
         return None
+
+
+class LastGXCommunicationSensor(VictronCCBaseSensor):
+    """Keep the last successful report visible through connection loss."""
+
+    _attr_translation_key = "last_gx_communication"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: VictronChargeControlCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator, entry)
+        self._attr_unique_id = f"{entry.entry_id}_last_gx_communication"
+
+    @property
+    def available(self) -> bool:
+        return self.native_value is not None
+
+    @property
+    def native_value(self) -> datetime | None:
+        return self.coordinator.config_entry.runtime_data.last_communication
 
 
 class SolarForecastBaseSensor(CoordinatorEntity[SolcastForecastCoordinator], SensorEntity):

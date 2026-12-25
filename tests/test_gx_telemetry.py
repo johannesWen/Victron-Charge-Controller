@@ -1,5 +1,8 @@
 """Read-only GX observations exposed through Home Assistant."""
 
+import asyncio
+from datetime import UTC, datetime
+
 import pytest
 from homeassistant.helpers import entity_registry as er
 
@@ -99,3 +102,24 @@ async def test_optional_gx_diagnostics_are_disabled_by_default(gx, controller_ha
         assert registry.async_get(entity).disabled_by == er.RegistryEntryDisabler.INTEGRATION
         assert registry.async_get(entity).entity_category == "diagnostic"
         assert hass.states.get(entity) is None
+
+
+async def test_last_successful_contact_is_retained_during_outage(gx, controller_hass):
+    hass = controller_hass
+    before = datetime.now(UTC).replace(microsecond=0)
+    await load_controller(hass, gx)
+    entity = SENSOR + "last_gx_communication"
+    initial = hass.states.get(entity)
+    assert initial.attributes["device_class"] == "timestamp"
+    assert before <= datetime.fromisoformat(initial.state) <= datetime.now(UTC)
+    # Home Assistant renders timestamps to whole seconds.
+    await eventually(lambda: datetime.now(UTC).replace(microsecond=0) > datetime.fromisoformat(initial.state))
+    for watts in (122, 123, 124):
+        await gx.control(battery=watts)
+        async with asyncio.timeout(2):
+            await eventually(lambda: hass.states.is_state(SENSOR + "battery_power", str(watts)))
+    final = hass.states.get(entity).state
+    assert datetime.fromisoformat(final) > datetime.fromisoformat(initial.state)
+    await gx.control(mqtt_outage=True)
+    await eventually(lambda: hass.states.is_state(SENSOR + "battery_soc", "unavailable"))
+    assert hass.states.is_state(entity, final)
