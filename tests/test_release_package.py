@@ -266,3 +266,49 @@ def test_untracked_license_cannot_substitute_checkout_files(tmp_path: Path) -> N
 
     with pytest.raises(ReleasePackageError, match="LICENSE"):
         package_module.package_release(tmp_path, tmp_path / "release.zip", "v2.0.2")
+
+
+def _package_candidate(tmp_path: Path) -> Path:
+    _create_integration(tmp_path, version="3.0.0")
+    _commit_checkout(tmp_path)
+    archive = tmp_path / "download.zip"
+    package_module.package_release(tmp_path, archive, "v3.0.0-rc.0")
+    return archive
+
+
+def test_verify_download_checks_exact_tag_and_commit_without_replacing_zip(tmp_path: Path) -> None:
+    """A different candidate or a new commit with identical files must fail."""
+    archive = _package_candidate(tmp_path)
+    with ZipFile(archive, "a") as download:
+        download.comment = b"original download"
+    original = archive.read_bytes()
+    command = [
+        sys.executable, SCRIPT_PATH, "--repository-root", tmp_path, "--archive", archive,
+        "--verify-only", "--tag",
+    ]
+    subprocess.run([*command, "v3.0.0-rc.0"], check=True)
+    assert archive.read_bytes() == original
+    wrong_tag = subprocess.run([*command, "v3.0.0-rc.1"], capture_output=True, text=True)
+    assert wrong_tag.returncode and "build.json" in wrong_tag.stderr
+    subprocess.run(
+        ["git", "-c", "user.name=Build", "-c", "user.email=build@example.org",
+         "commit", "--allow-empty", "-m", "New checkout"],
+        cwd=tmp_path, check=True,
+    )
+    wrong_commit = subprocess.run([*command, "v3.0.0-rc.0"], capture_output=True, text=True)
+    assert wrong_commit.returncode and "build.json" in wrong_commit.stderr
+    assert archive.read_bytes() == original
+
+
+def test_rehearsal_rejects_another_candidate_before_install(tmp_path: Path) -> None:
+    """The upgrade rehearsal verifies the supplied ZIP against the release checkout."""
+    archive = _package_candidate(tmp_path)
+    original = archive.read_bytes()
+    result = subprocess.run(
+        [sys.executable, "-m", "dev.gx.rehearse_upgrade", "--repository-root", tmp_path,
+         "--archive", archive, "--tag", "v3.0.0-rc.1"],
+        cwd=ROOT, capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode and "build.json" in result.stderr
+    assert "seed" not in result.stdout
+    assert archive.read_bytes() == original

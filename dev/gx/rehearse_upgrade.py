@@ -6,9 +6,12 @@ and no source checkout on its module search path. No user config directory
 or external GX address is accepted.
 """
 
+import argparse
 import asyncio
+import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -29,6 +32,7 @@ METERS = {"grid_consumption_entity": "sensor.import_kwh", "grid_feed_in_energy_e
 PRICES = {"epex_spot_entity": "sensor.epex_spot"}
 IMPORT = f"sensor.{DOMAIN}_grid_energy_import"
 V2 = {"seed", "select_off", "backup", "rollback"}
+RELEASE_VERSION = "3.0.0"
 
 
 def meters(hass, imported, exported):
@@ -203,6 +207,27 @@ async def rehearse_v2(hass, step, slot):
             await hass.services.async_call("backup", "create", blocking=True)
 
 
+async def verify_build(hass, entry):
+    """Check HA's diagnostic identity and fetch the registered card on loopback."""
+    import aiohttp
+    from homeassistant.components.frontend import DATA_EXTRA_MODULE_URL
+    from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
+
+    report = await async_get_config_entry_diagnostics(hass, entry)
+    build = report["build"]
+    expected = json.loads(await hass.async_add_executor_job((COMPONENT / "build.json").read_bytes))
+    assert build["version"] == RELEASE_VERSION
+    assert (build["tag"], build["commit"]) == (expected["tag"], expected["commit"]), build
+    name = "victron-charge-controller-card.js"
+    card = await hass.async_add_executor_job((COMPONENT / "static" / name).read_bytes)
+    url = f"/api/{DOMAIN}/{name}?v={hashlib.sha256(card).hexdigest()[:12]}"
+    assert url in hass.data[DATA_EXTRA_MODULE_URL].urls, url
+    async with aiohttp.ClientSession(raise_for_status=True) as session:
+        async with session.get(f"http://127.0.0.1:{hass.http.server_port}{url}", allow_redirects=False) as response:
+            assert await response.read() == card
+    print(f"Verified HA diagnostics {build} and card {url}", flush=True)
+
+
 async def rehearse_gx(hass, step):
     if step != "restore":
         await setup_gx(hass, step, SimpleNamespace(**json.load(sys.stdin)))
@@ -213,6 +238,8 @@ async def rehearse_gx(hass, step):
     else:
         assert entry.data["installation_id"] == "aabbccddeeff"
         assert not entry.data.get("migration_pending")
+    if step in ("install", "migrate"):
+        await verify_build(hass, entry)
     if step != "install":
         await verify_snapshot(hass, step)
     if step == "restore":
@@ -229,12 +256,11 @@ async def boot(step):
 
     config = Path.cwd()
     manifest = json.loads((COMPONENT / "manifest.json").read_text())
-    assert manifest["version"] == ("2.5.0" if step in V2 else "3.0.0")
+    assert manifest["version"] == ("2.5.0" if step in V2 else RELEASE_VERSION)
     hass = HomeAssistant(str(config))
     hass.config.skip_pip = True
-    if step in V2:
-        # Stock v2 registers the same route twice if the frontend URL manager is missing.
-        hass.data[DATA_EXTRA_MODULE_URL] = UrlManager(lambda *_: None, [])
+    # Capture registered URLs on headless HA and avoid duplicate routes on stock v2.
+    hass.data[DATA_EXTRA_MODULE_URL] = UrlManager(lambda *_: None, [])
     loader.async_setup(hass)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -295,7 +321,25 @@ async def launch(config, step, gx=None):
     assert process.returncode == 0, step
 
 
-async def main():
+def release_archives(root, args):
+    """Prepare local ZIPs or verify a private copy of the exact download before any boot."""
+    tags = (args.tag,) if args.archive else (f"v{RELEASE_VERSION}-rc.0", f"v{RELEASE_VERSION}")
+    archives = {}
+    for tag in tags:
+        archive = root / f"{tag}.zip"
+        command = [
+            sys.executable, ".github/scripts/package_release.py", "--tag", tag,
+            "--archive", str(archive), "--repository-root", str(args.repository_root),
+        ]
+        if args.archive:
+            shutil.copyfile(args.archive, archive)
+            command.append("--verify-only")
+        subprocess.run(command, check=True, cwd=ROOT)
+        archives[tag] = archive
+    return archives
+
+
+async def main(args):
     from homeassistant.backup_restore import restore_backup
     from dev.gx.lab import simulator
     from dev.gx.tests.test_protocol import traffic
@@ -303,6 +347,7 @@ async def main():
 
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
+        archives = release_archives(root, args)
         tomorrow = (datetime.now(UTC) + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
         (root / "tomorrow").write_text(tomorrow.isoformat())
         for directory in ("dev", "tests"):
@@ -322,11 +367,7 @@ async def main():
         await launch(config, "select_off")
         # A backup taken before a clean v2 restart may still restore Force Charge.
         await launch(config, "backup")
-        for tag in ("v3.0.0-rc.0", "v3.0.0"):
-            archive = root / f"{tag}.zip"
-            subprocess.run([
-                sys.executable, ".github/scripts/package_release.py", "--tag", tag, "--archive", str(archive),
-            ], check=True, cwd=ROOT)
+        for tag, archive in archives.items():
             clean = root / tag
             clean.mkdir()
             (clean / "configuration.yaml").write_text("{}")
@@ -349,4 +390,13 @@ async def main():
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Rehearsal requires Python assertions")
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive", type=Path, help="Rehearse just this existing ZIP")
+    parser.add_argument("--tag", help="Exact expected release tag for --archive")
+    parser.add_argument("--repository-root", type=Path, default=ROOT, help="Checkout of the release commit")
+    args = parser.parse_args()
+    if (args.archive is None) != (args.tag is None):
+        parser.error("--archive and --tag must be supplied together")
+    if args.tag is not None and not re.fullmatch(rf"v{re.escape(RELEASE_VERSION)}(?:-rc\.[0-9]+)?", args.tag):
+        parser.error(f"Expected v{RELEASE_VERSION} or a v{RELEASE_VERSION}-rc.N tag")
+    asyncio.run(main(args))
