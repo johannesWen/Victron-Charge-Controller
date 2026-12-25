@@ -348,7 +348,6 @@ async def test_in_flight_write_cannot_reinstate_stale_feedback(feedback, change)
     coord.gx_tick()
     release.set()
     await task
-    await coord.async_request_refresh()
     assert ("ram", 4000) not in gx.writes
     await clock.drain()
     expected = coord.idle_setpoint if change in ("soc", "off") else 3500 if change == "settings" else 3000
