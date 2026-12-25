@@ -227,8 +227,5 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
             setattr(
                 self.coordinator,
                 self.entity_description.coordinator_attr,
-                last_state.state == "on" and (
-                    self.entity_description.key != "disable_discharge"
-                    or self.coordinator.hold_configured
-                ),
+                last_state.state == "on",
             )

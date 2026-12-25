@@ -773,7 +773,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     @battery_power_control_enabled.setter
     def battery_power_control_enabled(self, enabled: bool) -> None:
-        enabled = enabled and self.battery_power_configured
         if enabled != self._battery_power_control_enabled:
             self._battery_power_control_enabled = enabled
             self._reset_battery_feedback()

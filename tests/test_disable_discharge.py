@@ -215,9 +215,12 @@ async def test_hold_persistence_rechecks_ownership_before_writing(hold, during):
 async def test_switch_restore_and_unavailable_override(hold):
     coord, switch, gx, _, _ = hold
     assert not switch.is_on and switch.available
+    gx.generation = None
     switch.async_get_last_state = AsyncMock(return_value=MockState("on"))
     with patch.object(CoordinatorEntity, "async_added_to_hass", AsyncMock()):
         await switch.async_added_to_hass()
+    assert switch.is_on and not writes(gx)
+    gx.generation = "ready"
     await coord.async_request_refresh()
     assert switch.is_on and writes(gx) == [0]
     gx.generation = None

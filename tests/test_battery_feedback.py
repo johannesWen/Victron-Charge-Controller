@@ -362,11 +362,14 @@ async def test_in_flight_write_cannot_reinstate_stale_feedback(feedback, change)
 async def test_switch_restore_does_not_restore_feedback_and_disable_survives_outage(feedback):
     coord, switch, _, report, _, _ = feedback
     assert not switch.is_on
+    gx = coord.config_entry.runtime_data
+    gx.generation = None
     with (
         patch.object(CoordinatorEntity, "async_added_to_hass", new=AsyncMock()),
         patch.object(switch, "async_get_last_state", return_value=MockState("on")),
     ):
         await switch.async_added_to_hass()
+    gx.generation = "ready"
     assert switch.is_on
     await coord.async_request_refresh()
     assert coord.data.target_setpoint == 3000
