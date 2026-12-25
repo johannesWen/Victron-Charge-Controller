@@ -88,6 +88,9 @@ class GXClient:
         self._expected = data.get("installation_id")
         self._session: _Session | None = None
         self._monitor: asyncio.Task | None = None
+        self.identity: GXIdentity | None = None
+        self.counters = {"connections": 0, "disconnects": 0, "failed_connections": 0}
+        self.last_error: str | None = None
 
     @property
     def generation(self) -> str | None:
@@ -160,6 +163,8 @@ class GXClient:
             self._data, self._expected, self._clock, self._known_guards.copy(), self._on_report
         )
         identity = await self._session.start()
+        self.identity = identity
+        self.counters["connections"] += 1
         self._known_guards = self._session.reports.known_guards
         self._next_refresh = self._clock() + 5
         return identity
@@ -173,16 +178,27 @@ class GXClient:
                 if self._clock() >= self._next_refresh:
                     self._next_refresh = self._session.refresh()
                 await asyncio.sleep(0.1)
+            if self.counters["connections"] > self.counters["disconnects"]:
+                self.counters["disconnects"] += 1
+                channels = self.channels
+                self.last_error = next(
+                    (f"{key}_disconnected" for key, up in channels.items() if not up),
+                    "lost_synchronization",
+                )
             await self._session.stop()
             await asyncio.sleep(delay)
             try:
                 await self._open()
             except (AuthenticationError, TrustError):
+                self.counters["failed_connections"] += 1
+                self.last_error = "authentication_or_trust"
                 await self._session.stop()
                 if self._on_auth_failed:
                     self._on_auth_failed()
                 return
             except (ConnectionError, IdentityError, UnsupportedFirmware):
+                self.counters["failed_connections"] += 1
+                self.last_error = "reconnect_failed"
                 delay = min(delay * 2, 60)
             else:
                 delay = 1

@@ -134,6 +134,7 @@ class GXRuntime:
             entry.data, on_report=self._report, on_auth_failed=lambda: entry.async_start_reauth(hass)
         )
         self.last_communication: datetime | None = None
+        self._reports = self._invalid_reports = 0
         self._store = _control_store(hass, entry)
         binding = entry.data.get("binding", {})
         self._target = control_target(entry.data)
@@ -156,6 +157,18 @@ class GXRuntime:
     @property
     def status(self):
         return self._client.status
+
+    @property
+    def identity(self):
+        return self._client.identity
+
+    @property
+    def last_error(self) -> str | None:
+        return self._client.last_error
+
+    @property
+    def counters(self) -> dict[str, int]:
+        return {**self._client.counters, "reports": self._reports, "invalid_reports": self._invalid_reports}
 
     @property
     def channels(self) -> dict[str, bool]:
@@ -195,8 +208,11 @@ class GXRuntime:
         return target == self._target and await self.control.adopt_hold()
 
     def _report(self, path: str, reading: Reading) -> None:
+        self._reports += 1
         if reading.state in ("valid", "inactive"):
             self.last_communication = datetime.now(UTC) - timedelta(seconds=monotonic() - reading.received_at)
+        else:
+            self._invalid_reports += 1
         if self.coordinator:
             self.coordinator.gx_report(path, reading)
         elif not self._ready and self.configured and path in (ROLES["soc"].path, self._minimum_path):
