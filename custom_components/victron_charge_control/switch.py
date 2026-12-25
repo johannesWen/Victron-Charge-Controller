@@ -134,32 +134,43 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
     @property
     def available(self) -> bool:
         if self.entity_description.key == "grid_import_limit_enabled":
-            return self.coordinator.grid_power_entity is not None or self.is_on
+            return self.coordinator.grid_power_configured or self.is_on
         if self.entity_description.key == "battery_power_control_enabled":
-            return self.coordinator.battery_power_entity is not None or self.is_on
+            return self.coordinator.battery_power_configured or self.is_on
         if self.entity_description.key == "disable_discharge":
             # Keep turn_off usable even when the actuator or another control fails.
-            return self.coordinator.max_discharge_power_entity is not None or self.is_on
+            return self.coordinator.hold_configured or self.is_on
         if self.entity_description.key == "grid_consumer_enabled":
             return self.coordinator.grid_consumer_entity is not None
         return super().available
+
+    def _grid_source(self) -> dict[str, Any]:
+        entity = self.coordinator.grid_power_entity
+        return {
+            "grid_source_entity": entity,
+            "grid_source_type": "ha" if entity else "gx" if self.coordinator.grid_power_configured else None,
+            "grid_source_configured": self.coordinator.grid_power_configured,
+            "grid_source_available": self.coordinator.grid_power is not None,
+            "grid_power_w": self.coordinator.grid_power,
+        }
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
         if self.entity_description.key == "grid_import_limit_enabled":
             return {
-                "grid_source_entity": self.coordinator.grid_power_entity,
-                "grid_power_w": self.coordinator.grid_power,
+                **self._grid_source(),
                 "estimated_charge_w": self.coordinator.estimated_charge_w,
                 "estimated_site_load_range_w": self.coordinator.estimated_site_load_range_w,
                 "limit_status": self.coordinator.grid_import_limit_status,
             }
         if self.entity_description.key == "battery_power_control_enabled":
             return {
-                "source_entity": self.coordinator.battery_power_entity,
+                "source_entity": None,
+                "source_type": "gx",
+                "source_configured": self.coordinator.battery_power_configured,
+                "source_available": self.coordinator.battery_power is not None,
                 "power_w": self.coordinator.battery_power,
-                "grid_source_entity": self.coordinator.grid_power_entity,
-                "grid_power_w": self.coordinator.grid_power,
+                **self._grid_source(),
                 "feedback_source": self.coordinator.feedback_source,
                 "feedback_status": self.coordinator.battery_feedback_status,
             }
@@ -173,20 +184,20 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable."""
-        if self.entity_description.key == "grid_import_limit_enabled" and not self.coordinator.grid_power_entity:
-            raise ServiceValidationError("Configure a Grid Power sensor first")
+        if self.entity_description.key == "grid_import_limit_enabled" and not self.coordinator.grid_power_configured:
+            raise ServiceValidationError("Select a grid power source first")
         if (
             self.entity_description.key == "battery_power_control_enabled"
-            and self.coordinator.battery_power_entity is None
+            and not self.coordinator.battery_power_configured
         ):
-            raise ServiceValidationError("Configure a Battery Power sensor first")
+            raise ServiceValidationError("GX battery power is unavailable")
         if self.entity_description.key == "grid_consumer_enabled" and not self.available:
             raise ServiceValidationError("Configure a Grid Consumer power sensor first")
         if (
             self.entity_description.key == "disable_discharge"
-            and not self.coordinator.max_discharge_power_entity
+            and not self.coordinator.hold_configured
         ):
-            raise ServiceValidationError("Configure a Max discharge power number entity first")
+            raise ServiceValidationError("GX discharge hold is unavailable")
         await self._async_set_enabled(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
@@ -218,6 +229,6 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
                 self.entity_description.coordinator_attr,
                 last_state.state == "on" and (
                     self.entity_description.key != "disable_discharge"
-                    or self.coordinator.max_discharge_power_entity is not None
+                    or self.coordinator.hold_configured
                 ),
             )
