@@ -1,3 +1,4 @@
+import { WebSocketPoller } from '../src/websocket-poller.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -15,7 +16,7 @@ function card({ now = '2026-10-15T00:15:00+02:00', templates = [] } = {}) {
     return rendered;
   };
   const context = vm.createContext({
-    ...forecast, live: value => value, html: render, svg: render, css: template, nothing: '',
+    ...forecast, WebSocketPoller, live: value => value, html: render, svg: render, css: template, nothing: '',
     LitElement: class { requestUpdate() {} disconnectedCallback() {} },
     document: { addEventListener() {}, removeEventListener() {} }, window: { addEventListener() {}, removeEventListener() {} },
     setTimeout, clearTimeout,
