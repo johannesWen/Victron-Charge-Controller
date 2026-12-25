@@ -1,6 +1,7 @@
 """Read-only GX connection coverage through Home Assistant."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from pathlib import Path
 from shutil import which
 from types import MappingProxyType
@@ -27,9 +28,18 @@ from .test_config_flow import flow_hass as flow_hass  # noqa: PLC0414
 @pytest.fixture
 async def controller_hass(tmp_path, unused_tcp_port):
     """Load real HA services and platforms with no Victron entities or devices."""
-    (tmp_path / "custom_components").symlink_to(
-        Path(__file__).resolve().parents[1] / "custom_components", target_is_directory=True
-    )
+    async with controller_instance(tmp_path, unused_tcp_port) as hass:
+        yield hass
+
+
+@asynccontextmanager
+async def controller_instance(tmp_path, unused_tcp_port):
+    """Start a fresh HA instance, retaining the config directory across restarts."""
+    components = tmp_path / "custom_components"
+    if not components.exists():
+        components.symlink_to(
+            Path(__file__).resolve().parents[1] / "custom_components", target_is_directory=True
+        )
     hass = HomeAssistant(str(tmp_path))
     hass.config.skip_pip = True
     loader.async_setup(hass)
