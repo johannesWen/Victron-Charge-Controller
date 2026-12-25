@@ -77,6 +77,8 @@ async def test_upgrade_restores_off_and_keeps_repair_across_cancel_and_restart(c
         manager.async_abort(form["flow_id"])
         assert await hass.config_entries.async_reload(entry.entry_id)
     assert await hass.config_entries.async_unload(entry.entry_id)
+    unavailable = await manager.async_init(DOMAIN, context={"issue_id": repair.issue_id})
+    assert unavailable["reason"] == "unavailable"
     assert not any(path.startswith("W/") for _, path in traffic(gx))
 
 
@@ -157,6 +159,36 @@ async def review_old_override(hass, gx, *, choices=None):
     manager = repairs_flow_manager(hass)
     form = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
     return entry, plan, legacy, manager, form
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_old_review_cannot_clear_a_different_restored_override(controller_hass, gx, writes):
+    hass = controller_hass
+    entry, plan, legacy, manager, form = await review_old_override(hass, gx)
+    assert form["description_placeholders"]["entity"] == legacy
+    # Firmware can change after the wizard inspected the GX.
+    resolution = {"resolved": True}
+    await gx.control(firmware="v3.49")
+    retry = await manager.async_configure(form["flow_id"], resolution)
+    assert retry["errors"] == {"base": "verification_failed"}
+    assert (await plan.async_load())["discharge_release_entity"] == legacy
+    await gx.control(firmware="v3.85")
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    retry = await manager.async_configure(form["flow_id"], resolution)
+    assert retry["errors"] == {"base": "verification_failed"}
+    assert (await plan.async_load())["discharge_release_entity"] == legacy
+
+    # A backup restored while the form was open refers to a different actuator.
+    replacement = "number.other_old_override"
+    await plan.async_save({"discharge_release_entity": replacement})
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    retry = await manager.async_configure(form["flow_id"], resolution)
+    assert retry["errors"] == {"base": "verification_failed"}
+    assert (await plan.async_load())["discharge_release_entity"] == replacement
+    assert entry.data["migration_pending"]
+    assert hass.states.is_state(MODE, "off")
+    assert writes == []
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
@@ -269,6 +301,28 @@ async def test_resume_cannot_override_a_new_choice(controller_hass, gx):
     result = await manager.async_configure(form["flow_id"], {"confirm": True})
     assert result["type"] == "abort"
     assert (await status(hass))["mode"] == "off"
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_resume_rechecks_entry_and_soc_when_submitted(controller_hass, gx, writes):
+    hass = controller_hass
+    entry = await upgrade(hass, gx)
+    await bind(hass, gx, entry)
+    manager = repairs_flow_manager(hass)
+    context = {"issue_id": f"gx_resume_{entry.entry_id}"}
+    for fault in ("reload", "missing_soc"):
+        form = await manager.async_init(DOMAIN, context=context)
+        assert form["description_placeholders"]["mode"] == "auto"
+        if fault == "reload":
+            assert await hass.config_entries.async_reload(entry.entry_id)
+        else:
+            await gx.control(lost_soc=True)
+            await eventually(lambda: hass.states.is_state("sensor.victron_charge_control_battery_soc", "unavailable"))
+        result = await manager.async_configure(form["flow_id"], {"resume": True})
+        assert result["reason"] == "unavailable"
+        assert hass.states.is_state(MODE, "off")
+        assert (await status(hass))["resume_mode"] == "auto"
+        assert writes == []
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
