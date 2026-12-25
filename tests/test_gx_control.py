@@ -672,3 +672,35 @@ async def test_watchdog_stop_during_deviation_retains_takeover_check_and_origina
     assert resumed.conflict and "soc" in resumed.reason
     assert resumed.previous_mode == "manual" and not resumed.release()
     assert gx.writes == [("ram", 1000)]
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_off_retries_unverified_permanent_idle_even_before_first_ram(restart):
+    gx = GX()
+    gx.sample(permanent=50)
+    control = gx.control()
+    control.select("manual")
+    await control.flush()
+    gx.now = 2
+    control.tick()
+    control.select("off")
+    await control.flush()
+    assert control.cleanup == ("permanent",)
+    assert gx.writes == [("permanent", 0)]
+    if restart:
+        control = gx.control()
+        control.tick()
+        assert control.cleanup == ("permanent",)
+    gx.now = 63
+    gx.sample(hub_mode=1, battery_life=2, dess_mode=0, dess_active=0, soc=60,
+              slot_0=-1, slot_1=-1, slot_2=-1, slot_3=-1, slot_4=-1,
+              permanent=50, ram=None, feed_in=-1)
+    control.tick()
+    assert gx.writes == [("permanent", 0)] * 2
+    for instant in [63.1, 63.6, 64]:
+        gx.now = instant
+        gx.sample(permanent=0)
+        control.tick()
+    await control.flush()
+    assert not control.cleanup and gx.saved == {}
+    assert gx.writes == [("permanent", 0)] * 2

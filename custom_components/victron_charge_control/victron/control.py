@@ -50,6 +50,7 @@ class Control:
         self._issued_ram: int | None = None
         self._ram_confirmed = False
         self._hold = self._issued_hold = self._releasing = False
+        self._permanent = False
         self._flash_after = 0.0
         self._failed_ram = 0
         self._last_failure = None
@@ -83,6 +84,7 @@ class Control:
                     and state["previous_mode"] in CONTROL_MODES
                 )
                 and (state["ram"] is None or type(state["ram"]) is int)
+                and type(state["permanent"]) is bool
                 and type(state["recheck_ram"]) is bool
                 and (not state["recheck_ram"] or state["ram"] is not None and not state["conflict"])
                 and type(state["conflict"]) is bool and type(state["hold"]) is bool
@@ -92,6 +94,10 @@ class Control:
                 self.conflict = state["conflict"]
                 self._ram = self._issued_ram = state["ram"]
                 self._hold = self._issued_hold = self._releasing = state["hold"]
+                self._permanent = state["permanent"]
+                if self._permanent:
+                    # Monotonic retry deadlines cannot cross a restart.
+                    self._flash_after = clock() + 60
                 if state["recheck_ram"]:
                     # Ignore snapshots predating this controller's fresh read.
                     self._deviation = clock()
@@ -110,8 +116,11 @@ class Control:
             return ()
         saved = self._saved or {}
         pending = []
-        if self._ram is not None or saved.get("ram") is not None:
-            pending.extend(("permanent", "ram"))
+        reset = self._ram is not None or saved.get("ram") is not None
+        if reset or self._permanent or saved.get("permanent"):
+            pending.append("permanent")
+        if reset:
+            pending.append("ram")
         if self._hold or saved.get("hold"):
             pending.append("hold")
         return tuple(pending)
@@ -119,7 +128,7 @@ class Control:
     def _record(self) -> dict:
         return dict(
             reason=self.reason, previous_mode=self.previous_mode,
-            conflict=self.conflict, ram=self._ram, hold=self._hold,
+            permanent=self._permanent, conflict=self.conflict, ram=self._ram, hold=self._hold,
             recheck_ram=self._deviation is not None and not self.conflict,
         )
 
@@ -129,6 +138,7 @@ class Control:
             self._saved = record
         except Exception:
             # The prior obligations may still be on disk even after a verified reset.
+            self._permanent |= self._saved.get("permanent", False)
             self._hold |= self._saved.get("hold", False)
             if self._ram is None:
                 self._ram = self._saved.get("ram")
@@ -182,7 +192,9 @@ class Control:
             self.commands.block("permanent", self._idle, "Idle target unavailable")
             return None
         if reading.value == idle:
-            return idle if self._verified_setting("permanent", reading) else None
+            self._permanent = not self._verified_setting("permanent", reading)
+            return None if self._permanent else idle
+        self._permanent = True
         now = self._clock()
         if now >= self._flash_after:
             self.commands.send("permanent", self._idle)
@@ -337,10 +349,10 @@ class Control:
 
     def _cleanup(self, status: Status) -> None:
         self._discharge(status, False)
-        if self._ram is None:
+        if self._ram is None and not self._permanent:
             return
         idle = self._ensure_idle(status)
-        if idle is None or status.readings["ram"].state not in ("valid", "inactive"):
+        if self._ram is None or idle is None or status.readings["ram"].state not in ("valid", "inactive"):
             return
         command = self.commands.latest.get("ram")
         if command and command.state == "confirmed" and status.readings["ram"].value == idle:
@@ -392,7 +404,8 @@ class Control:
                     self._cleanup(status)
                 elif not self.blocker:
                     self._active(status)
-        record = self._record() if self.latched or self._hold or self._ram is not None else {}
+        outstanding = self.latched or self._hold or self._ram is not None or self._permanent
+        record = self._record() if outstanding else {}
         if self._saved is not None and not self._saving and record != self._saved:
             self._saving = asyncio.create_task(self._store(record))
         notice = (self.mode, self.reason, self.conflict, self.cleanup, self.blocker, self.warnings.copy())
