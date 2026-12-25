@@ -40,6 +40,7 @@ from .const import (
     CONF_REPLAN_TARIFFS,
     TARIFF_FORMULAS,
 )
+from .epex import normalize_price_intervals
 from .tariffs import validated_formula
 from .victron import is_gx_entry
 from .victron.config_flow import GXConfigFlow
@@ -91,7 +92,10 @@ def _sensor_errors(hass, values, keys):
             continue
         unit = state.attributes.get("unit_of_measurement")
         if key in PRICE_SENSORS:
-            if unit and unit.lower() not in ("ct/kwh", "c/kwh", "cent/kwh", "eur/kwh", "€/kwh"):
+            if unit is None:
+                if not normalize_price_intervals(state.attributes):
+                    errors[key] = "price_required"
+            elif str(unit).lower() not in ("ct/kwh", "c/kwh", "cent/kwh", "eur/kwh", "€/kwh"):
                 errors[key] = "price_required"
         elif key in ENERGY_SENSORS:
             if unit != "kWh":

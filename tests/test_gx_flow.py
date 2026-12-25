@@ -730,6 +730,10 @@ async def test_prices_and_external_inputs_require_valid_units_and_directions(con
                          ("solar", "W"), ("load", "W"), ("energy", "kWh")):
         hass.states.async_set(f"sensor.{entity}", "5", {"unit_of_measurement": unit})
 
+    hass.states.async_set("sensor.unrelated", "dry")
+    bad = await manager.async_configure(flow_id, {"epex_spot_entity": "sensor.unrelated"})
+    assert bad["errors"] == {"epex_spot_entity": "price_required"}
+
     rates = {"epex_spot_entity": "sensor.buy", "epex_export_entity": "sensor.sell",
              "import_price_formula": " price * 1.21 ", "export_price_formula": "8"}
     bad = await manager.async_configure(flow_id, {
@@ -794,6 +798,13 @@ async def test_options_preserve_concurrent_tariffs_and_validate_limits(flow_hass
         assert retry["errors"] == {"export_price_formula": "tariff_changed"}
         form = await manager.async_configure(flow_id, rates)
         assert form["step_id"] == "inputs"
+        limits = {"power_limit": 18000, "idle_setpoint_limit": 600}
+        hass.config_entries.async_update_entry(entry, options=limits)
+        for key in limits:
+            for value in (float("nan"), float("inf")):
+                retry = await manager.async_configure(flow_id, {**limits, key: value})
+                assert retry["errors"] == {key: f"invalid_{key}"}
+                assert entry.options == limits
         for key in ("power_limit", "idle_setpoint_limit", "soc_recovery_target_offset"):
             for value in (False, True, -1):
                 with pytest.raises(InvalidData):
