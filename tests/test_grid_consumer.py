@@ -7,14 +7,10 @@ from dataclasses import dataclass
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
-from custom_components.victron_charge_control import (
-    async_setup_entry,
-    async_unload_entry,
-)
 from custom_components.victron_charge_control.const import (
     ACTION_CHARGE,
     ACTION_DISCHARGE,
@@ -22,7 +18,6 @@ from custom_components.victron_charge_control.const import (
     ACTION_PV_CHARGE,
     CONF_GRID_CONSUMER_ENTITY,
     CONF_SOLAR_SURPLUS_ENTITY,
-    DOMAIN,
     MODE_AUTO,
     MODE_FORCE_CHARGE,
     MODE_FORCE_DISCHARGE,
@@ -76,6 +71,23 @@ class Clock:
     def consumer_pending(self):
         return [timer for timer in self.pending if "_accept_latest" in repr(timer.args)]
 
+    def drive(self, coord):
+        """Advance GX verification between the five-second policy updates."""
+        control = coord.config_entry.runtime_data.control
+        next_update = self.now + 5
+
+        def tick():
+            nonlocal next_update
+            if self.now >= next_update:
+                coord.gx_tick()
+                next_update = self.now + 5
+            control.tick()
+            coord.gx_notify()
+            self.hass.async_create_task(control.flush())
+            self.call_at(self.now + 0.5, tick)
+
+        self.call_at(self.now + 0.5, tick)
+
     async def drain(self):
         while tasks := [task for task in self.hass._scheduled_tasks if not task.done()]:
             await asyncio.gather(*tasks)
@@ -108,11 +120,6 @@ async def consumer(mock_hass):
     }
     mock_hass.states.get.side_effect = states.get
 
-    async def write(domain, service, data, **kwargs):
-        if domain == "number":
-            states[data["entity_id"]] = MockState(str(data["value"]))
-
-    mock_hass.services.async_call.side_effect = write
     entry = MockConfigEntry(data={**MOCK_CONFIG_DATA, CONF_GRID_CONSUMER_ENTITY: "sensor.consumer"})
     coord = VictronChargeControlCoordinator(mock_hass, entry)
     clock = Clock(mock_hass)
@@ -144,6 +151,7 @@ async def consumer(mock_hass):
         patch("custom_components.victron_charge_control.coordinator.async_track_time_change"),
     ):
         await coord.async_setup()
+        clock.drive(coord)
         yield coord, switch, clock, change, states
         await coord.async_shutdown()
         await clock.drain()
@@ -339,7 +347,7 @@ async def test_nonfinite_solar_mean_does_not_publish_invalid_calculation(solar_c
 
 
 @pytest.mark.parametrize("replace_source", [False, True])
-async def test_solar_change_during_awaited_write_is_reconciled(native_consumer, replace_source):
+async def test_solar_change_during_gx_save_is_reconciled(native_consumer, replace_source):
     coord, switch, clock, change, states = native_consumer
     change("0", source="sensor.solar")
     coord.update_entity_references({
@@ -348,28 +356,22 @@ async def test_solar_change_during_awaited_write_is_reconciled(native_consumer, 
     await clock.drain()
     await switch.async_turn_on()
     await clock.advance(5)
-    started, release = asyncio.Event(), asyncio.Event()
-    write = coord.hass.services.async_call.side_effect
-
-    async def delayed_write(domain, service, data, **kwargs):
-        if data.get("value") == coord.charge_power + 1000:
-            started.set()
-            await release.wait()
-        await write(domain, service, data, **kwargs)
-
-    coord.hass.services.async_call.side_effect = delayed_write
+    gx = coord.config_entry.runtime_data
+    started, release = gx.saving = asyncio.Event(), asyncio.Event()
     change("1000")
     await clock.advance(5, drain=False)
-    await asyncio.wait_for(started.wait(), 1)
-    if replace_source:
-        change("800", source="sensor.replacement")
-        coord.update_entity_references({
-            **coord.config_entry.data, CONF_SOLAR_SURPLUS_ENTITY: "sensor.replacement",
-        })
-    else:
-        change("800", source="sensor.solar")
-    await clock.advance(5, drain=False)
-    release.set()
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        if replace_source:
+            change("800", source="sensor.replacement")
+            coord.update_entity_references({
+                **coord.config_entry.data, CONF_SOLAR_SURPLUS_ENTITY: "sensor.replacement",
+            })
+        else:
+            change("800", source="sensor.solar")
+        await clock.advance(5, drain=False)
+    finally:
+        release.set()
     await clock.drain()
     await clock.advance(6)
     assert coord.grid_consumer_offset == 200
@@ -457,7 +459,7 @@ async def test_burst_uses_first_deadline_and_latest_value(consumer):
 
 
 @pytest.mark.parametrize("idle", [-500, 500])
-async def test_off_snapshot_shows_actual_unclamped_idle(consumer, idle):
+async def test_off_snapshot_preserves_requested_idle_with_bounded_cleanup(consumer, idle):
     coord, switch, clock, _, states = consumer
     await switch.async_turn_on()
     await clock.advance(5)
@@ -467,30 +469,28 @@ async def test_off_snapshot_shows_actual_unclamped_idle(consumer, idle):
     coord.control_mode = MODE_OFF
     await coord.async_request_refresh()
     assert coord.data.target_setpoint == idle
-    assert float(states["number.ac_grid_setpoint"].state) == idle
+    assert float(states["number.ac_grid_setpoint"].state) == (100 if idle > 0 else -100)
     assert coord.data.setpoint_calculation == {
         "setting_w": idle, "pv_charge_w": 0, "surplus_w": 0,
         "grid_consumer_w": 0, "battery_feedback_w": 0, "limits_w": 0,
     }
 
 
-async def test_calculation_matches_reconciled_settings_after_awaited_write(native_consumer):
+async def test_calculation_matches_settings_changed_during_gx_save(native_consumer):
     coord, switch, clock, _, _ = native_consumer
-    started, release = asyncio.Event(), asyncio.Event()
-    write = coord.hass.services.async_call.side_effect
-
-    async def delayed_write(*args, **kwargs):
-        started.set()
-        await release.wait()
-        await write(*args, **kwargs)
-
+    gx = coord.config_entry.runtime_data
     await switch.async_turn_on()
-    coord.hass.services.async_call.side_effect = delayed_write
+    started, release = gx.saving = asyncio.Event(), asyncio.Event()
     await clock.advance(5, drain=False)
-    await asyncio.wait_for(started.wait(), 1)
-    coord.charge_power = 6000
-    release.set()
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        coord.charge_power = 6000
+        coord.gx_tick()
+    finally:
+        release.set()
     await clock.drain()
+    await coord.async_refresh()
+    assert gx.writes == [("ram", 3000), ("ram", 5000)]
     assert coord.data.target_setpoint == 5000
     assert coord.data.setpoint_calculation == {
         "setting_w": 6000, "pv_charge_w": 0, "surplus_w": 0,
@@ -553,7 +553,7 @@ async def test_cancellation_cannot_resurrect_an_offset(consumer, operation, acce
     await clock.advance(5)
     assert coord.grid_consumer_offset == (300 if operation == "replace" else 0)
     if operation == "off":
-        assert coord._last_applied_setpoint == coord.idle_setpoint
+        assert coord.config_entry.runtime_data.writes[-1] == ("ram", 0)
 
 
 @pytest.mark.parametrize("operation", ["disable", "off", "invalid"])
@@ -637,36 +637,37 @@ async def test_safety_action_change_during_batch_is_immediate(consumer):
     assert coord.data.target_setpoint == coord.idle_setpoint + 750
 
 
-@pytest.mark.parametrize("action", [MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE])
-@pytest.mark.parametrize("failure", [None, "unavailable", "service_error"])
-async def test_clearing_bypasses_deadband_and_retries(consumer, action, failure):
+@pytest.mark.parametrize("mode,expected", [(MODE_FORCE_CHARGE, 3000), (MODE_FORCE_DISCHARGE, -3000)])
+@pytest.mark.parametrize("failure", [None, "unavailable", "publish"])
+async def test_clearing_bypasses_deadband_and_retries(consumer, mode, expected, failure):
     coord, switch, clock, change, states = consumer
-    coord.control_mode = action
-    coord._last_published_action = None
+    gx = coord.config_entry.runtime_data
+    await coord.async_set_mode(mode)
     coord.setpoint_deadband = 10
     change("50")
     await switch.async_turn_on()
-    await clock.advance(5)
-    previous = coord._last_applied_setpoint
+    await clock.advance(6)
+    assert gx.writes[-1] == ("ram", expected + 50)
     coord.setpoint_deadband = 200
-    service = coord.hass.services.async_call
-    successful_write = service.side_effect
     if failure == "unavailable":
         states["number.ac_grid_setpoint"] = MockState("unavailable")
-        # Test retry without changing the watchdog's existing startup policy.
-        coord._safety_startup_deadline = None
-    elif failure == "service_error":
-        service.side_effect = HomeAssistantError("device rejected write")
+    elif failure == "publish":
+        gx.fail.add("ram")
     await switch.async_turn_off()
     assert coord.grid_consumer_offset == 0
-    if failure:
-        states["number.ac_grid_setpoint"] = MockState(str(previous))
-        service.side_effect = successful_write
-        coord.control_mode = action
-        coord._last_published_action = None
-        await coord.async_request_refresh()
-    assert coord._last_applied_setpoint == previous - 50
-    assert float(states["number.ac_grid_setpoint"].state) == previous - 50
+    if failure == "unavailable":
+        assert coord.control_mode == MODE_OFF
+        states["number.ac_grid_setpoint"] = MockState(str(expected + 50))
+        await clock.advance(1)
+        assert gx.writes[-1] == ("ram", 0)
+        assert gx.control.release()
+        await gx.control.flush()
+        await coord.async_set_mode(mode)
+    elif failure == "publish":
+        assert gx.control.commands.latest["ram"].state == "failed"
+        gx.fail.clear()
+        await clock.advance(5)
+    assert gx.writes[-1] == ("ram", expected)
 
 
 async def test_periodic_refresh_applies_small_offset_changes(consumer):
@@ -683,17 +684,19 @@ async def test_periodic_refresh_applies_small_offset_changes(consumer):
 
 @pytest.mark.parametrize("operation", ["disable", "invalid", "remove", "replace"])
 async def test_explicit_clear_removes_residual_after_accepted_zero(consumer, operation):
-    coord, switch, clock, change, states = consumer
+    coord, switch, clock, change, _ = consumer
+    gx = coord.config_entry.runtime_data
     coord.setpoint_deadband = 0
     change("150")
     await switch.async_turn_on()
-    await clock.advance(5)
+    # Offset acceptance at 11 s leaves the 10 s refresh within the deadband.
+    await clock.advance(6)
     coord.setpoint_deadband = 200
     change("0")
     await clock.advance(5)
     assert coord.grid_consumer_offset == 0
-    assert float(states["number.ac_grid_setpoint"].state) == coord.charge_power
-    states["number.ac_grid_setpoint"] = MockState(str(coord.charge_power + 150))
+    assert gx.writes[-1] == ("ram", 3150)
+    gx.writes.clear()
     if operation == "disable":
         await switch.async_turn_off()
     elif operation == "invalid":
@@ -704,158 +707,65 @@ async def test_explicit_clear_removes_residual_after_accepted_zero(consumer, ope
         change("50", source="sensor.replacement")
         coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_CONSUMER_ENTITY: "sensor.replacement"})
     await clock.drain()
-    assert float(states["number.ac_grid_setpoint"].state) == coord.charge_power
-    assert not coord._grid_consumer_clear_pending
-    coord.hass.services.async_call.reset_mock()
+    assert gx.writes == [("ram", 3000)]
     await coord.async_request_refresh()
-    coord.hass.services.async_call.assert_not_called()
+    assert gx.writes == [("ram", 3000)]
 
 
 @pytest.mark.parametrize("operation", ["disable", "invalid"])
-async def test_clear_during_awaited_write_cannot_leave_stale_target(consumer, operation):
-    coord, switch, clock, change, states = consumer
+async def test_clear_during_ram_verification_cannot_leave_stale_target(consumer, operation):
+    coord, switch, clock, change, _ = consumer
+    gx = coord.config_entry.runtime_data
+    gx.defer.add("ram")
     coord.setpoint_deadband = 0
     change("50")
     await switch.async_turn_on()
     await clock.advance(5)
-    previous = coord._last_applied_setpoint
-    started, release = asyncio.Event(), asyncio.Event()
-    service = coord.hass.services.async_call
-    successful_write = service.side_effect
-
-    async def delayed_write(*args, **kwargs):
-        if not started.is_set():
-            started.set()
-            await release.wait()
-        await successful_write(*args, **kwargs)
-
-    service.side_effect = delayed_write
-    coord._last_applied_setpoint = None
-    updating = asyncio.create_task(coord.async_request_refresh())
-    await started.wait()
+    assert gx.writes[-1] == ("ram", 3050)
     coord.setpoint_deadband = 200
+    gx.defer.clear()
     if operation == "disable":
-        coord.grid_consumer_enabled = False
+        await switch.async_turn_off()
     else:
-        change("unavailable", notify=False)
-        # The source listener clears synchronously, before its requested refresh runs.
-        coord._sample_grid_consumer()
-    release.set()
-    await updating
+        change("unavailable")
+    await clock.drain()
     assert coord.grid_consumer_offset == 0
-    assert float(states["number.ac_grid_setpoint"].state) == previous - 50
-    assert coord.data.target_setpoint == previous - 50
+    assert gx.writes[-1] == ("ram", 3000)
+    assert coord.data.target_setpoint == 3000
 
 
-@pytest.mark.parametrize("reload", [False, True])
-@pytest.mark.parametrize("write_fails", [False, True])
-async def test_entry_unload_drains_write_before_replacement(native_consumer, reload, write_fails):
-    old, switch, clock, change, states = native_consumer
-    hass, entry = old.hass, old.config_entry
-    hass.data[DOMAIN] = {entry.entry_id: old}
-    entry.add_update_listener = MagicMock(return_value=MagicMock())
+@pytest.mark.parametrize("stop", ["off", "unload", "watchdog"])
+async def test_stop_during_gx_save_supersedes_pending_offset(native_consumer, stop):
+    coord, switch, clock, change, states = native_consumer
+    gx = coord.config_entry.runtime_data
     await switch.async_turn_on()
     await clock.advance(5)
-    assert float(states["number.ac_grid_setpoint"].state) == 3750
-    started, release = asyncio.Event(), asyncio.Event()
-    write = hass.services.async_call.side_effect
-
-    async def delayed_write(domain, service, data, **kwargs):
-        if data.get("value") == 3150:
-            started.set()
-            await release.wait()
-            if write_fails:
-                raise HomeAssistantError("Device write failed")
-        await write(domain, service, data, **kwargs)
-
-    hass.services.async_call.side_effect = delayed_write
+    assert gx.writes[-1] == ("ram", 3750)
+    gx.writes.clear()
+    started, release = gx.saving = asyncio.Event(), asyncio.Event()
     change("150")
     await clock.advance(5, drain=False)
-    await asyncio.wait_for(started.wait(), 1)
-    # Also leave a native debouncer request queued behind the active write.
-    await old.async_request_refresh()
-
-    async def restore_controls(*_):
-        new = hass.data[DOMAIN][entry.entry_id]
-        new.control_mode = MODE_FORCE_CHARGE
-        new.grid_consumer_enabled = True
-
-    async def reload_entry(_):
-        assert await async_unload_entry(hass, entry)
-        assert await async_setup_entry(hass, entry)
-
-    hass.config_entries.async_forward_entry_setups.side_effect = restore_controls
-    hass.config_entries.async_reload.side_effect = reload_entry
-    with (
-        patch("custom_components.victron_charge_control.async_register_commands"),
-        patch("custom_components.victron_charge_control._async_register_card", new_callable=AsyncMock),
-        patch.object(old.forecast_coordinator, "async_shutdown", new_callable=AsyncMock),
-    ):
-        if reload:
-            entry.data = dict(MOCK_CONFIG_DATA)
-            stopping = asyncio.create_task(hass.config_entries.async_reload(entry.entry_id), eager_start=True)
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        if stop == "unload":
+            stopping = asyncio.create_task(gx.control.shutdown(), eager_start=True)
+        elif stop == "off":
+            stopping = asyncio.create_task(coord.async_set_mode(MODE_OFF), eager_start=True)
         else:
-            stopping = asyncio.create_task(async_unload_entry(hass, entry), eager_start=True)
-        waited_for_write = not stopping.done()
-        setups_before_release = hass.config_entries.async_forward_entry_setups.await_count
+            states["sensor.battery_soc"] = MockState("unavailable")
+            coord.gx_tick()
+    finally:
         release.set()
-        await asyncio.wait_for(stopping, 1)
-        await clock.drain()
-        assert waited_for_write
-        assert setups_before_release == 0
-        assert old.last_update_success  # Write failure is retained for retry, not a failed data refresh.
-        assert old.grid_consumer_offset == 0
-        if reload:
-            new = hass.data[DOMAIN][entry.entry_id]
-            assert new.grid_consumer_entity is None
-            assert not new.grid_consumer_enabled
-            assert float(states["number.ac_grid_setpoint"].state) == 3000
-            await new.async_refresh()
-            await clock.advance(6)
-            assert float(states["number.ac_grid_setpoint"].state) == 3000
-            assert await async_unload_entry(hass, entry)
-        else:
-            assert entry.entry_id not in hass.data[DOMAIN]
-            # A subsequent controller can set its target after unload returns.
-            states["number.ac_grid_setpoint"] = MockState("3000")
-            writes_after_unload = hass.services.async_call.call_count
-            await clock.advance(6)
-            await old.async_request_refresh()
-            assert float(states["number.ac_grid_setpoint"].state) == 3000
-            assert hass.services.async_call.call_count == writes_after_unload
-
-
-@pytest.mark.parametrize("clear", [False, True])
-async def test_slow_writes_finish_and_recheck_watchdog(native_consumer, clear):
-    coord, switch, clock, change, states = native_consumer
-    await switch.async_turn_on()
-    await clock.advance(5)
-    write = coord.hass.services.async_call.side_effect
-    writes = []
-
-    async def slow_write(domain, service, data, **kwargs):
-        if data.get("entity_id") == "number.ac_grid_setpoint":
-            writes.append(data["value"])
-            if len(writes) <= 12:
-                states["sensor.battery_soc"] = MockState("unavailable")
-                change("unavailable" if clear else ("1200" if len(writes) % 2 else "750"))
-                await clock.advance(6, drain=False)
-        await write(domain, service, data, **kwargs)
-
-    coord.hass.services.async_call.side_effect = slow_write
-    states["number.ac_grid_setpoint"] = MockState("0")
-    await coord.async_refresh()
-    assert coord.last_update_success
-    assert len(writes) == 2  # A changed safety input is corrected immediately.
-    assert clock.now == 17
-    if clear:
-        assert coord.control_mode == MODE_OFF
-    # Ordinary accepted loads yield to the next refresh, including its watchdog.
-    coord.hass.services.async_call.side_effect = write
-    await clock.advance(1)
-    assert coord.control_mode == MODE_OFF
-    assert float(states["number.ac_grid_setpoint"].state) == coord.idle_setpoint
-    assert coord.data.target_setpoint == coord.idle_setpoint
+    if stop != "watchdog":
+        await stopping
+    if stop == "unload":
+        await coord.async_shutdown()
+    await clock.drain()
+    await clock.advance(6)
+    assert gx.writes == [("ram", 0)]
+    assert gx.control.mode == MODE_OFF
+    assert gx.control.latched == (stop == "watchdog")
+    assert coord.grid_consumer_offset == 0
 
 
 @pytest.mark.parametrize("operation", ["disable", "unload"])
@@ -863,27 +773,28 @@ async def test_queued_refresh_after_expiry_cannot_restore_cleared_offset(consume
     coord, switch, clock, _, _ = consumer
     await switch.async_turn_on()
     await clock.advance(5, drain=False)
+    gx = coord.config_entry.runtime_data
     if operation == "disable":
         await switch.async_turn_off()
     else:
+        await gx.control.shutdown()
         await coord.async_shutdown()
-    coord.hass.services.async_call.reset_mock()
+    gx.writes.clear()
     await clock.drain()
+    await clock.advance(5)
     assert coord.grid_consumer_offset == 0
-    assert all(
-        call.args[2].get("value") != coord.charge_power + 750
-        for call in coord.hass.services.async_call.call_args_list
-    )
+    assert ("ram", 3750) not in gx.writes
     if operation == "unload":
-        coord.hass.services.async_call.assert_not_called()
+        assert gx.writes == []
 
 
 async def test_reload_starts_zero_with_restored_enable(consumer):
     old, _, clock, _, _ = consumer
     old.grid_consumer_enabled = True
     await clock.advance(5)
+    await old.async_set_mode(MODE_OFF)
     await old.async_shutdown()
-    new = VictronChargeControlCoordinator(old.hass, old.config_entry)
+    new = VictronChargeControlCoordinator(old.hass, MockConfigEntry(data=old.config_entry.data))
     new.control_mode = MODE_FORCE_CHARGE
     new.grid_consumer_enabled = True
     new.async_request_refresh = AsyncMock(side_effect=new._async_update_data)
@@ -898,8 +809,9 @@ async def test_reload_starts_zero_with_restored_enable(consumer):
 
 async def test_startup_waits_for_schedule_restore_before_batching(consumer, mock_store):
     old, _, clock, _, _ = consumer
+    await old.async_set_mode(MODE_OFF)
     await old.async_shutdown()
-    new = VictronChargeControlCoordinator(old.hass, old.config_entry)
+    new = VictronChargeControlCoordinator(old.hass, MockConfigEntry(data=old.config_entry.data))
     new.control_mode = MODE_FORCE_CHARGE
     new.grid_consumer_enabled = True
     new.async_request_refresh = AsyncMock(side_effect=new._async_update_data)

@@ -14,17 +14,25 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.storage import Store
 
 from custom_components.victron_charge_control.const import DOMAIN
-from custom_components.victron_charge_control.victron.control import Targets
 from dev.gx.tests.test_protocol import RAM, connection, drop, eventually, traffic
 
-from .test_config_flow import flow_hass as flow_hass
-from .test_gx_flow import gx as gx, gx_entry
+from .test_gx_flow import controller_hass as controller_hass, gx as gx, gx_entry, gx_review
+
+
+MODE = "select.victron_charge_control_control_mode"
+
+
+def configured_entry(hass, gx):
+    hass.states.async_set("sensor.epex_spot", "5", {"unit_of_measurement": "ct/kWh"})
+    return gx_entry(
+        gx, binding={"settings": "0", "hub4": "0"}, epex_spot_entity="sensor.epex_spot",
+    )
 
 
 @asynccontextmanager
 async def bound_entry(hass, gx):
     """Run a bound entry for the duration of a broker scenario."""
-    entry = gx_entry(gx, binding={"settings": "0", "hub4": "0"})
+    entry = configured_entry(hass, gx)
     await hass.config_entries.async_add(entry)
     try:
         yield entry
@@ -32,8 +40,8 @@ async def bound_entry(hass, gx):
         assert await hass.config_entries.async_unload(entry.entry_id)
 
 
-async def test_watchdog_options_apply_on_startup_without_enabling_control(flow_hass, gx):
-    hass, _ = flow_hass
+async def test_watchdog_options_apply_on_startup_without_enabling_control(gx, controller_hass):
+    hass = controller_hass
     async with bound_entry(hass, gx) as entry:
         key = "safety_startup_grace_seconds"
         manager = hass.config_entries.options
@@ -70,8 +78,23 @@ async def status(hass):
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
-async def test_manual_idle_and_off_through_ha_actions(flow_hass, gx):
-    hass, _ = flow_hass
+async def test_unpriced_entry_is_read_only_even_with_optimized_ess(gx, controller_hass):
+    hass = controller_hass
+    entry = gx_entry(gx, binding={"settings": "0", "hub4": "0"})
+    await hass.config_entries.async_add(entry)
+    try:
+        assert entry.runtime_data.status.readings["soc"].value == 65
+        with pytest.raises(ServiceValidationError):
+            await set_mode(hass, "manual")
+        assert (await status(hass))["mode"] == "off"
+    finally:
+        assert await hass.config_entries.async_unload(entry.entry_id)
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_manual_idle_and_off_through_ha_actions(gx, controller_hass):
+    hass = controller_hass
     async with bound_entry(hass, gx) as entry:
         assert (await status(hass))["mode"] == "off"
         assert not any(path.startswith("W/") for _, path in traffic(gx))
@@ -83,6 +106,7 @@ async def test_manual_idle_and_off_through_ha_actions(flow_hass, gx):
         await eventually(lambda: entry.runtime_data.status.readings["ram"].value == 0)
         active = await status(hass)
         assert active["mode"] == "manual"
+        assert hass.states.is_state(MODE, "manual")
         assert active["commands"]["ram"]["state"] == "confirmed"
         assert active["commands"]["ram"]["observation"]["value"] == 0
         assert [path for _, path in traffic(gx) if path.startswith("W/")] == [
@@ -96,9 +120,9 @@ async def test_manual_idle_and_off_through_ha_actions(flow_hass, gx):
 
 
 @pytest.fixture
-def notifications(flow_hass):
+def notifications(controller_hass):
     """Observe the HA persistent-notification stream across entry reloads."""
-    hass, _ = flow_hass
+    hass = controller_hass
     active = {}
 
     @callback
@@ -115,8 +139,8 @@ def notifications(flow_hass):
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
-async def test_disconnect_latches_off_and_notifies_again_on_reload(flow_hass, gx, notifications):
-    hass, _ = flow_hass
+async def test_disconnect_latches_off_and_notifies_again_on_reload(gx, controller_hass, notifications):
+    hass = controller_hass
     async with bound_entry(hass, gx) as entry:
         await set_mode(hass, "manual")
         await eventually(lambda: entry.runtime_data.status.readings["ram"].value == 0)
@@ -125,6 +149,7 @@ async def test_disconnect_latches_off_and_notifies_again_on_reload(flow_hass, gx
         await eventually(lambda: bool(notifications))
         stopped = await status(hass)
         assert stopped["mode"] == "off"
+        await eventually(lambda: hass.states.is_state(MODE, "off"))
         assert stopped["cleanup"]
         [note] = notifications.values()
         for detail in ("manual", stopped["reason"], *stopped["cleanup"]):
@@ -142,8 +167,8 @@ async def test_disconnect_latches_off_and_notifies_again_on_reload(flow_hass, gx
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
-async def test_user_release_rechecks_health_and_requires_separate_mode_action(flow_hass, gx, notifications):
-    hass, _ = flow_hass
+async def test_user_release_rechecks_health_and_requires_separate_mode_action(gx, controller_hass, notifications):
+    hass = controller_hass
     async with bound_entry(hass, gx) as entry:
         await set_mode(hass, "manual")
         await eventually(lambda: entry.runtime_data.status.readings["ram"].value == 0)
@@ -174,8 +199,8 @@ async def test_user_release_rechecks_health_and_requires_separate_mode_action(fl
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
-async def test_confirmed_takeover_creates_persistent_repair_until_user_release(flow_hass, gx):
-    hass, _ = flow_hass
+async def test_confirmed_takeover_creates_persistent_repair_until_user_release(gx, controller_hass):
+    hass = controller_hass
     registry = ir.async_get(hass)
     async with bound_entry(hass, gx) as entry:
         await set_mode(hass, "manual")
@@ -183,7 +208,7 @@ async def test_confirmed_takeover_creates_persistent_repair_until_user_release(f
         async with connection(gx, "other-controller") as other:
             other.publish("W/aabbccddeeff/hub4/0/Overrides/Setpoint", '{"value":450}')
             await eventually(lambda: entry.runtime_data.control.latched)
-        [repair] = registry.issues.values()
+        [repair] = [issue for issue in registry.issues.values() if issue.domain == DOMAIN]
         assert repair.config_entry_id == entry.entry_id
         assert repair.is_persistent
         await hass.config_entries.async_reload(entry.entry_id)
@@ -200,9 +225,9 @@ async def test_confirmed_takeover_creates_persistent_repair_until_user_release(f
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
-async def test_broker_cycle_with_owned_hold_reconnect_and_blocked_cleanup(flow_hass, gx):
+async def test_broker_cycle_with_owned_hold_reconnect_and_blocked_cleanup(gx, controller_hass):
     """Trace real commands and reports across channel loss, DESS and entry reload."""
-    hass, _ = flow_hass
+    hass = controller_hass
     permanent = "settings/0/Settings/CGwacs/AcPowerSetPoint"
     hold = "hub4/0/Overrides/MaxDischargePower"
     trace = []
@@ -224,12 +249,19 @@ async def test_broker_cycle_with_owned_hold_reconnect_and_blocked_cleanup(flow_h
             recorder.subscribe([("W/aabbccddeeff/#", 0), (f"N/aabbccddeeff/{permanent}", 0)])
             await asyncio.wait_for(subscribed.wait(), 2)
             await gx.control(write_mode="delay")
-            # Exercise the planner's public input without exposing raw targets to HA.
-            assert entry.runtime_data.control.select("manual", Targets(ram=6500, hold=True))
+            charge = "number.victron_charge_control_charge_power"
+            await hass.services.async_call("number", "set_value", {
+                "entity_id": charge, "value": 6500,
+            }, blocking=True)
+            await hass.services.async_call("switch", "turn_on", {
+                "entity_id": "switch.victron_charge_control_disable_discharge",
+            }, blocking=True)
+            await set_mode(hass, "force_charge")
             await eventually(lambda: entry.runtime_data.status.readings["ram"].value == 5000)
             assert trace.index(("N", permanent, 0)) < trace.index(("W", RAM, 5000))
             ram = (await status(hass))["commands"]["ram"]
-            assert ram["requested"] == 6500 and ram["value"] == 5000
+            assert float(hass.states.get(charge).state) == 6500
+            assert ram["requested"] == ram["value"] == 5000
             await gx.control(write_mode="normal")
             await asyncio.sleep(5.3)
             assert writes().count((permanent, 0)) == 1
@@ -244,7 +276,11 @@ async def test_broker_cycle_with_owned_hold_reconnect_and_blocked_cleanup(flow_h
             await hass.config_entries.async_reload(entry.entry_id)
             control = entry.runtime_data.control
             assert control.latched and "hold" in control.cleanup
-            assert not control.select("auto")
+            with pytest.raises(ServiceValidationError):
+                await hass.services.async_call("select", "select_option", {
+                    "entity_id": MODE, "option": "auto",
+                }, blocking=True)
+            assert hass.states.is_state(MODE, "off")
             with pytest.raises(ServiceValidationError):
                 await set_mode(hass, "manual")
             assert len(writes()) == 5
@@ -253,7 +289,11 @@ async def test_broker_cycle_with_owned_hold_reconnect_and_blocked_cleanup(flow_h
             await eventually(lambda: not control.cleanup)
             await asyncio.sleep(5.3)
             assert sorted(writes()[5:]) == sorted([(RAM, 0), (hold, -1)])
-            assert not control.select("auto")
+            with pytest.raises(ServiceValidationError):
+                await hass.services.async_call("select", "select_option", {
+                    "entity_id": MODE, "option": "auto",
+                }, blocking=True)
+            assert hass.states.is_state(MODE, "off")
             manager = hass.config_entries.options
             menu = await manager.async_init(entry.entry_id)
             await manager.async_configure(menu["flow_id"], {"next_step_id": "gx_release"})
@@ -269,9 +309,9 @@ async def test_broker_cycle_with_owned_hold_reconnect_and_blocked_cleanup(flow_h
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
-async def test_loss_of_safety_storage_blocks_control_without_losing_monitoring(flow_hass, gx):
-    hass, _ = flow_hass
-    entry = gx_entry(gx, binding={"settings": "0", "hub4": "0"})
+async def test_loss_of_safety_storage_blocks_control_without_losing_monitoring(gx, controller_hass):
+    hass = controller_hass
+    entry = configured_entry(hass, gx)
     await hass.config_entries.async_add(entry)
     assert await hass.config_entries.async_unload(entry.entry_id)
     await Store(hass, 1, f"{DOMAIN}.gx_control.{entry.entry_id}").async_remove()
@@ -292,11 +332,14 @@ async def test_loss_of_safety_storage_blocks_control_without_losing_monitoring(f
     "hub4/1/Overrides/Setpoint": None,
     "hub4/1/Overrides/MaxDischargePower": 0,
 }}], indirect=True)
-async def test_entry_rebind_cannot_transfer_cleanup_to_another_actuator(flow_hass, gx):
-    hass, _ = flow_hass
-    entry = gx_entry(gx, binding={"settings": "0", "hub4": "0"})
+async def test_entry_rebind_cannot_transfer_cleanup_to_another_actuator(gx, controller_hass):
+    hass = controller_hass
+    entry = configured_entry(hass, gx)
     await hass.config_entries.async_add(entry)
-    assert entry.runtime_data.control.select("manual", Targets(ram=1000, hold=True))
+    await hass.services.async_call("switch", "turn_on", {
+        "entity_id": "switch.victron_charge_control_disable_discharge",
+    }, blocking=True)
+    await set_mode(hass, "force_charge")
     await eventually(lambda: entry.runtime_data.status.readings["hold"].value == 0)
     await gx.control(dess=True)
     await eventually(lambda: entry.runtime_data.control.latched)
@@ -322,8 +365,8 @@ async def test_entry_rebind_cannot_transfer_cleanup_to_another_actuator(flow_has
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
-async def test_release_form_cannot_clear_a_later_stop_with_the_same_reason(flow_hass, gx):
-    hass, _ = flow_hass
+async def test_release_form_cannot_clear_a_later_stop_with_the_same_reason(gx, controller_hass):
+    hass = controller_hass
     manager = hass.config_entries.options
 
     async def trip_and_recover():
@@ -346,3 +389,37 @@ async def test_release_form_cannot_clear_a_later_stop_with_the_same_reason(flow_
         result = await manager.async_configure(stale["flow_id"], {})
         assert result["type"] == "abort" and result["reason"] == "stop_changed"
         assert (await status(hass))["latched"]
+
+
+async def test_review_adds_import_source_to_approved_binding(gx, controller_hass):
+    hass = controller_hass
+    manager = hass.config_entries.flow
+    hass.states.async_set("sensor.epex_spot", "5", {"unit_of_measurement": "ct/kWh"})
+    review = await gx_review(hass, gx)
+    flow_id = review["flow_id"]
+    assert review["step_id"] == "review"
+    result = await manager.async_configure(flow_id, {"epex_spot_entity": "sensor.epex_spot"})
+    entry = result["result"]
+    try:
+        assert hass.states.is_state(MODE, "off")
+        assert entry.data["epex_spot_entity"] == "sensor.epex_spot"
+        assert "epex_spot_entity" not in entry.data["binding"]
+        assert (await status(hass))["mode"] == "off"
+    finally:
+        assert await hass.config_entries.async_unload(entry.entry_id)
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_export_price_loss_is_visible_until_prices_recover(gx, controller_hass):
+    hass = controller_hass
+    feed = "sensor.victron_charge_control_grid_feed_in_status"
+    async with bound_entry(hass, gx):
+        await hass.services.async_call("switch", "turn_on", {
+            "entity_id": "switch.victron_charge_control_grid_feed_in_control",
+        }, blocking=True)
+        await set_mode(hass, "manual")
+        hass.states.async_set("sensor.epex_spot", "unavailable")
+        await eventually(lambda: hass.states.is_state(feed, "Price unavailable"))
+        hass.states.async_set("sensor.epex_spot", "-1", {"unit_of_measurement": "ct/kWh"})
+        await eventually(lambda: hass.states.is_state(feed, "reduced"))

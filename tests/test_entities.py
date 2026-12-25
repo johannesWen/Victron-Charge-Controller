@@ -89,7 +89,7 @@ class TestSolarForecastSensors:
         assert sensor.available
         assert sensor.native_value == status
         assert sensor.entity_category == EntityCategory.DIAGNOSTIC
-        assert sensor.device_info["identifiers"] == {(DOMAIN, MockConfigEntry().entry_id)}
+        assert sensor.device_info.identifiers == {(DOMAIN, MockConfigEntry().entry_id)}
         assert set(sensor.extra_state_attributes) == {
             "source_entry_id", "discovered_entity_ids", "coverage_start", "coverage_end", "reason"
         }

@@ -19,7 +19,7 @@ from homeassistant.helpers.typing import ConfigType
 
 from .const import (
     CARD_FILE_NAME, CARD_REGISTERED_KEY, CARD_URL_PATH, DOMAIN,
-    CONF_AC_GRID_SETPOINT_ENTITY, CONF_REPLAN_TARIFFS, TARIFF_FORMULAS,
+    CONF_REPLAN_TARIFFS, TARIFF_FORMULAS,
 )
 from .coordinator import VictronChargeControlCoordinator
 from .services import async_setup_services, async_unload_services
@@ -30,7 +30,6 @@ from .victron.client import IdentityError, UnsupportedFirmware
 from .victron.discovery import watch_addresses
 from .victron.runtime import GXRuntime
 from .victron.trust import AuthenticationError, TrustError
-from .writable_entities import writable_entity_conflicts
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -154,49 +153,40 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Victron Charge Control from a config entry."""
-    if is_gx_entry(entry):
-        await watch_addresses(hass, entry)
-        runtime = GXRuntime(hass, entry)
-        try:
-            await runtime.start()
-        except (AuthenticationError, TrustError):
-            raise ConfigEntryAuthFailed("Check GX credentials and TLS trust") from None
-        except (IdentityError, UnsupportedFirmware):
-            raise ConfigEntryError("Check the bound GX installation and Venus OS version") from None
-        except ConnectionError:
-            raise ConfigEntryNotReady("Cannot connect to GX") from None
-        entry.runtime_data = runtime
+    if not is_gx_entry(entry):
+        # Keep v2 schedules and restore data untouched until migration.
+        _LOGGER.warning("Victron Charge Control is inactive pending GX setup")
         return True
 
-    ram_entity = entry.data.get(CONF_AC_GRID_SETPOINT_ENTITY)
-    conflicts = writable_entity_conflicts(entry.data)
-    if (
-        not isinstance(ram_entity, str)
-        or not ram_entity.startswith("number.")
-        or CONF_AC_GRID_SETPOINT_ENTITY in conflicts
-    ):
-        raise ConfigEntryError(
-            "Reconfigure this integration and select a distinct AC grid setpoint "
-            "(RAM) number entity. The existing AC power setpoint remains the "
-            "permanent idle fallback; schedules and settings are preserved.",
-            translation_domain=DOMAIN,
-            translation_key="ram_setpoint_required",
-        )
-    if conflicts:
-        raise ConfigEntryError(
-            "Select separate entities for the grid setpoints, feed-in and discharge limits, "
-            "and the GX minimum SOC reference.",
-            translation_domain=DOMAIN,
-            translation_key="writable_entity_conflict",
-        )
+    await watch_addresses(hass, entry)
+    runtime = GXRuntime(hass, entry)
+    try:
+        await runtime.start()
+    except (AuthenticationError, TrustError):
+        raise ConfigEntryAuthFailed("Check GX credentials and TLS trust") from None
+    except (IdentityError, UnsupportedFirmware):
+        raise ConfigEntryError("Check the bound GX installation and Venus OS version") from None
+    except ConnectionError:
+        raise ConfigEntryNotReady("Cannot connect to GX") from None
+    entry.runtime_data = runtime
+    if not runtime.configured:
+        return True
+
     coordinator = VictronChargeControlCoordinator(hass, entry)
 
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = coordinator
     async_register_commands(hass)
 
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    await coordinator.async_setup()
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        runtime.attach(coordinator)
+        await coordinator.async_setup()
+    except BaseException:
+        hass.data[DOMAIN].pop(entry.entry_id, None)
+        await runtime.stop()
+        await coordinator.async_shutdown()
+        raise
 
     # Register services once, when the first config entry is set up.
     # Count only config-entry keys (the card_registered flag also lives in
@@ -209,17 +199,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if config_entry_count == 1:
         await async_setup_services(hass)
 
-    # Register the bundled card (idempotent: skips if already registered,
-    # e.g. by ``async_setup`` for YAML setups or a previous config entry).
-    await _async_register_card(hass)
-
     _LOGGER.info("Victron Charge Control loaded")
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
-    if is_gx_entry(entry):
+    if entry.entry_id not in hass.data.get(DOMAIN, {}):
         # HA awaits the registered stop callback on both failed setup and unload.
         return True
 
@@ -229,6 +215,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         coordinator: VictronChargeControlCoordinator = hass.data[DOMAIN].pop(
             entry.entry_id
         )
+        # Stop active refreshes and reconcile overrides before waiting on any
+        # outstanding plan or tariff writes. The HA unload callback is idempotent.
+        await entry.runtime_data.stop()
         await coordinator.async_shutdown()
 
         # Unregister services if no config entries are left (the

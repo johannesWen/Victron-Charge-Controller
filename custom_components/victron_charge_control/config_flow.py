@@ -326,34 +326,8 @@ class VictronChargeControlConfigFlow(_TariffForm, GXConfigFlow, domain=DOMAIN):
         return VictronChargeControlOptionsFlow(config_entry)
 
     async def async_step_user(self, user_input=None) -> ConfigFlowResult:
-        """Choose local GX monitoring or the existing entity controller."""
-        return self.async_show_menu(step_id="user", menu_options=["connect", "entities"])
-
-    async def async_step_entities(
-        self,
-        user_input: dict[str, Any] | None = None,
-    ) -> ConfigFlowResult:
-        """Handle the initial step — select Victron & EPEX entities."""
-        errors: dict[str, str] = {}
-
-        if user_input is not None:
-            # Prevent duplicate entries
-            await self.async_set_unique_id(DOMAIN)
-            self._abort_if_unique_id_configured()
-
-            errors = _validate_entities(self.hass, user_input)
-
-            if not errors:
-                return self.async_create_entry(
-                    title="Victron Charge Control",
-                    data=_clean_entity_data(user_input),
-                )
-
-        return self.async_show_form(
-            step_id="entities",
-            data_schema=self.add_suggested_values_to_schema(STEP_USER_DATA_SCHEMA, user_input or {}),
-            errors=errors,
-        )
+        """Set up new controllers through the direct GX connection."""
+        return self.async_show_menu(step_id="user", menu_options=["connect"])
 
 
 class GXOptionsFlow(OptionsFlow):

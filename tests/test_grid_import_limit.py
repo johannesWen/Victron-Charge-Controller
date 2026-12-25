@@ -5,7 +5,7 @@ from contextlib import contextmanager, nullcontext
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from custom_components.victron_charge_control.const import (
@@ -37,28 +37,32 @@ def limiter(feedback):
     return switch
 
 
+async def prime_idle(coord):
+    """Establish ownership before changing Idle away from the simulated GX default."""
+    mode = coord.control_mode
+    enabled = coord.charge_allowed
+    coord.charge_allowed = False
+    coord.control_mode = MODE_MANUAL
+    await coord.async_request_refresh()
+    coord.control_mode = mode
+    coord.charge_allowed = enabled
+
+
 @contextmanager
 def lost_ram_ack(coord):
-    service = coord.hass.services.async_call
-    original = service.side_effect
-
-    async def write_then_timeout(domain, name, data, **kwargs):
-        await original(domain, name, data, **kwargs)
-        if data.get("entity_id") == RAM:
-            raise TimeoutError
-
-    service.side_effect = write_then_timeout
+    gx = coord.config_entry.runtime_data
+    gx.lost.add("ram")
     try:
         yield
     finally:
-        service.side_effect = original
+        gx.lost.clear()
 
 
 async def test_requires_grid_meter_but_no_battery_sensor(feedback, limiter):
     coord, _, _, report, states, _ = feedback
     assert not limiter.is_on
     assert not limiter.available
-    with pytest.raises(ServiceValidationError, match="Grid Power"):
+    with pytest.raises(ServiceValidationError, match="grid power"):
         await limiter.async_turn_on()
     report("4000", source=GRID)
     coord.max_grid_setpoint = 5000
@@ -116,6 +120,7 @@ async def test_bad_grid_report_pauses_and_recovers(feedback, limiter, mode, valu
     coord.control_mode = mode
     coord.set_charge_hours([utc_slot("2026-11-03", 12)])
     coord.max_grid_setpoint = 5000
+    await prime_idle(coord)
     coord.idle_setpoint = 25
     coord.setpoint_deadband = 10000
     coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
@@ -154,6 +159,7 @@ async def test_stale_grid_pauses_and_identical_meter_report_resumes(feedback, li
 
 async def test_unknown_load_stays_paused_when_meter_returns_at_the_ceiling(feedback, limiter):
     coord, _, clock, report, states, _ = feedback
+    await prime_idle(coord)
     coord.idle_setpoint = 25
     coord.max_grid_setpoint = 5000
     coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
@@ -231,6 +237,7 @@ async def paired_scheduled_charge(feedback, limiter):
     coord.control_mode = MODE_MANUAL
     coord.set_charge_hours([utc_slot("2026-11-03", 12)])
     coord.max_grid_setpoint = 5000
+    await prime_idle(coord)
     coord.idle_setpoint = 25
     coord.setpoint_deadband = 100
     coord.update_entity_references(METER_CONFIG)
@@ -362,14 +369,14 @@ async def test_failed_write_does_not_spend_the_new_allocation(feedback, limiter)
     await clock.advance(5)
     report("5000", source=GRID)
     await clock.drain()
-    successful = coord.hass.services.async_call.side_effect
-    coord.hass.services.async_call.side_effect = HomeAssistantError("write rejected")
+    gx = coord.config_entry.runtime_data
+    gx.fail.add("ram")
     await clock.advance(1)
     report("0", source=GRID)
     await clock.drain()
     assert coord.data.target_setpoint == 2000
     assert float(states[RAM].state) == 5000
-    coord.hass.services.async_call.side_effect = successful
+    gx.fail.clear()
     await clock.advance(1)
     report("6000", source=GRID)
     await clock.drain()
@@ -392,21 +399,14 @@ async def test_meter_change_during_a_ram_write(feedback, limiter, during_write, 
     await clock.advance(5)
     report("5000", source=GRID)
     await clock.drain()
-    successful = coord.hass.services.async_call.side_effect
-    started, release = asyncio.Event(), asyncio.Event()
-
-    async def delayed(domain, service, data, **kwargs):
-        if data.get("entity_id") == RAM and data["value"] == 2000:
-            started.set()
-            await release.wait()
-        await successful(domain, service, data, **kwargs)
-
-    coord.hass.services.async_call.side_effect = delayed
+    gx = coord.config_entry.runtime_data
+    started, release = gx.saving = asyncio.Event(), asyncio.Event()
     await clock.advance(1)
     report("0", source=GRID)
     await asyncio.wait_for(started.wait(), 1)
     await clock.advance(1, drain=False)
     report(during_write, source=GRID)
+    coord.gx_tick()
     release.set()
     await clock.drain()
     assert float(states[RAM].state) == coord.data.target_setpoint == expected
@@ -437,6 +437,7 @@ async def test_toggling_limit_during_force_discharge_preserves_feedback(feedback
 async def test_restored_limit_and_removed_meter_pause_until_off(feedback, limiter):
     coord, _, clock, report, states, _ = feedback
     coord.max_grid_setpoint = 2000
+    await prime_idle(coord)
     coord.idle_setpoint = 2500
     coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
     with (
@@ -522,12 +523,8 @@ async def test_delayed_inverter_converges_through_ramp(feedback, limiter, demand
     assert float(states[RAM].state) == demand + 4000
 
 
-@pytest.mark.parametrize(("existing", "grid", "target", "action", "status"), [
-    (3000, 3000, 3000, "charge", "battery_contribution_unknown"),
-    (5000, 5000, 5000, "charge", "battery_contribution_unknown"),
-    (4000, 6000, 0, "idle", "import_limit_reached"),
-])
-async def test_restoring_into_established_grid_only_charge(feedback, limiter, existing, grid, target, action, status):
+@pytest.mark.parametrize("existing,grid", [(3000, 3000), (5000, 5000), (4000, 6000)])
+async def test_preexisting_ram_cannot_authorize_grid_only_charge(feedback, limiter, existing, grid):
     old, _, clock, report, states, _ = feedback
     entry = MockConfigEntry(data={**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
     coord = VictronChargeControlCoordinator(old.hass, entry)
@@ -546,27 +543,10 @@ async def test_restoring_into_established_grid_only_charge(feedback, limiter, ex
         await switch.async_added_to_hass()
     report(str(grid), source=GRID)
     await coord.async_setup()
-    for _ in range(3):
-        report(str(grid), source=GRID)
-        await coord.async_refresh()
-        assert float(states[RAM].state) == coord.data.target_setpoint == target
-        assert coord.data.desired_action == action
-        assert switch.extra_state_attributes["limit_status"] == status
-        assert switch.extra_state_attributes["estimated_charge_w"] == (0 if action == "idle" else None)
-        await clock.advance(1)
-    if action == "idle":
-        # A downward ramp can cross the ceiling while the prior charge is still settling.
-        for reading in ("5500", "4900", "unavailable", "4500", "4000"):
-            report(reading, source=GRID)
-            await coord.async_refresh()
-            assert float(states[RAM].state) == 0
-            assert coord.data.desired_action == "idle"
-            await clock.advance(1)
-        # Import remaining stable away from the idle target gives a new baseline.
-        report("4000", source=GRID)
-        await coord.async_refresh()
-        assert float(states[RAM].state) == 5000
-        assert switch.extra_state_attributes["estimated_charge_w"] == 1000
+    assert entry.runtime_data.control.latched
+    assert coord.control_mode == MODE_OFF
+    assert entry.runtime_data.writes == []
+    assert float(states[RAM].state) == existing
     await coord.async_shutdown()
 
 
@@ -586,7 +566,7 @@ async def test_safe_meter_fluctuation_respects_deadband_until_ram_refresh(feedba
         report("3000", source=BATTERY)
     report("4000", source=GRID)
     await clock.drain()
-    coord.hass.services.async_call.reset_mock()
+    coord.config_entry.runtime_data.writes.clear()
     await clock.advance(1)
     report("4001", source=GRID)
     await clock.drain()
@@ -594,9 +574,7 @@ async def test_safe_meter_fluctuation_respects_deadband_until_ram_refresh(feedba
     assert coord.data.setpoint_calculation["setting_w"] == 3000
     assert coord.data.setpoint_calculation["site_load_w"] == 1001
     assert float(states[RAM].state) == 4000
-    assert not any(
-        call.args[2].get("entity_id") == RAM for call in coord.hass.services.async_call.await_args_list
-    )
+    assert not coord.config_entry.runtime_data.writes
     await clock.advance(3)
     assert float(states[RAM].state) == 4001
 
@@ -624,16 +602,15 @@ async def test_first_write_does_not_spend_its_allocation_on_an_in_flight_report(
     coord.max_grid_setpoint = 5000
     coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
     report("0", source=GRID)
-    successful = coord.hass.services.async_call.side_effect
-
-    async def write(domain, service, data, **kwargs):
-        if data.get("entity_id") == RAM and data["value"] == 3000:
-            await clock.advance(1, drain=False)
-            report("6000", source=GRID)  # 6 kW household load before the first active write.
-        await successful(domain, service, data, **kwargs)
-
-    coord.hass.services.async_call.side_effect = write
-    await limiter.async_turn_on()
+    gx = coord.config_entry.runtime_data
+    started, release = gx.saving = asyncio.Event(), asyncio.Event()
+    enabling = asyncio.create_task(limiter.async_turn_on())
+    await asyncio.wait_for(started.wait(), 1)
+    await clock.advance(1, drain=False)
+    report("6000", source=GRID)
+    coord.gx_tick()
+    release.set()
+    await enabling
     await clock.drain()
     assert limiter.extra_state_attributes["estimated_charge_w"] == 0
     assert coord.data.desired_action == "idle"
@@ -652,12 +629,13 @@ async def test_resuming_after_a_brief_idle_keeps_the_meter_baseline(feedback, li
     coord.control_mode = MODE_OFF
     await coord.async_request_refresh()
     assert float(states[RAM].state) == coord.idle_setpoint
+    await clock.advance(1)  # A verified release is required before re-selection.
     coord.control_mode = MODE_FORCE_CHARGE
     await coord.async_request_refresh()
     assert float(states[RAM].state) == 3000
 
 
-async def test_replacing_ram_uses_its_own_existing_target(feedback, limiter):
+async def test_legacy_number_cannot_redirect_ram(feedback, limiter):
     coord, _, clock, report, states, _ = feedback
     coord.max_grid_setpoint = 5000
     coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
@@ -673,10 +651,10 @@ async def test_replacing_ram_uses_its_own_existing_target(feedback, limiter):
     report("1000", source=GRID)
     await coord.async_request_refresh()
     assert float(states["number.new_ram"].state) == 1000
-    assert limiter.extra_state_attributes["estimated_charge_w"] is None
     coord.charge_power = 500
     await coord.async_request_refresh()
-    assert float(states["number.new_ram"].state) == 0
+    assert float(states["number.new_ram"].state) == 1000
+    assert float(states[RAM].state) == 500
 
 
 async def test_extreme_finite_grid_change_does_not_poison_later_readings(feedback, limiter):
@@ -733,8 +711,9 @@ async def test_over_ceiling_report_during_ramp_corrects_unsafe_ram_inside_deadba
     await clock.advance(1)
     report("5800", source=GRID)
     await clock.drain()
-    assert limiter.extra_state_attributes["estimated_charge_w"] == (0 if fresh_readback else 200)
-    assert float(states[RAM].state) == (coord.idle_setpoint if fresh_readback else 5000)
+    # Both traces are fresh MQTT reports, irrespective of an HA mirror timestamp.
+    assert coord.config_entry.runtime_data.control.conflict
+    assert float(states[RAM].state) == 5050
 
 
 async def test_brief_off_before_enabling_cannot_treat_residual_export_as_pv(feedback, limiter):
@@ -766,6 +745,7 @@ async def test_brief_off_before_enabling_cannot_treat_residual_export_as_pv(feed
 async def test_settled_idle_preserves_net_site_load(feedback, limiter, interrupt, site, idle, desired, target):
     coord, _, clock, report, states, _ = feedback
     coord.max_grid_setpoint = 5000
+    await prime_idle(coord)
     coord.idle_setpoint = idle
     coord.charge_power = desired
     coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
@@ -811,6 +791,12 @@ async def test_idle_correction_fences_conflicting_ram(feedback, limiter, source)
         states[RAM] = MockState("-5000")
     assert float(states[RAM].state) == -5000
     report("-5000", source=GRID)
+    if source == "external":
+        coord.control_mode = MODE_FORCE_CHARGE
+        await coord.async_request_refresh()
+        assert coord.config_entry.runtime_data.control.latched
+        assert float(states[RAM].state) == -5000
+        return
     coord.control_mode = MODE_OFF
     await coord.async_request_refresh()
     assert float(states[RAM].state) == 0
@@ -832,7 +818,7 @@ async def test_unknown_ram_at_startup_cannot_seed_from_pre_zero_meter(feedback, 
     states[RAM] = MockState("unknown")
     report("-5000", source=GRID)
     await coord.async_setup()
-    assert float(states[RAM].state) == 0
+    assert not entry.runtime_data.writes
     switch = VictronCCSwitch(coord, entry, limiter.entity_description)
     switch.async_write_ha_state = MagicMock()
     coord.control_mode = MODE_FORCE_CHARGE
@@ -873,7 +859,8 @@ async def test_quick_toggle_preserves_settled_load_when_ram_stays_at_legacy_targ
 ])
 async def test_force_charge_leaves_known_positive_idle_target(feedback, limiter, site, target, allowance):
     coord, _, clock, report, states, _ = feedback
-    coord.control_mode = MODE_OFF
+    coord.control_mode = MODE_MANUAL
+    await prime_idle(coord)
     coord.idle_setpoint = 25
     coord.max_grid_setpoint = 5000
     coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
@@ -894,6 +881,7 @@ async def test_force_charge_leaves_known_positive_idle_target(feedback, limiter,
 
 async def test_grid_only_charge_uses_settled_nonzero_idle_after_force_charge(feedback, limiter):
     coord, _, clock, report, states, _ = feedback
+    await prime_idle(coord)
     coord.idle_setpoint = 25
     coord.max_grid_setpoint = 5000
     coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
@@ -914,13 +902,15 @@ async def test_grid_only_charge_uses_settled_nonzero_idle_after_force_charge(fee
 
 async def test_idle_edit_does_not_count_an_in_flight_idle_reading_as_site_load(feedback, limiter):
     coord, _, clock, report, states, _ = feedback
-    coord.control_mode = MODE_OFF
+    coord.control_mode = MODE_MANUAL
+    await prime_idle(coord)
     coord.idle_setpoint = 25
     coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
     await coord.async_request_refresh()
     await clock.advance(1)
     report("25", source=GRID)
     coord.idle_setpoint = 125
+    states["number.grid_setpoint"] = MockState("125")
     await coord.async_request_refresh()
     await clock.advance(1)
     report("75", source=GRID)
@@ -942,14 +932,15 @@ async def test_external_ram_change_during_meter_outage_discards_old_load_estimat
     report("unavailable", source=GRID)
     await clock.drain()
     assert float(states[RAM].state) == 0
+    await clock.advance(1)
     states[RAM] = MockState("-5000")
     await coord.async_request_refresh()
-    assert float(states[RAM].state) == 0
     await clock.advance(1)
-    report("-5000", source=GRID)  # Delayed response to the external discharge.
+    report("-5000", source=GRID)
     await clock.drain()
-    assert float(states[RAM].state) == 3000
-    assert limiter.extra_state_attributes["limit_status"] == "battery_contribution_unknown"
+    assert coord.config_entry.runtime_data.control.conflict
+    assert coord.control_mode == MODE_OFF
+    assert float(states[RAM].state) == -5000
 
 
 async def test_releasing_export_floor_uses_the_bounded_ram_response(feedback, limiter):
@@ -1026,7 +1017,8 @@ async def test_failed_positive_idle_write_cannot_become_a_held_charge_command(fe
         await coord.async_request_refresh()
     assert float(states[RAM].state) == 25
     await clock.advance(1)
-    states[RAM] = MockState("25")  # Fresh readback confirms the attempted Idle target.
+    states[RAM] = MockState("25")
+    await clock.advance(6)  # A failed reset requires a verified retry and saved cleanup.
     report("25", source=GRID)
     coord.control_mode = MODE_FORCE_CHARGE
     await limiter.async_turn_on()
@@ -1042,10 +1034,10 @@ async def test_failed_unchanged_keepalive_preserves_settled_load(feedback, limit
     await clock.advance(1)
     report("3000", source=GRID)
     await clock.drain()
-    write = coord.hass.services.async_call.side_effect
-    coord.hass.services.async_call.side_effect = TimeoutError()
+    gx = coord.config_entry.runtime_data
+    gx.fail.add("ram")
     await clock.advance(4)  # Both possible outcomes leave the 3 kW command in effect.
-    coord.hass.services.async_call.side_effect = write
+    gx.fail.clear()
     await clock.advance(1)
     report("1000", source=GRID)
     await clock.drain()
@@ -1121,6 +1113,7 @@ async def test_positive_idle_fallback_releases_on_first_usable_meter(feedback, l
     coord.control_mode = mode
     coord.set_charge_hours([utc_slot("2026-11-03", 12)])
     coord.charge_power = desired
+    await prime_idle(coord)
     coord.idle_setpoint = idle
     coord.max_grid_setpoint = 5000
     coord.setpoint_deadband = 10000
@@ -1131,10 +1124,9 @@ async def test_positive_idle_fallback_releases_on_first_usable_meter(feedback, l
     assert float(states[RAM].state) == coord.data.target_setpoint == idle
     assert coord.data.desired_action == "idle"
     if not timeout:
-        coord.hass.services.async_call.reset_mock()
+        coord.config_entry.runtime_data.writes.clear()
         await clock.advance(5)
-        assert any(call.args[2].get("entity_id") == RAM
-                   for call in coord.hass.services.async_call.await_args_list)
+        assert ("ram", idle) in coord.config_entry.runtime_data.writes
     for _ in range(6):
         await clock.advance(1)
         report(states[RAM].state, source=GRID)
@@ -1204,17 +1196,16 @@ async def test_new_charge_edit_survives_ambiguous_report_in_same_refresh(feedbac
     coord.charge_power = 1000
     await clock.advance(1, drain=False)
     if in_flight:
-        write = coord.hass.services.async_call.side_effect
-
-        async def report_during_write(domain, service, data, **kwargs):
-            if data.get("entity_id") == RAM and data["value"] == 1000:
-                report("2500", source=GRID, notify=False)
-            await write(domain, service, data, **kwargs)
-
-        coord.hass.services.async_call.side_effect = report_during_write
+        gx = coord.config_entry.runtime_data
+        started, release = gx.saving = asyncio.Event(), asyncio.Event()
+        updating = asyncio.create_task(coord.async_request_refresh())
+        await asyncio.wait_for(started.wait(), 1)
+        report("2500", source=GRID, notify=False)
+        release.set()
+        await updating
     else:
         report("2500", source=GRID, notify=False)
-    await coord.async_request_refresh()
+        await coord.async_request_refresh()
     for meter in ("3000", "2000", "1000"):
         await clock.advance(5)
         report(meter, source=GRID)
@@ -1396,3 +1387,24 @@ async def test_two_pending_targets_cannot_identify_load_before_the_revised_targe
     assert low <= 3800 < 4400 <= high
     assert float(states[RAM].state) == 4800
     assert limiter.extra_state_attributes["estimated_charge_w"] is None
+
+
+async def test_external_meter_loss_preempts_pending_charge(feedback, limiter):
+    coord, _, clock, report, _, _ = feedback
+    coord.control_mode = MODE_OFF
+    coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
+    report("100", source=GRID)
+    await limiter.async_turn_on()
+    await clock.drain()
+    coord.control_mode = MODE_FORCE_CHARGE
+    gx = coord.config_entry.runtime_data
+    started, release = gx.saving = asyncio.Event(), asyncio.Event()
+    refreshing = asyncio.create_task(coord.async_request_refresh())
+    await asyncio.wait_for(started.wait(), 1)
+    report("unavailable", source=GRID)
+    release.set()
+    await refreshing
+    await clock.drain()
+    assert not any(role == "ram" and watts > 0 for role, watts in gx.writes)
+    assert coord.data.desired_action == "idle"
+    assert coord.data.target_setpoint == coord.idle_setpoint

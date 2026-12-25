@@ -223,7 +223,7 @@ class GridEnergyCostSensor(VictronCCBaseRestoreSensor):
 
     @property
     def available(self) -> bool:
-        return bool(self._source_entities) and super().available
+        return (self.coordinator.import_configured or self.coordinator.export_configured) and super().available
 
     async def async_added_to_hass(self) -> None:
         """Restore cumulative EUR value and last kWh baseline."""
@@ -324,7 +324,7 @@ class GridEnergySensor(VictronCCBaseRestoreSensor):
 
     @property
     def available(self) -> bool:
-        return bool(self._source_entities) and super().available
+        return (self.coordinator.import_configured or self.coordinator.export_configured) and super().available
 
     @property
     def _source_entities(self) -> list[str]:
@@ -789,10 +789,6 @@ class GridFeedInStatusSensor(VictronCCBaseSensor):
     @callback
     def _handle_coordinator_update(self) -> None:
         data: ChargeControlData | None = self.coordinator.data
-        if data is None:
-            self._attr_native_value = "default"
-        else:
-            self._attr_native_value = "reduced" if data.grid_feed_in_active else "default"
         self._attr_extra_state_attributes = {
             "applied_max_grid_feed_in": data.applied_max_grid_feed_in if data else None,
         }
@@ -803,6 +799,8 @@ class GridFeedInStatusSensor(VictronCCBaseSensor):
         data = self.coordinator.data
         if data is None:
             return "default"
+        if data.grid_feed_in_price_unavailable:
+            return "Price unavailable"
         return "reduced" if data.grid_feed_in_active else "default"
 
 

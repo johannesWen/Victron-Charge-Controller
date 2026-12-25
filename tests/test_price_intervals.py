@@ -95,7 +95,7 @@ def test_plan_exposes_directional_prices_when_a_formula_is_set(controller, buy, 
 
 
 @pytest.mark.parametrize("relative", [False, True])
-def test_independent_forecasts_keep_native_budgets_and_resolve_overlaps(controller, relative):
+async def test_independent_forecasts_keep_native_budgets_and_resolve_overlaps(controller, relative):
     controller.update_entity_references({
         **controller.config_entry.data, "epex_export_entity": "sensor.sell_back",
         "import_price_formula": "price + 5", "export_price_formula": "-price",
@@ -121,7 +121,8 @@ def test_independent_forecasts_keep_native_budgets_and_resolve_overlaps(controll
     ]
     controller.grid_feed_in_control_enabled = True
     controller.grid_feed_in_price_threshold = 0
-    assert controller._is_reduced_feed_in_mode(controller._get_current_price_ct())
+    await controller.async_refresh()
+    assert controller.data.grid_feed_in_active
     sources.pop("sensor.sell_back")
     view = controller._step_load_epex_view()
     assert view.eur_per_kwh == 0.05 and view.export_eur_per_kwh is None
@@ -448,7 +449,9 @@ async def test_v2_restart_and_fixed_overlay_retraction(controller, mock_store):
     restarted.calculate_auto_schedule = MagicMock()
     await restarted._async_load_schedule()
     assert restarted.discharge_hours == controller.discharge_hours
-    assert restarted._discharge_release_pending
+    with pytest.raises(ServiceValidationError):
+        await restarted.async_set_mode(MODE_MANUAL)
+    assert restarted.config_entry.runtime_data.writes == []
     restarted.calculate_auto_schedule.assert_not_called()
     restarted.set_active_fixed_plan(None)
     assert restarted.charge_hours == [utc_slot(DAY, 10, 15, 15)]

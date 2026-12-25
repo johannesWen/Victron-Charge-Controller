@@ -1,6 +1,7 @@
 """Event-loop owner of direct GX control, watchdog and cleanup."""
 
 import asyncio
+import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from time import monotonic
@@ -19,10 +20,12 @@ from .metrics import Reading, Status
 class Targets:
     """Planner decision. Missing RAM means Idle, other omissions leave settings alone."""
 
-    ram: int | None = None
-    feed_in: int | None = None
+    ram: int | float | None = None
+    feed_in: int | float | None = None
     hold: bool = False
     dc_pv: bool | None = None
+    deadband: float = 0
+    price_unavailable: bool = False
 
 
 _STORAGE_ERROR = "Uncertain GX control storage"
@@ -40,15 +43,14 @@ class Control:
         self, client: GXClient, state: dict | None, save: Callable[[dict], Awaitable[None]],
         notify: Callable[[], None], *, clock: Callable[[], float] = monotonic,
         grace: int = DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
+        configured: bool = True,
         idle: int | float = DEFAULT_IDLE_SETPOINT,
         minimum: int | float = DEFAULT_MIN_GRID_SETPOINT,
         maximum: int | float = DEFAULT_MAX_GRID_SETPOINT,
     ) -> None:
-        if not minimum <= 0 <= maximum:
-            raise ValueError("Grid limits must permit zero")
-        self._minimum = minimum
-        self._maximum = maximum
-        self._idle = min(max(idle, minimum), maximum)
+        self._configured = configured
+        self.set_limits(idle, minimum, maximum)
+        self.ram_sent: Callable[[float | None, int, float], None] | None = None
         self._targets = Targets()
         self._closing = False
         self._ram: int | None = None
@@ -57,6 +59,7 @@ class Control:
         self._hold = self._issued_hold = self._releasing = False
         self._permanent = False
         self._feed_unverified = False
+        self._confirmed_limit: float | None = None
         self._flash_after = 0.0
         self._failed_ram = 0
         self._last_failure = None
@@ -82,8 +85,16 @@ class Control:
         self.warnings: dict[str, str] = {}
         self.blocker: str | None = None
         if state != {}:
+            # Records predating price control contain only safety obligations.
+            if isinstance(state, dict):
+                state = {"confirmed_limit": None, **state}
             if (
                 isinstance(state, dict) and state.keys() == self._record().keys()
+                and (
+                    state["confirmed_limit"] is None
+                    or type(state["confirmed_limit"]) in (int, float)
+                    and (state["confirmed_limit"] == -1 or 0 <= state["confirmed_limit"] < math.inf)
+                )
                 and (
                     state["reason"] is None and state["previous_mode"] is None
                     and not state["conflict"]
@@ -104,6 +115,7 @@ class Control:
                 self._hold = self._issued_hold = self._releasing = state["hold"]
                 self._permanent = state["permanent"]
                 self._feed_unverified = state["feed_unverified"]
+                self._confirmed_limit = state["confirmed_limit"]
                 if self._permanent:
                     # Monotonic retry deadlines cannot cross a restart.
                     self._flash_after = clock() + 60
@@ -114,6 +126,23 @@ class Control:
             else:
                 self._saved = None
                 self.reason = _STORAGE_ERROR
+
+    def set_limits(self, idle: float, minimum: float, maximum: float) -> None:
+        """Apply restored limits without changing operator settings."""
+        if not minimum <= 0 <= maximum:
+            raise ValueError("Grid limits must permit zero")
+        self._minimum = minimum
+        self._maximum = maximum
+        self._idle = min(max(idle, minimum), maximum)
+
+    def now(self) -> float:
+        """Monotonic time on the same clock as GX reports and commands."""
+        return self._clock()
+
+    @property
+    def waiting_for_idle(self) -> bool:
+        """A missing or mismatched permanent fallback invalidates active feedback."""
+        return self._permanent
 
     @property
     def latched(self) -> bool:
@@ -138,7 +167,7 @@ class Control:
         return dict(
             reason=self.reason, previous_mode=self.previous_mode,
             permanent=self._permanent, conflict=self.conflict, ram=self._ram, hold=self._hold,
-            feed_unverified=self._feed_unverified,
+            feed_unverified=self._feed_unverified, confirmed_limit=self._confirmed_limit,
             recheck_ram=self._deviation is not None and not self.conflict,
         )
 
@@ -198,7 +227,13 @@ class Control:
     def _idle_target(self, status: Status) -> int | None:
         # Cancelling an outstanding feed-in change cannot authorize export.
         limit = None if self._feed_unverified else status.readings["feed_in"].value
-        return self.commands.effective("permanent", _cap_export(self._idle, limit))
+        return self.commands.effective("permanent", self._bounded_export(self._idle, limit))
+
+    def _bounded_export(self, target: float, limit: float | None) -> float:
+        """During a price outage even a changed GX setting cannot relax the last clamp."""
+        if self._targets.price_unavailable and self._confirmed_limit is not None:
+            target = _cap_export(target, self._confirmed_limit)
+        return _cap_export(target, limit)
 
     def _ensure_idle(self, status: Status) -> int | None:
         """Only correct a fresh difference, at most once per minute."""
@@ -273,7 +308,12 @@ class Control:
             previous is None or previous.value != target or previous.sent_at is None
             or self._clock() >= previous.sent_at + RAM_REFRESH_SECONDS
         ):
+            prior = self._issued_ram
+            if role == "ram" and prior is None and (status := self._client.status):
+                prior = status.readings["ram"].value
             command = self.commands.send(role, target)
+            if role == "ram" and self.ram_sent and command.state == "sent":
+                self.ram_sent(prior, command.value, command.sent_at)
             if role == "ram" and self.mode != MODE_OFF and command.sent_at is not None:
                 if self._issued_ram != command.value:
                     self._ram_confirmed = False
@@ -339,7 +379,14 @@ class Control:
     def _active(self, status: Status) -> None:
         limit = self._setting(status, "feed_in", self._targets.feed_in)
         self._feed_unverified = limit is None
+        if limit is not None and (
+            self._targets.feed_in is not None
+            or self._targets.price_unavailable and self._confirmed_limit is None
+        ):
+            self._confirmed_limit = limit
         idle = self._ensure_idle(status)
+        # An owned hold still needs refresh or release while Idle is being corrected.
+        self._discharge(status, self._targets.hold and (idle is not None or self._issued_hold))
         if idle is None:
             # A prior confirmed RAM command is still needed for takeover checks.
             self.blocker = "Waiting for permanent Idle"
@@ -348,14 +395,23 @@ class Control:
             return
         if self._targets.dc_pv is not None and (not self._targets.dc_pv or limit is not None):
             self._setting(status, "dc_pv", int(self._targets.dc_pv))
-        self._discharge(status, self._targets.hold)
         target = self._targets.ram
         requested = idle if target is None else min(max(target, self._minimum), self._maximum)
-        effective = self.commands.effective("ram", _cap_export(requested, limit))
+        effective = self.commands.effective("ram", self._bounded_export(requested, limit))
         if effective is None:
             self.blocker = "RAM target unavailable"
             if "ram" not in self.commands.latest:
                 self.commands.block("ram", requested, self.blocker)
+            return
+        prior = self.commands.latest.get("ram")
+        if (
+            prior and prior.state == "confirmed" and prior.value != effective
+            and prior.requested != requested
+            and abs(prior.value - effective) <= self._targets.deadband
+            and self._clock() < prior.sent_at + RAM_REFRESH_SECONDS
+            and self._minimum <= prior.value <= self._maximum
+            and self.commands.effective("ram", self._bounded_export(prior.value, limit)) == prior.value
+        ):
             return
         self._ram = effective
         if self._saved != self._record() or self._saving:
@@ -395,6 +451,8 @@ class Control:
             status = None
         if self._saved is None:
             self.blocker = _STORAGE_ERROR
+        elif not self._configured:
+            self.blocker = "Incomplete GX configuration"
         elif status is None:
             self.blocker = "GX disconnected"
         elif not status.guards.clear:
@@ -409,7 +467,7 @@ class Control:
             if not status or not status.guards.clear or self._clock() >= self._grace:
                 self._stop(self.blocker)
 
-        if status and status.guards.clear and self._saved is not None:
+        if self._configured and status and status.guards.clear and self._saved is not None:
             self.commands.tick()
             self._warnings()
             if self.mode != MODE_OFF:
@@ -420,7 +478,7 @@ class Control:
                 elif not self.blocker:
                     self._active(status)
         outstanding = self.latched or self._hold or self._ram is not None or self._permanent
-        record = self._record() if outstanding else {}
+        record = self._record() if outstanding or self._confirmed_limit is not None else {}
         if self._saved is not None and not self._saving and record != self._saved:
             self._saving = asyncio.create_task(self._store(record))
         notice = (self.mode, self.reason, self.conflict, self.cleanup, self.blocker, self.warnings.copy())
@@ -434,7 +492,7 @@ class Control:
             if self.mode != MODE_OFF:
                 self._stop()
         elif (
-            self._closing or mode not in CONTROL_MODES or self.latched or self.cleanup
+            not self._configured or self._closing or mode not in CONTROL_MODES or self.latched or self.cleanup
             or self.mode == MODE_OFF and self._saving
         ):
             return False

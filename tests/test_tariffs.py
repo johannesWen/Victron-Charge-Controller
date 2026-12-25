@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import timedelta
@@ -29,7 +28,7 @@ from custom_components import victron_charge_control
 from custom_components.victron_charge_control.const import CONF_REPLAN_TARIFFS, DOMAIN
 from custom_components.victron_charge_control.sensor import GridEnergyCostSensor
 
-from .conftest import MOCK_CONFIG_DATA_WITH_COST
+from .policy_gx import PolicyGX
 
 BUY = "text.victron_charge_control_buy_price"
 SELL = "text.victron_charge_control_sell_price"
@@ -74,29 +73,35 @@ def start_hass(tmp_path, monkeypatch, unused_tcp_port):
         if sell_back is not None:
             hass.states.async_set("sensor.sell_back", sell_back, {"unit_of_measurement": "EUR/kWh"})
 
-        async def set_number(call):
-            hass.states.async_set(call.data["entity_id"], str(call.data["value"]))
+        def simulated_gx(data, on_report, **kwargs):
+            start.gx = PolicyGX(hass, data, on_report)
+            return start.gx
+
+        monkeypatch.setattr(
+            "custom_components.victron_charge_control.victron.runtime.GXClient", simulated_gx,
+        )
 
         assert await async_setup_component(hass, "http", {
             "http": {"server_host": "127.0.0.1", "server_port": unused_tcp_port},
         })
-        assert await async_setup_component(hass, "number", {})
-        hass.services.async_register("number", "set_value", set_number)
         entry = None
         try:
-            if pricing is not None:
-                flow = hass.config_entries.flow
-                form = await flow.async_init(DOMAIN, context={"source": "user"})
-                form = await flow.async_configure(form["flow_id"], {"next_step_id": "entities"})
-                result = await flow.async_configure(form["flow_id"], {
-                    **MOCK_CONFIG_DATA_WITH_COST, **pricing,
-                })
-                assert result["type"] == "create_entry"
-                entry = result["result"]
-            elif not hass.config_entries.async_entries(DOMAIN):
+            if not hass.config_entries.async_entries(DOMAIN):
+                data = {
+                    "installation_id": "aabbccddeeff",
+                    "security": "plaintext",
+                    "binding": {
+                        "settings": "0", "hub4": "0",
+                        "recovery": bool((pricing or {}).get("gx_minimum_soc_entity")),
+                    },
+                    "epex_spot_entity": "sensor.epex_spot",
+                    "grid_consumption_entity": "sensor.grid_consumption_kwh",
+                    "grid_feed_in_energy_entity": "sensor.grid_feed_in_kwh",
+                    **(pricing or {}),
+                }
                 entry = ConfigEntry(
                     domain=DOMAIN, title="Victron Charge Control",
-                    data=MOCK_CONFIG_DATA_WITH_COST, options={"use_solcast_forecast": False},
+                    data=data, options={"use_solcast_forecast": False},
                     version=1, minor_version=1, source="user", unique_id=DOMAIN,
                     discovery_keys=MappingProxyType({}), subentries_data=None,
                 )
@@ -271,8 +276,7 @@ async def test_history_tariffs_apply_to_new_deltas_and_survive_restart(start_has
         assert _history(hass) == pytest.approx((0.885, 0.60, 6, 4))
 
 
-@pytest.mark.parametrize("route", ["text", "options", "reconfigure"])
-async def test_tariff_edits_replan_auto_and_publish_rates(start_hass, route):
+async def test_tariff_edits_replan_auto_and_publish_rates(start_hass):
     initial = {"import_price_formula": "price + 20", "export_price_formula": "0"}
     async with start_hass(100, 20, "5", pricing=initial) as (hass, coordinator):
         publish_intervals(hass)
@@ -280,24 +284,8 @@ async def test_tariff_edits_replan_auto_and_publish_rates(start_hass, route):
         await coordinator.async_refresh()
         assert priced_actions(hass) == ["idle", "idle"]
         entry = coordinator.config_entry
-        updated = {"import_price_formula": "price", "export_price_formula": "price + 8"}
-        if route == "text":
-            await set_tariff(hass, BUY, "price")
-            await set_tariff(hass, SELL, "price + 8")
-            form = await hass.config_entries.options.async_init(entry.entry_id)
-            for field in form["data_schema"].schema:
-                if field.schema in updated:
-                    assert field.description["suggested_value"] == updated[field.schema]
-        else:
-            if route == "options":
-                flow = hass.config_entries.options
-                form = await flow.async_init(entry.entry_id)
-            else:
-                flow = hass.config_entries.flow
-                form = await flow.async_init(DOMAIN, context={"source": route, "entry_id": entry.entry_id})
-            result = await flow.async_configure(form["flow_id"], {**entry.data, **updated})
-            assert result["type"] == ("create_entry" if route == "options" else "abort")
-            await hass.async_block_till_done()
+        await set_tariff(hass, BUY, "price")
+        await set_tariff(hass, SELL, "price + 8")
         assert hass.states.get(BUY).state == entry.data["import_price_formula"] == "price"
         assert hass.states.get(SELL).state == entry.data["export_price_formula"] == "price + 8"
         assert CONF_REPLAN_TARIFFS not in entry.data
@@ -361,34 +349,16 @@ async def test_legacy_fixed_input_migrates_before_first_delta(start_hass, restar
 
 
 @pytest.mark.parametrize("already_pending", [False, True])
-async def test_options_save_during_inflight_refresh_prices_next_reading_once(start_hass, monkeypatch, already_pending):
+async def test_tariff_edit_before_new_reading_prices_delta_once(start_hass, already_pending):
     async with start_hass(100, 20, "5") as (hass, coordinator):
         if already_pending:
             await select_mode(hass, "auto")
             await set_tariff(hass, BUY, "10")
             assert coordinator.config_entry.data[CONF_REPLAN_TARIFFS]
-        entered, released = asyncio.Event(), asyncio.Event()
-
-        async def slow_write(**kwargs):
-            entered.set()
-            await released.wait()
-
-        monkeypatch.setattr(coordinator, "_apply_dc_coupled_feed_in", slow_write)
-        running = hass.async_create_task(coordinator.async_refresh())
-        await asyncio.wait_for(entered.wait(), 2)
-        entry = coordinator.config_entry
-        flow = hass.config_entries.options
-        try:
-            form = await flow.async_init(entry.entry_id)
-            result = await flow.async_configure(form["flow_id"], {
-                **MOCK_CONFIG_DATA_WITH_COST, "import_price_formula": "25",
-            })
-            assert result["type"] == "create_entry"
-            hass.states.async_set("sensor.grid_consumption_kwh", "101")
-        finally:
-            released.set()
-        await running
-        await hass.async_block_till_done()
+        await set_tariff(hass, BUY, "25")
+        hass.states.async_set("sensor.grid_consumption_kwh", "101")
+        await coordinator.async_refresh()
+        await coordinator.async_refresh()
         assert _history(hass) == pytest.approx((0.25, 0, 1, 0))
 
 
@@ -561,14 +531,19 @@ async def test_tariff_edits_queued_behind_another_store_writer(start_hass, mock_
         assert CONF_REPLAN_TARIFFS not in coordinator.config_entry.data
 
 
-@pytest.mark.parametrize(("held", "cleanup_fails"), [(False, False), (True, False), (True, True)])
-async def test_ha_stop_during_tariff_write_preserves_discharge_ownership(start_hass, monkeypatch, held, cleanup_fails):
+@pytest.mark.parametrize(("held", "cleanup_fails", "unload"), [
+    (False, False, False), (True, False, False), (True, True, False), (True, False, True),
+])
+async def test_ha_stop_during_tariff_write_preserves_discharge_ownership(
+    start_hass, monkeypatch, held, cleanup_fails, unload,
+):
     ram = "number.ac_grid_setpoint"
     limit = "number.max_discharge_power"
-    marker = "discharge_release_entity"
     monkeypatch.setattr("custom_components.victron_charge_control.coordinator.Store", Store)
-    pricing = {"max_discharge_power_entity": limit, "import_price_formula": "5" if held else "25"}
-    async with start_hass(100, 20, "5", pricing=pricing, max_discharge_power=800) as (hass, coordinator):
+    pricing = {"import_price_formula": "5" if held else "25"}
+    async with start_hass(
+        100, 20, "5", pricing=pricing, max_discharge_power=-1 if held else 800,
+    ) as (hass, coordinator):
         hour = dt_util.now().replace(minute=0, second=0, microsecond=0)
         hass.states.async_set("sensor.epex_spot", "5", {
             "unit_of_measurement": "ct/kWh",
@@ -585,18 +560,12 @@ async def test_ha_stop_during_tariff_write_preserves_discharge_ownership(start_h
         assert float(hass.states.get(limit).state) == (0 if held else 800)
 
         started, release, idle = asyncio.Event(), asyncio.Event(), asyncio.Event()
-        written = []
         store = coordinator._store
         write = store._async_write_data
 
         async def stall_write(data):
-            written.append(data["data"][marker])
             started.set()
             await release.wait()
-            if held and data["data"][marker] is None:
-                assert hass.state is CoreState.final_write
-                if cleanup_fails:
-                    return
             await write(data)
 
         monkeypatch.setattr(store, "_async_write_data", stall_write)
@@ -613,30 +582,34 @@ async def test_ha_stop_during_tariff_write_preserves_discharge_ownership(start_h
                     idle.set()
 
             async_track_state_change_event(hass, [ram], observe_ram)
-            stop = asyncio.create_task(hass.async_stop(force=True))
+            if cleanup_fails:
+                start_hass.gx.fail.add("hold")
+            stop = asyncio.create_task(
+                hass.config_entries.async_unload(coordinator.config_entry.entry_id)
+                if unload else hass.async_stop(force=True)
+            )
             await asyncio.wait_for(idle.wait(), 3)
-            assert float(hass.states.get(limit).state) == (-1 if held else 800)
+            remaining = 0 if cleanup_fails else -1 if held else 800
+            assert float(hass.states.get(limit).state) == remaining
             assert not stop.done()
         finally:
             release.set()
         await asyncio.wait_for(stop, 5)
         if not held:
-            assert limit not in written
-        expected_marker = limit if cleanup_fails else None
-        assert json.loads(Path(store.path).read_text())["data"][marker] == expected_marker
-        assert coordinator._discharge_release_entity == expected_marker
+            assert not any(role == "hold" for role, _ in start_hass.gx.writes)
 
-    # Boot after the Charge window. Only a failed durable cleanup should replay a release.
+    # Boot after the Charge window. Retry only an outstanding, owned hold.
     monkeypatch.setattr(dt_util, "now", lambda time_zone=None: (hour + timedelta(hours=2)).astimezone(time_zone))
-    async with start_hass(100, 20, "5", max_discharge_power=800) as (hass, _):
-        assert float(hass.states.get(limit).state) == (-1 if cleanup_fails else 800)
+    async with start_hass(100, 20, "5", max_discharge_power=remaining) as (hass, _):
+        assert float(hass.states.get(limit).state) == (-1 if held else 800)
+        assert (("hold", -1) in start_hass.gx.writes) == cleanup_fails
 
 
 @pytest.mark.parametrize("discharge_limit", ["unused", "held", "new_hold"])
 async def test_watchdog_corrects_ram_during_stalled_tariff_saves(start_hass, mock_store, monkeypatch, discharge_limit):
     ram = "number.ac_grid_setpoint"
     limit = "number.max_discharge_power"
-    pricing = {"max_discharge_power_entity": limit} if discharge_limit != "unused" else {}
+    pricing = {}
     if discharge_limit == "new_hold":
         pricing["import_price_formula"] = "25"
     async with start_hass(100, 20, "5", pricing=pricing) as (hass, coordinator):
@@ -678,7 +651,8 @@ async def test_watchdog_corrects_ram_during_stalled_tariff_saves(start_hass, moc
                 await asyncio.wait_for(set_tariff(hass, BUY, value), 2)
             assert hass.states.get(RATE).attributes["import_price_eur_per_kwh"] == -0.02
             assert float(hass.states.get(ram).state) == 3000
-            assert float(hass.states.get(limit).state) == (0 if discharge_limit == "held" else -1)
+            # GX obligations are stored independently, even during a blocked tariff save.
+            assert float(hass.states.get(limit).state) == (-1 if discharge_limit == "unused" else 0)
             assert wrote == ["0"]
             assert coordinator.config_entry.data[CONF_REPLAN_TARIFFS]
 

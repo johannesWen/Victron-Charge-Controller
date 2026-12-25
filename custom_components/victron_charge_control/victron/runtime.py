@@ -4,12 +4,14 @@ from dataclasses import asdict
 from datetime import timedelta
 import logging
 from pathlib import Path
+from time import monotonic
+from typing import TYPE_CHECKING
 
 import voluptuous as vol
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
-from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse, callback
+from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse, callback, valid_entity_id
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_track_time_interval
@@ -18,11 +20,14 @@ from homeassistant.helpers.storage import Store
 
 from ..const import (
     CONF_SAFETY_STARTUP_GRACE_SECONDS, DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
-    DOMAIN, MODE_MANUAL, MODE_OFF,
+    CONF_EPEX_SPOT_ENTITY, CONTROL_MODES, DOMAIN, MODE_OFF, RAM_REFRESH_SECONDS,
 )
 from .client import GXClient
 from .control import Control
-from .metrics import RUNTIME_GUARD_PATHS, Reading
+from .metrics import ROLES, RUNTIME_GUARD_PATHS, Reading, valid_instance
+
+if TYPE_CHECKING:
+    from ..coordinator import VictronChargeControlCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -43,6 +48,17 @@ class GXRuntime:
             "settings": binding.get("settings"),
             "hub4": binding.get("hub4"),
         }
+        source = entry.data.get(CONF_EPEX_SPOT_ENTITY)
+        self.configured = (
+            isinstance(source, str) and source.startswith("sensor.") and valid_entity_id(source)
+            and all(valid_instance(binding.get(key)) for key in ("settings", "hub4"))
+        )
+        self.coordinator: VictronChargeControlCoordinator | None = None
+        # GX synchronizes before the HA platforms restore their SOC limits.
+        self._startup_soc: list[tuple[str, str, Reading]] = []
+        self._minimum_path = ROLES["minimum_soc"].path.format(binding.get("settings"))
+        self._ready = False
+        self._next_update = 0.0
         self.control: Control | None = None
         self._stopping = False
         self._cancel_timer = None
@@ -80,8 +96,13 @@ class GXRuntime:
             _LOGGER.exception("Cannot restore GX control state")
         return None
 
-    def _report(self, path: str, _reading: Reading) -> None:
-        if self.control:
+    def _report(self, path: str, reading: Reading) -> None:
+        if self.coordinator:
+            self.coordinator.gx_report(path, reading)
+        elif not self._ready and self.configured and path in (ROLES["soc"].path, self._minimum_path):
+            if generation := self._client.generation:
+                self._startup_soc.append((generation, path, reading))
+        if self._ready:
             self.control.tick()
         # Only path support survives reload, never a previous session's value.
         if (
@@ -105,6 +126,7 @@ class GXRuntime:
             # Show pending stops during setup retries, even while the GX is offline.
             self.control = Control(
                 self._client, state, self._save, self._notify,
+                configured=self.configured,
                 grace=self.entry.options.get(
                     CONF_SAFETY_STARTUP_GRACE_SECONDS, DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
                 ),
@@ -112,25 +134,47 @@ class GXRuntime:
             if state != {} and self.status is None:
                 self.control.tick()
         # Leave restored cleanup to the first report or timer after setup.
-        if self.control.cleanup:
-            self._notify()
-        else:
+        if not self.configured:
+            self._ready = True
             self.control.tick()
+        elif self.control.cleanup:
+            self._notify()
         self._cancel_timer = async_track_time_interval(hass, self._tick, timedelta(milliseconds=100))
         self.entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self.stop))
         async_register_admin_service(
             hass, DOMAIN, "set_gx_mode", self._set_mode,
-            vol.Schema({vol.Required("mode"): vol.In((MODE_OFF, MODE_MANUAL))}),
+            vol.Schema({vol.Required("mode"): vol.In(CONTROL_MODES)}),
         )
         async_register_admin_service(
             hass, DOMAIN, "gx_control_status", self._status, supports_response=SupportsResponse.ONLY,
         )
 
+    def attach(self, coordinator: "VictronChargeControlCoordinator") -> None:
+        """Restore Idle and grid limits before even the first cleanup attempt."""
+        self.control.set_limits(
+            coordinator.idle_setpoint, coordinator.min_grid_setpoint, coordinator.max_grid_setpoint,
+        )
+        self.coordinator = coordinator
+        generation = self._client.generation
+        for session, path, reading in self._startup_soc:
+            if session == generation:
+                coordinator.gx_report(path, reading)
+        self._startup_soc.clear()
+        self._ready = True
+        self.control.tick()
+
     @callback
     def _tick(self, _now) -> None:
+        if not self._ready:
+            return
+        if self.coordinator and (now := monotonic()) >= self._next_update:
+            self._next_update = now + RAM_REFRESH_SECONDS
+            self.coordinator.gx_tick()
         self.control.tick()
 
     def _notify(self) -> None:
+        if self.coordinator:
+            self.coordinator.gx_notify()
         control = self.control
         notification_id = f"{DOMAIN}_gx_{self.entry.entry_id}"
         issue_id = f"gx_conflict_{self.entry.entry_id}"
@@ -173,12 +217,11 @@ class GXRuntime:
 
     async def _set_mode(self, call: ServiceCall) -> None:
         mode = call.data["mode"]
-        accepted = self.control.select(mode)
-        await self.control.flush()
-        if not accepted or self.control.mode != mode:
-            raise ServiceValidationError(
-                self.control.reason or self.control.blocker or "GX control cannot start during cleanup"
-            )
+        if self.coordinator is None or self._stopping:
+            if mode != MODE_OFF:
+                raise ServiceValidationError("Complete GX setup before selecting an active mode")
+            return
+        await self.coordinator.async_set_mode(mode)
 
     async def _status(self, _call: ServiceCall) -> dict:
         control = self.control
@@ -198,11 +241,13 @@ class GXRuntime:
         if self._stopping:
             return
         self._stopping = True
+        self.coordinator = None
         try:
             if self._cancel_timer:
                 self.hass.services.async_remove(DOMAIN, "set_gx_mode")
                 self.hass.services.async_remove(DOMAIN, "gx_control_status")
                 self._cancel_timer()
-                await self.control.shutdown()
+                if self._ready:
+                    await self.control.shutdown()
         finally:
             await self._client.stop()

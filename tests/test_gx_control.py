@@ -754,3 +754,61 @@ async def test_manual_after_clean_off_does_not_inherit_ram_cleanup_confirmation(
     await control.flush()
     assert gx.writes == [("ram", 1000), ("ram", 0), ("ram", 0)]
     assert not control.blocker
+
+
+async def test_owned_hold_refresh_and_release_do_not_wait_for_idle_verification():
+    gx = GX()
+    gx.sample(permanent=50)
+    control = gx.control()
+    request = Targets(ram=1000, hold=True)
+    control.select("manual", request)
+    await control.flush()
+    assert gx.writes == [("permanent", 0)]
+    gx.now = 1
+    gx.sample(permanent=0)
+    control.tick()
+    await control.flush()
+    assert ("hold", 0) in gx.writes
+    gx.now = 2
+    gx.sample(hold=0, ram=1000)
+    control.tick()
+    gx.writes.clear()
+    gx.now = 6
+    gx.sample(permanent=50)
+    control.tick()
+    await control.flush()
+    assert gx.writes == [("hold", 0)]
+    gx.now = 7
+    gx.sample(hold=0)
+    control.select("manual", Targets(ram=1000))
+    await control.flush()
+    assert gx.writes == [("hold", 0), ("hold", -1)]
+
+
+async def test_price_outage_cannot_relax_an_export_clamp_across_off_and_restart():
+    gx = GX()
+    gx.sample(feed_in=400)
+    control = gx.control()
+    control.select("force_discharge", Targets(ram=-3000, feed_in=400))
+    await control.flush()
+    assert gx.writes == [("ram", -400)]
+    gx.now = 1
+    gx.sample(ram=-400, feed_in=5000)
+    outage = Targets(ram=-3000, price_unavailable=True)
+    control.select("force_discharge", outage)
+    control.select("off")
+    gx.now = 2
+    gx.sample(ram=0)
+    control.tick()
+    await control.flush()
+    assert not control.cleanup
+    gx.writes.clear()
+    resumed = gx.control()
+    assert resumed.select("force_discharge", outage)
+    await resumed.flush()
+    assert gx.writes == [("ram", -400)]
+    gx.now = 3
+    gx.sample(ram=-400)
+    resumed.select("force_discharge", Targets(ram=-3000, feed_in=5000))
+    await resumed.flush()
+    assert gx.writes[-1] == ("ram", -3000)

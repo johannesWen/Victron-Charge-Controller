@@ -18,18 +18,10 @@ from custom_components.victron_charge_control.const import (
     ACTION_DISCHARGE,
     ACTION_IDLE,
     ACTION_PV_CHARGE,
-    CONF_DC_COUPLED_PV_FEED_IN_ENTITY,
-    CONF_SAFETY_STARTUP_GRACE_SECONDS,
     CONF_SOLAR_SURPLUS_ENTITY,
     CONF_USE_SOLCAST_FORECAST,
     DEFAULT_CHARGE_POWER,
-    DEFAULT_DEADBAND,
-    DEFAULT_DISCHARGE_POWER,
-    DEFAULT_IDLE_SETPOINT,
-    DEFAULT_MAX_GRID_SETPOINT,
-    DEFAULT_MIN_GRID_SETPOINT,
     DEFAULT_PV_CHARGE_SHARE,
-    DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
     MODE_AUTO,
     MODE_FORCE_CHARGE,
     MODE_FORCE_DISCHARGE,
@@ -38,7 +30,6 @@ from custom_components.victron_charge_control.const import (
 )
 from custom_components.victron_charge_control.coordinator import (
     ChargeControlData,
-    ScheduleSlot,
     VictronChargeControlCoordinator,
 )
 from custom_components.victron_charge_control.forecast import ForecastSnapshot
@@ -47,7 +38,6 @@ from custom_components.victron_charge_control.solar import sample_solar_surplus
 from .conftest import (
     MOCK_CONFIG_DATA,
     MOCK_CONFIG_DATA_WITH_COST,
-    MOCK_CONFIG_DATA_WITH_DC_FEED_IN,
     MOCK_CONFIG_DATA_WITH_SOLAR,
     MockConfigEntry,
     MockState,
@@ -65,22 +55,20 @@ class TestForecastLifecycle:
     ):
         mock_config_entry.options[CONF_USE_SOLCAST_FORECAST] = enabled
         coord = VictronChargeControlCoordinator(mock_hass, mock_config_entry)
-        await coord._async_load_schedule()
-        coord.data = ChargeControlData()
-        coord.control_mode = MODE_FORCE_CHARGE
-        coord.forecast_coordinator.data = ForecastSnapshot(status=status, usable=status == "ready")
-        mock_hass.states.get.return_value = MockState("50")
-        slots = [utc_slot("2099-01-01", 4)]
-        coord._charge_hours = list(slots)
-        coord._safety_startup_deadline = None
-
-        data = await coord._async_update_data()
-
-        assert data.desired_action == ACTION_CHARGE
-        assert data.target_setpoint == DEFAULT_CHARGE_POWER
-        assert coord.control_mode == MODE_FORCE_CHARGE
-        assert coord._charge_hours == slots
-        assert all(call.args[0] != "persistent_notification" for call in mock_hass.services.async_call.call_args_list)
+        coord.async_request_refresh = coord.async_refresh
+        await coord.async_setup()
+        try:
+            coord.forecast_coordinator.data = ForecastSnapshot(status=status, usable=status == "ready")
+            slots = [utc_slot("2099-01-01", 4)]
+            coord.set_charge_hours(slots)
+            await coord.async_set_mode(MODE_FORCE_CHARGE)
+            assert coord.data.desired_action == ACTION_CHARGE
+            assert coord.data.target_setpoint == DEFAULT_CHARGE_POWER
+            assert mock_config_entry.runtime_data.writes == [("ram", DEFAULT_CHARGE_POWER)]
+            assert coord.charge_hours == slots
+            mock_hass.services.async_call.assert_not_awaited()
+        finally:
+            await coord.async_shutdown()
 
     @pytest.mark.asyncio
     async def test_slow_forecast_setup_does_not_delay_restore_or_control(
@@ -134,10 +122,9 @@ class TestForecastLifecycle:
         await coord.async_shutdown()
         coord.async_request_refresh.assert_awaited_once()
         assert coord.forecast_coordinator._unsub_polling is None
-        # Unload independently attempts to reset the RAM actuator to idle.
-        assert mock_hass.services.async_call.call_args.args[2] == {
-            "entity_id": "number.ac_grid_setpoint", "value": coord.idle_setpoint,
-        }
+        # No controller owned RAM in Off.
+        assert mock_config_entry.runtime_data.writes == []
+        mock_hass.services.async_call.assert_not_awaited()
 
 
 # ======================================================================
@@ -177,10 +164,7 @@ class TestCoordinatorInit:
     """Tests for coordinator initialization."""
 
     def test_entity_references(self, coordinator):
-        assert coordinator.battery_soc_entity == "sensor.battery_soc"
-        assert coordinator.grid_setpoint_entity == "number.grid_setpoint"
         assert coordinator.epex_spot_entity == "sensor.epex_spot"
-        assert coordinator.max_grid_feed_in_entity == "number.max_grid_feed_in"
         assert coordinator.grid_consumption_entity is None
         assert coordinator.grid_feed_in_energy_entity is None
 
@@ -197,10 +181,10 @@ class TestCoordinatorInit:
     def test_update_entity_references(self, coordinator):
         new_data = {
             **MOCK_CONFIG_DATA,
-            "battery_soc_entity": "sensor.new_soc",
+            "epex_spot_entity": "sensor.new_price",
         }
         coordinator.update_entity_references(new_data)
-        assert coordinator.battery_soc_entity == "sensor.new_soc"
+        assert coordinator.epex_spot_entity == "sensor.new_price"
 
     def test_optional_cost_entity_references(self, mock_hass):
         coord = VictronChargeControlCoordinator(
@@ -210,17 +194,8 @@ class TestCoordinatorInit:
         assert coord.grid_consumption_entity == "sensor.grid_consumption_kwh"
         assert coord.grid_feed_in_energy_entity == "sensor.grid_feed_in_kwh"
 
-    def test_dc_feed_in_entity_references(self, mock_hass):
-        coord = VictronChargeControlCoordinator(
-            mock_hass,
-            MockConfigEntry(data=dict(MOCK_CONFIG_DATA_WITH_DC_FEED_IN)),
-        )
-        assert coord.dc_coupled_pv_feed_in_entity == "switch.dc_pv_feed_in"
-        assert coord.control_dc_coupled_feed_in is False
-        assert coord._last_applied_dc_feed_in_state is None
-
-    def test_dc_feed_in_entity_absent_by_default(self, coordinator):
-        assert coordinator.dc_coupled_pv_feed_in_entity is None
+    def test_dc_feed_in_control_off_by_default(self, coordinator):
+        assert coordinator.control_dc_coupled_feed_in is False
 
 
 # ======================================================================
@@ -1979,473 +1954,100 @@ class TestCalculateAutoSchedule:
 # ======================================================================
 
 
+@pytest.fixture
+async def native_controller(mock_hass, request):
+    """Use a bound entry with no HA mirror sensors or actuators."""
+    states = {}
+    mock_hass.states.get.side_effect = lambda name: states.get(name)
+    entry = MockConfigEntry(data={
+        "installation_id": "aabbccddeeff",
+        "binding": {"settings": "0", "hub4": "0"},
+        "epex_spot_entity": "sensor.epex_spot",
+    })
+    entry.runtime_data.sample(**getattr(request, "param", {}))
+    coord = VictronChargeControlCoordinator(mock_hass, entry)
+    coord.async_request_refresh = coord.async_refresh
+    await coord.async_setup()
+    try:
+        yield coord, entry.runtime_data, states
+    finally:
+        await coord.async_shutdown()
+        mock_hass.services.async_call.assert_not_awaited()
+
+
 class TestSafetyWatchdog:
-    """Tests for the safety watchdog."""
+    """Observe watchdog decisions through the mode, stop reason and GX traffic."""
 
-    @pytest.mark.parametrize("soc", ["0", "50", "100"])
-    def test_safe_when_entities_available(self, coordinator, soc):
-        coordinator.hass.states.get.side_effect = {
-            "sensor.battery_soc": MockState(soc),
-            "number.ac_grid_setpoint": MockState("unknown"),
-            "number.grid_setpoint": MockState("-500"),
-        }.get
-        assert coordinator._get_unsafe_entities() == {}
+    @pytest.mark.parametrize("soc,target", [(0, 3000), (50, 3000), (100, 0)])
+    async def test_valid_soc_and_inactive_ram_are_safe(self, native_controller, soc, target):
+        coord, gx, _ = native_controller
+        gx.sample(soc=soc, ram=None)
+        await coord.async_set_mode(MODE_FORCE_CHARGE)
+        assert not gx.control.latched
+        assert gx.writes == [("ram", target)]
 
-    def test_unsafe_when_soc_unavailable(self, coordinator):
-        def side_effect(entity_id):
-            if entity_id == "sensor.battery_soc":
-                return MockState("unavailable")
-            return MockState("50")
-
-        coordinator.hass.states.get.side_effect = side_effect
-        assert coordinator._get_unsafe_entities() == {"sensor.battery_soc": "unavailable"}
-
-    def test_unsafe_when_setpoint_unknown(self, coordinator):
-        def side_effect(entity_id):
-            if entity_id == "number.grid_setpoint":
-                return MockState("unknown")
-            return MockState("50")
-
-        coordinator.hass.states.get.side_effect = side_effect
-        assert coordinator._get_unsafe_entities() == {"number.grid_setpoint": "unknown"}
-
-    def test_unsafe_when_entity_missing(self, coordinator):
-        """A configured critical entity must report a real state."""
-        coordinator.hass.states.get.return_value = None
-        assert coordinator._get_unsafe_entities() == {
-            "sensor.battery_soc": "missing",
-            "number.grid_setpoint": "missing",
-            "number.ac_grid_setpoint": "missing",
-        }
-
-    @pytest.mark.parametrize(
-        "mode", [MODE_AUTO, MODE_MANUAL, MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE],
-    )
-    @pytest.mark.parametrize("state", [None, "unavailable", "unknown"])
-    async def test_notification_identifies_failed_entity(self, coordinator, mode, state, caplog):
-        coordinator.control_mode = mode
-        coordinator._safety_startup_deadline = None
-        coordinator.hass.states.get.side_effect = {
-            "sensor.battery_soc": MockState(state) if state is not None else None,
-            "number.ac_grid_setpoint": MockState("0"),
-            "number.grid_setpoint": MockState("0"),
-        }.get
-
-        await coordinator._step_safety()
-        await coordinator._step_safety()
-
-        assert coordinator.control_mode == MODE_OFF
-        coordinator.hass.services.async_call.assert_called_once()
-        call = coordinator.hass.services.async_call.call_args
-        assert call.args[:2] == ("persistent_notification", "create")
-        notification = call.args[2]
-        assert notification["notification_id"] == "victron_cc_safety_stop"
-        message = notification["message"]
-        assert f"from {mode} to OFF" in message
-        details = f"sensor.battery_soc ({state if state is not None else 'missing'})"
-        assert details in message
-        assert details in caplog.text
-        assert "number.grid_setpoint" not in message
-        assert "select the desired control mode again" in message
-
-    async def test_notification_lists_all_failed_entities(self, coordinator):
-        coordinator.control_mode = MODE_AUTO
-        coordinator._safety_startup_deadline = None
-        coordinator.hass.states.get.side_effect = {
-            "sensor.battery_soc": None,
-            "number.ac_grid_setpoint": MockState("0"),
-            "number.grid_setpoint": MockState("unknown"),
-        }.get
-
-        await coordinator._step_safety()
-
-        message = coordinator.hass.services.async_call.call_args.args[2]["message"]
-        assert "sensor.battery_soc (missing)" in message
-        assert "number.grid_setpoint (unknown)" in message
-
-
-class TestSafetyStartupGrace:
-    """Tests for the safety watchdog startup grace period.
-
-    Covers the bug where the watchdog would spuriously switch the system
-    to OFF on every Home Assistant restart because the first coordinator
-    refresh typically runs before upstream Victron / EPEX integrations
-    have published a real state.
-    """
-
-    @pytest.mark.asyncio
-    async def test_grace_period_initialised_in_constructor(self, mock_hass, mock_config_entry):
-        """Coordinator starts with a future grace deadline equal to grace_seconds."""
-        mock_config_entry.options = {CONF_SAFETY_STARTUP_GRACE_SECONDS: 60}
-        coord = VictronChargeControlCoordinator(mock_hass, mock_config_entry)
-        coord.async_request_refresh = MagicMock()
-
-        assert coord.safety_startup_grace_seconds == 60
-        assert coord._safety_startup_deadline is not None
-
-        from custom_components.victron_charge_control.coordinator import dt_util
-        remaining = (coord._safety_startup_deadline - dt_util.now()).total_seconds()
-        assert 55 <= remaining <= 61
-
-    @pytest.mark.asyncio
-    async def test_grace_period_default_when_option_missing(self, mock_hass, mock_config_entry):
-        mock_config_entry.options = {}
-        coord = VictronChargeControlCoordinator(mock_hass, mock_config_entry)
-
-        assert coord.safety_startup_grace_seconds == DEFAULT_SAFETY_STARTUP_GRACE_SECONDS
-
-    @pytest.mark.asyncio
-    async def test_grace_period_zero_disables_grace(self, mock_hass, mock_config_entry):
-        mock_config_entry.options = {CONF_SAFETY_STARTUP_GRACE_SECONDS: 0}
-        coord = VictronChargeControlCoordinator(mock_hass, mock_config_entry)
-
-        assert coord.safety_startup_grace_seconds == 0
-        assert coord._safety_startup_deadline is None
-
-    @pytest.mark.parametrize("entity_id", ["sensor.battery_soc", "number.grid_setpoint"])
-    async def test_missing_entity_retains_grace_until_ready(self, coordinator, entity_id):
-        """Startup recovery preserves auto; later unavailability stops it."""
-        now = datetime(2026, 4, 28, tzinfo=timezone.utc)
-        deadline = now + timedelta(seconds=90)
-        coordinator._safety_startup_deadline = deadline
-        coordinator.control_mode = MODE_AUTO
-        states = {
-            "sensor.battery_soc": MockState("50"),
-            "number.ac_grid_setpoint": MockState("0"),
-            "number.grid_setpoint": MockState("0"),
-        }
-        coordinator.hass.states.get.side_effect = states.get
-
-        with patch(
-            "custom_components.victron_charge_control.coordinator.dt_util.now",
-            return_value=now,
-        ) as mock_now:
-            for seconds, state in [(0, None), (30, MockState("unavailable"))]:
-                mock_now.return_value = now + timedelta(seconds=seconds)
-                states[entity_id] = state
-                await coordinator._step_safety()
-                assert coordinator.control_mode == MODE_AUTO
-                assert coordinator._safety_startup_deadline == deadline
-                coordinator.hass.services.async_call.assert_not_called()
-
-            mock_now.return_value = now + timedelta(seconds=60)
-            states[entity_id] = MockState("50")
-            await coordinator._step_safety()
-            assert coordinator.control_mode == MODE_AUTO
-            assert coordinator._safety_startup_deadline is None
-            coordinator.hass.services.async_call.assert_not_called()
-
-            mock_now.return_value = now + timedelta(seconds=61)
-            states[entity_id] = MockState("unavailable")
-            await coordinator._step_safety()
-            await coordinator._step_safety()
-
-        assert coordinator.control_mode == MODE_OFF
-        coordinator.hass.services.async_call.assert_called_once()
-        assert coordinator.hass.services.async_call.call_args.args[:2] == (
-            "persistent_notification", "create",
-        )
-
-    @pytest.mark.parametrize("entity_id", ["sensor.battery_soc", "number.grid_setpoint"])
-    @pytest.mark.parametrize("deadline_offset", [None, 0, -1])
-    async def test_missing_entity_trips_watchdog_without_grace(
-        self, coordinator, entity_id, deadline_offset,
+    @pytest.mark.parametrize("mode", [MODE_AUTO, MODE_MANUAL, MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE])
+    @pytest.mark.parametrize("role,value", [("soc", None), ("permanent", None), ("ram", "bad")])
+    async def test_failed_critical_reading_latches_off(
+        self, native_controller, mode, role, value,
     ):
-        """Missing entities stop control when grace is disabled or expired."""
-        now = datetime(2026, 4, 28, tzinfo=timezone.utc)
-        coordinator._safety_startup_deadline = (
-            now + timedelta(seconds=deadline_offset)
-            if deadline_offset is not None else None
-        )
-        coordinator.control_mode = MODE_AUTO
-        states = {
-            "sensor.battery_soc": MockState("50"),
-            "number.ac_grid_setpoint": MockState("0"),
-            "number.grid_setpoint": MockState("0"),
-        }
-        states[entity_id] = None
-        coordinator.hass.states.get.side_effect = states.get
+        coord, gx, _ = native_controller
+        await coord.async_set_mode(mode)
+        gx.sample(**{role: value})
+        await coord.async_refresh()
+        assert coord.control_mode == MODE_OFF
+        assert gx.control.previous_mode == mode
+        assert role in gx.control.reason
+        assert coord.data.desired_action == ACTION_IDLE
+        gx.sample(soc=50, permanent=0)
+        await coord.async_refresh()
+        assert gx.control.latched and coord.control_mode == MODE_OFF
 
-        with patch(
-            "custom_components.victron_charge_control.coordinator.dt_util.now",
-            return_value=now,
-        ):
-            await coordinator._step_safety()
-            await coordinator._step_safety()
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), -0.1, 100.1, "bad"])
+    async def test_invalid_soc_at_refresh_preempts_charge(self, native_controller, value):
+        coord, gx, _ = native_controller
+        await coord.async_set_mode(MODE_FORCE_CHARGE)
+        gx.now += 5
+        gx.sample(soc=value)
+        coord.gx_tick()
+        await gx.control.flush()
+        assert gx.writes == [("ram", 3000), ("ram", 0)]
+        assert coord.control_mode == MODE_OFF
+        assert coord.data.desired_action == ACTION_IDLE
+        assert "soc" in gx.control.reason
 
-        assert coordinator.control_mode == MODE_OFF
-        assert coordinator._safety_startup_deadline is None
-        coordinator.hass.services.async_call.assert_called_once()
-        assert coordinator.hass.services.async_call.call_args.args[:2] == (
-            "persistent_notification", "create",
-        )
-
-    @pytest.mark.asyncio
-    async def test_first_safe_tick_clears_grace_deadline(self, coordinator):
-        """A safe tick exits the grace period early."""
-        from custom_components.victron_charge_control.coordinator import dt_util
-        coordinator._safety_startup_deadline = dt_util.now() + timedelta(seconds=60)
-        coordinator.hass.states.get.return_value = MockState("50")
-        coordinator.control_mode = MODE_AUTO
-        coordinator.async_request_refresh = MagicMock()
-        coordinator.hass.services.async_call = AsyncMock()
-
-        await coordinator._async_update_data()
-
-        assert coordinator._safety_startup_deadline is None
-        assert coordinator.control_mode == MODE_AUTO
-        # No persistent notification was raised
-        notification_calls = [
-            c
-            for c in coordinator.hass.services.async_call.call_args_list
-            if c.args and c.args[0] == "persistent_notification"
-        ]
-        assert notification_calls == []
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("soc", ["unavailable", "NaN"])
-    async def test_invalid_soc_during_grace_does_not_switch_off(self, coordinator, soc):
-        """Unavailable critical entities are tolerated while the grace is active."""
-        from custom_components.victron_charge_control.coordinator import dt_util
-        coordinator._safety_startup_deadline = dt_util.now() + timedelta(seconds=60)
-        coordinator.control_mode = MODE_FORCE_CHARGE
-
-        def side_effect(entity_id):
-            if entity_id == "sensor.battery_soc":
-                return MockState(soc)
-            return MockState("50")
-
-        coordinator.hass.states.get.side_effect = side_effect
-        coordinator.async_request_refresh = MagicMock()
-        coordinator.hass.services.async_call = AsyncMock()
-
-        data = await coordinator._async_update_data()
-
-        assert data.desired_action == ACTION_IDLE
-        assert data.target_setpoint == coordinator.idle_setpoint
-        assert coordinator.control_mode == MODE_FORCE_CHARGE
-        # Grace deadline was NOT cleared, so the watchdog stays in grace
-        assert coordinator._safety_startup_deadline is not None
-        # No persistent notification was raised
-        notification_calls = [
-            c
-            for c in coordinator.hass.services.async_call.call_args_list
-            if c.args and c.args[0] == "persistent_notification"
-        ]
-        assert notification_calls == []
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("soc", ["unavailable", "NaN"])
-    async def test_invalid_soc_after_grace_still_switches_off(self, coordinator, soc):
-        """Once the grace period has elapsed, unavailable entities trip the watchdog."""
-        from custom_components.victron_charge_control.coordinator import dt_util
-        coordinator._safety_startup_deadline = dt_util.now() - timedelta(seconds=1)
-        coordinator.control_mode = MODE_AUTO
-
-        def side_effect(entity_id):
-            if entity_id == "sensor.battery_soc":
-                return MockState(soc)
-            return MockState("50")
-
-        coordinator.hass.states.get.side_effect = side_effect
-        coordinator.async_request_refresh = MagicMock()
-        coordinator.hass.services.async_call = AsyncMock()
-
-        await coordinator._async_update_data()
-
-        assert coordinator.control_mode == MODE_OFF
-        # Grace deadline was cleared by the OFF switch
-        assert coordinator._safety_startup_deadline is None
-        # Persistent notification was created
-        notification_calls = [
-            c
-            for c in coordinator.hass.services.async_call.call_args_list
-            if c.args and c.args[0] == "persistent_notification"
-        ]
-        assert len(notification_calls) == 1
-
-    @pytest.mark.asyncio
-    async def test_grace_zero_trips_watchdog_immediately(self, coordinator):
-        """A configured grace of 0 disables the grace window entirely."""
-        from custom_components.victron_charge_control.coordinator import dt_util
-        coordinator._safety_startup_deadline = None
-        coordinator.control_mode = MODE_AUTO
-
-        def side_effect(entity_id):
-            if entity_id == "sensor.battery_soc":
-                return MockState("unavailable")
-            return MockState("50")
-
-        coordinator.hass.states.get.side_effect = side_effect
-        coordinator.async_request_refresh = MagicMock()
-        coordinator.hass.services.async_call = AsyncMock()
-
-        await coordinator._async_update_data()
-
-        assert coordinator.control_mode == MODE_OFF
-
-    @pytest.mark.asyncio
-    async def test_shutdown_clears_grace_deadline(self, coordinator):
-        coordinator._safety_startup_deadline = MagicMock()  # non-None placeholder
-
-        await coordinator.async_shutdown()
-
-        assert coordinator._safety_startup_deadline is None
+    async def test_all_failed_readings_are_identified(self, native_controller):
+        coord, gx, _ = native_controller
+        await coord.async_set_mode(MODE_AUTO)
+        gx.sample(soc=None, permanent=None, ram="bad")
+        await coord.async_refresh()
+        assert all(role in gx.control.reason for role in ("soc", "permanent", "ram"))
 
 
-# ======================================================================
-# Setpoint application
-# ======================================================================
-
-
-class TestApplySetpoint:
-    """Tests for _apply_setpoint."""
-
-    @pytest.mark.asyncio
-    async def test_apply_setpoint_calls_service(self, coordinator):
-        coordinator.hass.states.get.return_value = MockState("0")
-        coordinator._last_applied_setpoint = None
-
-        await coordinator._apply_setpoint(3000.0)
-
-        coordinator.hass.services.async_call.assert_called_once_with(
-            "number",
-            "set_value",
-            {"entity_id": "number.ac_grid_setpoint", "value": 3000.0},
-            blocking=True,
-        )
-        assert coordinator._last_applied_setpoint == 3000.0
-
-    @pytest.mark.asyncio
-    async def test_apply_setpoint_skips_deadband(self, coordinator):
-        coordinator.hass.states.get.return_value = MockState("3000")
-        coordinator._last_applied_setpoint = 3000.0
-
-        # Difference is 20W, within the 150W deadband
-        await coordinator._apply_setpoint(3020.0)
-
-        coordinator.hass.services.async_call.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_apply_setpoint_skips_within_150w_deadband(self, coordinator):
-        """100W diff is still skipped (below the new 150W default)."""
-        coordinator.hass.states.get.return_value = MockState("3000")
-        coordinator._last_applied_setpoint = 3000.0
-        await coordinator._apply_setpoint(3100.0)
-        coordinator.hass.services.async_call.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_apply_setpoint_applies_above_200w_deadband(self, coordinator):
-        """300W diff exceeds the 200W deadband and triggers a service call."""
-        coordinator.hass.states.get.return_value = MockState("3000")
-        coordinator._last_applied_setpoint = 3000.0
-        await coordinator._apply_setpoint(3300.0)
-        coordinator.hass.services.async_call.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_apply_setpoint_skips_unavailable(self, coordinator):
-        coordinator.hass.states.get.return_value = MockState("unavailable")
-
-        await coordinator._apply_setpoint(3000.0)
-
-        coordinator.hass.services.async_call.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_apply_setpoint_skips_missing_entity(self, coordinator):
-        coordinator.hass.states.get.return_value = None
-
-        await coordinator._apply_setpoint(3000.0)
-
-        coordinator.hass.services.async_call.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_apply_setpoint_bypasses_deadband_on_idle(self, coordinator):
-        """Transitioning to idle must always write the idle setpoint.
-
-        Regression: previously, a transition from PV-Charging (or any
-        other state) to Idle could leave the entity holding the old
-        setpoint whenever the difference fell within ``setpoint_deadband``.
-        With ``action=ACTION_IDLE`` the deadband is bypassed and the
-        idle setpoint is always written.
-        """
-        coordinator.hass.states.get.return_value = MockState("-1500")
-        coordinator._last_applied_setpoint = -1500.0
-        coordinator.idle_setpoint = 0.0
-
-        # Sanity check: without the action override, the 1500W diff
-        # exceeds the deadband so the write would still happen.
-        # The interesting case is the small residual (e.g. -50W)
-        # which the deadband would otherwise skip.
-        coordinator.hass.states.get.return_value = MockState("-50")
-        coordinator._last_applied_setpoint = -50.0
-
-        # No action override: deadband blocks the small residual.
-        await coordinator._apply_setpoint(0.0)
-        coordinator.hass.services.async_call.assert_not_called()
-
-        # With ACTION_IDLE the deadband is bypassed and the write fires.
-        await coordinator._apply_setpoint(0.0, action=ACTION_IDLE)
-        coordinator.hass.services.async_call.assert_called_once_with(
-            "number",
-            "set_value",
-            {"entity_id": "number.ac_grid_setpoint", "value": 0.0},
-            blocking=True,
-        )
-        assert coordinator._last_applied_setpoint == 0.0
-
-    @pytest.mark.asyncio
-    async def test_apply_setpoint_respects_deadband_when_charging(self, coordinator):
-        """Non-idle actions must still honour the deadband (regression guard)."""
-        coordinator.hass.states.get.return_value = MockState("3000")
-        coordinator._last_applied_setpoint = 3000.0
-
-        # 100W diff is within the default 200W deadband: must be skipped
-        # for non-idle actions.
-        await coordinator._apply_setpoint(3100.0, action=ACTION_CHARGE)
-        coordinator.hass.services.async_call.assert_not_called()
-
-        # And still applied above the deadband.
-        await coordinator._apply_setpoint(3300.0, action=ACTION_CHARGE)
-        coordinator.hass.services.async_call.assert_called_once()
-
-
-# ======================================================================
-# Grid feed-in control
-# ======================================================================
-
-
-class TestIsReducedFeedInMode:
-    """Tests for the _is_reduced_feed_in_mode helper."""
-
-    def test_disabled_returns_false(self, coordinator):
-        coordinator.grid_feed_in_control_enabled = False
-        coordinator.grid_feed_in_price_threshold = 10.0
-        assert coordinator._is_reduced_feed_in_mode(5.0) is False
-
-    def test_no_price_returns_false(self, coordinator):
-        coordinator.grid_feed_in_control_enabled = True
-        coordinator.grid_feed_in_price_threshold = 10.0
-        assert coordinator._is_reduced_feed_in_mode(None) is False
-
-    def test_below_threshold_returns_true(self, coordinator):
-        coordinator.grid_feed_in_control_enabled = True
-        coordinator.grid_feed_in_price_threshold = 10.0
-        assert coordinator._is_reduced_feed_in_mode(5.0) is True
-
-    def test_at_threshold_returns_false(self, coordinator):
-        coordinator.grid_feed_in_control_enabled = True
-        coordinator.grid_feed_in_price_threshold = 10.0
-        assert coordinator._is_reduced_feed_in_mode(10.0) is False
-
-    def test_above_threshold_returns_false(self, coordinator):
-        coordinator.grid_feed_in_control_enabled = True
-        coordinator.grid_feed_in_price_threshold = 10.0
-        assert coordinator._is_reduced_feed_in_mode(15.0) is False
-
-    def test_negative_price_with_disabled_returns_false(self, coordinator):
-        coordinator.grid_feed_in_control_enabled = False
-        coordinator.grid_feed_in_price_threshold = 10.0
-        assert coordinator._is_reduced_feed_in_mode(-50.0) is False
+    @pytest.mark.parametrize("native_controller", [
+        {"soc": None}, {"permanent": None}, {"ram": "bad"},
+    ], indirect=True)
+    @pytest.mark.parametrize("ready", [True, False])
+    async def test_initial_grace_waits_for_health_or_expires_at_90_seconds(
+        self, native_controller, ready,
+    ):
+        coord, gx, _ = native_controller
+        await coord.async_set_mode(MODE_FORCE_CHARGE)
+        gx.now = 89
+        await coord.async_refresh()
+        assert coord.control_mode == MODE_FORCE_CHARGE
+        assert gx.writes == []
+        if ready:
+            gx.sample(soc=50, permanent=0, ram=None)
+            await coord.async_refresh()
+            assert gx.writes == [("ram", 3000)]
+            gx.sample(soc=None)
+        else:
+            gx.now = 90
+        await coord.async_refresh()
+        assert gx.control.latched
+        assert coord.control_mode == MODE_OFF
+        assert gx.writes == ([("ram", 3000), ("ram", 0)] if ready else [])
 
 
 class TestGetCurrentPriceCt:
@@ -2481,221 +2083,96 @@ class TestGetCurrentPriceCt:
 
 
 class TestGridFeedInControl:
-    """Tests for _apply_grid_feed_in."""
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "readback, should_write, expected_applied",
-        [
-            ("-1", True, 0.0),
-            ("100", True, 0.0),
-            ("invalid", True, 0.0),
-            ("0", False, 0.0),
-            ("unavailable", False, None),
-            ("unknown", False, None),
-            (None, False, None),
-        ],
-    )
-    async def test_reduce_after_default_write(
-        self, coordinator, readback, should_write, expected_applied
-    ):
-        coordinator.grid_feed_in_control_enabled = True
-        coordinator.grid_feed_in_price_threshold = 10.0
-        coordinator.default_max_grid_feed_in = 5000.0
-        coordinator.reduced_max_grid_feed_in = 0.0
-        service_call = coordinator.hass.services.async_call
-        coordinator.hass.states.get.return_value = MockState("5000")
-        await coordinator._apply_grid_feed_in(15.0)
-        service_call.assert_awaited_once_with(
-            "number", "set_value",
-            {"entity_id": "number.max_grid_feed_in", "value": 5000.0},
-            blocking=True,
-        )
-        service_call.reset_mock()
-
-        coordinator.hass.states.get.return_value = (
-            MockState(readback) if readback is not None else None
-        )
-        is_reduced, applied = await coordinator._apply_grid_feed_in(5.0)
-
-        assert is_reduced is True
-        assert applied == expected_applied
-        if should_write:
-            service_call.assert_awaited_once_with(
-                "number", "set_value",
-                {"entity_id": "number.max_grid_feed_in", "value": 0.0},
-                blocking=True,
-            )
-        else:
-            service_call.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_disabled_does_nothing(self, coordinator):
-        coordinator.grid_feed_in_control_enabled = False
-        is_reduced, applied = await coordinator._apply_grid_feed_in(10.0)
-        assert is_reduced is False
-        assert applied is None
-
-    @pytest.mark.asyncio
-    async def test_no_price_skips(self, coordinator):
-        coordinator.grid_feed_in_control_enabled = True
-        is_reduced, applied = await coordinator._apply_grid_feed_in(None)
-        assert is_reduced is False
-        assert applied is None
-
-    @pytest.mark.asyncio
-    async def test_below_threshold_reduces(self, coordinator):
-        coordinator.grid_feed_in_control_enabled = True
-        coordinator.grid_feed_in_price_threshold = 10.0
-        coordinator.reduced_max_grid_feed_in = 0.0
-        coordinator.default_max_grid_feed_in = 5000.0
-        coordinator._last_applied_feed_in = None
-        coordinator.hass.states.get.return_value = MockState("5000")
-
-        is_reduced, applied = await coordinator._apply_grid_feed_in(5.0)
-
-        assert is_reduced is True
-        assert applied == 0.0
-
-    @pytest.mark.asyncio
-    async def test_above_threshold_default(self, coordinator):
-        coordinator.grid_feed_in_control_enabled = True
-        coordinator.grid_feed_in_price_threshold = 10.0
-        coordinator.default_max_grid_feed_in = 5000.0
-        coordinator._last_applied_feed_in = None
-        coordinator.hass.states.get.return_value = MockState("0")
-
-        is_reduced, applied = await coordinator._apply_grid_feed_in(15.0)
-
-        assert is_reduced is False
-        assert applied == 5000.0
-
-
-# ======================================================================
-# DC coupled PV feed-in control
-# ======================================================================
-
-
-class TestDcCoupledFeedInControl:
-    """Tests for the linked DC-coupled PV feed-in switch actuation."""
+    """The effective export price controls both GX settings."""
 
     @pytest.fixture
-    def dc_coord(self, mock_hass):
-        """Coordinator with the DC feed-in entity configured."""
-        coord = VictronChargeControlCoordinator(
-            mock_hass,
-            MockConfigEntry(data=dict(MOCK_CONFIG_DATA_WITH_DC_FEED_IN)),
+    def export(self, native_controller):
+        coord, gx, states = native_controller
+        coord.grid_feed_in_control_enabled = True
+        coord.control_dc_coupled_feed_in = True
+        coord.grid_feed_in_price_threshold = 10
+        coord.default_max_grid_feed_in = 5000
+        coord.reduced_max_grid_feed_in = 400
+
+        def price(value):
+            states["sensor.epex_spot"] = MockState(str(value), {"unit_of_measurement": "ct/kWh"})
+
+        return coord, gx, price
+
+    @pytest.mark.parametrize("price,reduced,limit,dc_pv", [
+        (-50, True, 400, 0), (9.99, True, 400, 0),
+        (10, False, 5000, 1), (10.01, False, 5000, 1),
+    ])
+    async def test_threshold_sets_both_once(self, export, price, reduced, limit, dc_pv):
+        coord, gx, set_price = export
+        gx.sample(dc_pv=1 - dc_pv)
+        set_price(price)
+        await coord.async_set_mode(MODE_MANUAL)
+        await coord.async_refresh()
+        await coord.async_refresh()
+        assert coord.data.grid_feed_in_active is reduced
+        assert coord.data.applied_max_grid_feed_in == limit
+        assert [write for write in gx.writes if write[0] != "ram"] == [
+            ("feed_in", limit), ("dc_pv", dc_pv),
+        ]
+
+    @pytest.mark.parametrize("role,value", [("feed_in", None), ("feed_in", "bad"), ("dc_pv", None)])
+    async def test_unavailable_settings_do_not_authorize_export(self, export, role, value):
+        coord, gx, set_price = export
+        set_price(15)
+        gx.sample(**{role: value})
+        await coord.async_set_mode(MODE_FORCE_DISCHARGE)
+        await coord.async_refresh()
+        assert not any(name == role for name, _ in gx.writes)
+        if role == "feed_in":
+            assert gx.writes == [("ram", 0)]
+            assert coord.data.applied_max_grid_feed_in is None
+        else:
+            assert ("ram", -3000) in gx.writes
+
+    @pytest.mark.parametrize("disabled", ["mode", "price", "feature", "dc_pv"])
+    async def test_settings_require_authority_and_a_price(self, export, disabled):
+        coord, gx, set_price = export
+        gx.sample(dc_pv=1)
+        if disabled != "price":
+            set_price(-50)
+        coord.grid_feed_in_control_enabled = disabled != "feature"
+        coord.control_dc_coupled_feed_in = disabled != "dc_pv"
+        await coord.async_set_mode(MODE_OFF if disabled == "mode" else MODE_MANUAL)
+        assert [write for write in gx.writes if write[0] != "ram"] == (
+            [("feed_in", 400)] if disabled == "dc_pv" else []
         )
-        coord.data = ChargeControlData()
-        coord.async_request_refresh = MagicMock()
-        return coord
 
-    @pytest.mark.asyncio
-    async def test_inert_when_feature_off(self, dc_coord):
-        """No switch call when control_dc_coupled_feed_in is False."""
-        dc_coord.control_dc_coupled_feed_in = False
-        dc_coord.grid_feed_in_control_enabled = True
-        dc_coord.control_mode = MODE_AUTO
-        await dc_coord._apply_dc_coupled_feed_in(is_reduced=True)
-        dc_coord.hass.services.async_call.assert_not_called()
-        assert dc_coord._last_applied_dc_feed_in_state is None
+    @pytest.mark.parametrize("resume", [True, False])
+    async def test_price_loss_keeps_confirmed_clamp_and_dc_restriction(self, export, resume):
+        coord, gx, set_price = export
+        gx.sample(dc_pv=1)
+        set_price(5)
+        await coord.async_set_mode(MODE_FORCE_DISCHARGE)
+        await coord.async_refresh()
+        assert ("feed_in", 400) in gx.writes
+        assert ("dc_pv", 0) in gx.writes
+        gx.writes.clear()
 
-    @pytest.mark.asyncio
-    async def test_inert_when_grid_feed_in_control_off(self, dc_coord):
-        """No switch call when grid_feed_in_control_enabled is False."""
-        dc_coord.control_dc_coupled_feed_in = True
-        dc_coord.grid_feed_in_control_enabled = False
-        dc_coord.control_mode = MODE_AUTO
-        await dc_coord._apply_dc_coupled_feed_in(is_reduced=True)
-        dc_coord.hass.services.async_call.assert_not_called()
-        assert dc_coord._last_applied_dc_feed_in_state is None
-
-    @pytest.mark.asyncio
-    async def test_inert_when_mode_off(self, dc_coord):
-        """No switch call when control_mode is OFF."""
-        dc_coord.control_dc_coupled_feed_in = True
-        dc_coord.grid_feed_in_control_enabled = True
-        dc_coord.control_mode = MODE_OFF
-        await dc_coord._apply_dc_coupled_feed_in(is_reduced=True)
-        dc_coord.hass.services.async_call.assert_not_called()
-        assert dc_coord._last_applied_dc_feed_in_state is None
-
-    @pytest.mark.asyncio
-    async def test_inert_when_no_linked_entity(self, coordinator):
-        """No switch call when no linked entity is configured."""
-        coordinator.control_dc_coupled_feed_in = True
-        coordinator.grid_feed_in_control_enabled = True
-        coordinator.control_mode = MODE_AUTO
-        assert coordinator.dc_coupled_pv_feed_in_entity is None
-        await coordinator._apply_dc_coupled_feed_in(is_reduced=True)
-        coordinator.hass.services.async_call.assert_not_called()
-        assert coordinator._last_applied_dc_feed_in_state is None
-
-    @pytest.mark.asyncio
-    async def test_reduced_turns_off(self, dc_coord):
-        """Reduced mode → switch.turn_off called once."""
-        dc_coord.control_dc_coupled_feed_in = True
-        dc_coord.grid_feed_in_control_enabled = True
-        dc_coord.control_mode = MODE_AUTO
-        dc_coord._last_applied_dc_feed_in_state = None
-        dc_coord.hass.states.get.return_value = MockState("on")
-
-        await dc_coord._apply_dc_coupled_feed_in(is_reduced=True)
-
-        dc_coord.hass.services.async_call.assert_called_once_with(
-            "switch",
-            "turn_off",
-            {"entity_id": "switch.dc_pv_feed_in"},
-            blocking=True,
-        )
-        assert dc_coord._last_applied_dc_feed_in_state is False
-
-    @pytest.mark.asyncio
-    async def test_normal_turns_on(self, dc_coord):
-        """Normal mode → switch.turn_on called once."""
-        dc_coord.control_dc_coupled_feed_in = True
-        dc_coord.grid_feed_in_control_enabled = True
-        dc_coord.control_mode = MODE_AUTO
-        dc_coord._last_applied_dc_feed_in_state = None
-        dc_coord.hass.states.get.return_value = MockState("off")
-
-        await dc_coord._apply_dc_coupled_feed_in(is_reduced=False)
-
-        dc_coord.hass.services.async_call.assert_called_once_with(
-            "switch",
-            "turn_on",
-            {"entity_id": "switch.dc_pv_feed_in"},
-            blocking=True,
-        )
-        assert dc_coord._last_applied_dc_feed_in_state is True
-
-    @pytest.mark.asyncio
-    async def test_dedup_skips_redundant_call(self, dc_coord):
-        """Same desired state as last applied → no service call."""
-        dc_coord.control_dc_coupled_feed_in = True
-        dc_coord.grid_feed_in_control_enabled = True
-        dc_coord.control_mode = MODE_AUTO
-        dc_coord._last_applied_dc_feed_in_state = False
-        dc_coord.hass.states.get.return_value = MockState("off")
-
-        await dc_coord._apply_dc_coupled_feed_in(is_reduced=True)
-
-        dc_coord.hass.services.async_call.assert_not_called()
-        assert dc_coord._last_applied_dc_feed_in_state is False
-
-    @pytest.mark.asyncio
-    async def test_unavailable_entity_skipped(self, dc_coord):
-        """Unavailable linked entity → warn + skip, state unchanged."""
-        dc_coord.control_dc_coupled_feed_in = True
-        dc_coord.grid_feed_in_control_enabled = True
-        dc_coord.control_mode = MODE_AUTO
-        dc_coord._last_applied_dc_feed_in_state = None
-        dc_coord.hass.states.get.return_value = MockState("unavailable")
-
-        await dc_coord._apply_dc_coupled_feed_in(is_reduced=True)
-
-        dc_coord.hass.services.async_call.assert_not_called()
-        assert dc_coord._last_applied_dc_feed_in_state is None
+        set_price("unavailable")
+        gx.now += 5
+        await coord.async_refresh()
+        assert coord.data.grid_feed_in_price_unavailable
+        assert coord.data.applied_max_grid_feed_in == 400
+        assert gx.writes == [("ram", -400)]
+        if not resume:
+            await coord.async_set_mode(MODE_OFF)
+        gx.writes.clear()
+        set_price(20)
+        await coord.async_refresh()
+        await coord.async_refresh()
+        assert not coord.data.grid_feed_in_price_unavailable
+        if resume:
+            assert ("feed_in", 5000) in gx.writes
+            assert ("dc_pv", 1) in gx.writes
+            assert ("ram", -3000) in gx.writes
+        else:
+            assert gx.writes == []
 
 
 # ======================================================================

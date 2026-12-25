@@ -2,16 +2,17 @@
 
 from datetime import UTC, datetime, timedelta
 import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components.websocket_api import ActiveConnection
 
-from custom_components.victron_charge_control import async_setup, async_setup_entry, async_unload_entry
 from custom_components.victron_charge_control.const import CARD_REGISTERED_KEY, DOMAIN
 from custom_components.victron_charge_control.forecast import ForecastInterval, ForecastSnapshot
 from custom_components.victron_charge_control.websocket_api import COMMAND, async_register_commands
+
+from .test_tariffs import start_hass  # noqa: F401
 
 NOW = datetime(2026, 10, 15, 10, tzinfo=UTC)
 MODULE = "custom_components.victron_charge_control.websocket_api"
@@ -166,26 +167,24 @@ def test_extra_arguments_rejected(endpoint):
     assert response["error"]["code"] == "invalid_format"
 
 
-async def test_registration_survives_setup_unload_reload(mock_hass, mock_config_entry):
-    """Keep command state outside entry storage and use the currently loaded cache."""
-    mock_config_entry.add_update_listener = MagicMock(return_value=MagicMock())
-    coordinator = MagicMock()
-    coordinator.async_setup = AsyncMock()
-    coordinator.async_shutdown = AsyncMock()
-    with (
-        patch("custom_components.victron_charge_control._async_register_card", new=AsyncMock()),
-        patch("custom_components.victron_charge_control.VictronChargeControlCoordinator", return_value=coordinator),
-        patch("custom_components.victron_charge_control.async_setup_services", new=AsyncMock()) as setup_services,
-        patch("custom_components.victron_charge_control.async_unload_services", new=AsyncMock()),
-    ):
-        await async_setup(mock_hass, {})
-        handler = mock_hass.data["websocket_api"][COMMAND][0]
-        await async_setup_entry(mock_hass, mock_config_entry)
-        assert set(mock_hass.data[DOMAIN]) == {mock_config_entry.entry_id}
-        setup_services.assert_awaited_once()
-        await async_unload_entry(mock_hass, mock_config_entry)
-        assert mock_hass.data[DOMAIN] == {}
-        assert mock_hass.data["websocket_api"][COMMAND][0] is handler
-        await async_setup_entry(mock_hass, mock_config_entry)
-        assert mock_hass.data["websocket_api"][COMMAND][0] is handler
-        assert setup_services.await_count == 2
+async def test_registration_survives_setup_unload_reload(start_hass):
+    """WebSocket commands stay available while the controller is unloaded."""
+    async with start_hass(100, 20, "5") as (hass, coordinator):
+        entry_id = coordinator.config_entry.entry_id
+        messages = []
+        user = MagicMock(is_admin=True, is_active=True)
+        connection = ActiveConnection(MagicMock(), hass, messages.append, user, None, None)
+
+        def forecast():
+            connection.async_handle({"id": connection.last_id + 1, "type": COMMAND})
+            response = messages[-1]
+            return (json.loads(response) if isinstance(response, (str, bytes)) else response)["result"]
+
+        loaded = forecast()
+        assert hass.services.has_service(DOMAIN, "set_hour_action")
+        assert await hass.config_entries.async_unload(entry_id)
+        assert not hass.services.has_service(DOMAIN, "set_hour_action")
+        assert forecast()["reason"] == "Charge control integration is not loaded"
+        assert await hass.config_entries.async_setup(entry_id)
+        assert hass.services.has_service(DOMAIN, "set_hour_action")
+        assert forecast()["status"] == loaded["status"]
