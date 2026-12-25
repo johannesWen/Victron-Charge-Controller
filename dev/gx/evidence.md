@@ -162,3 +162,38 @@ stop or restart. Repeated deviation raises a Repair. Invalid evidence
 cannot authorize cleanup. The Home Assistant tests also open two release
 forms and verify that an old form cannot clear a later stop with the same
 reason.
+
+## Controller replay for #219
+
+The [controller replay](../../tests/test_gx_replay.py) uses Home Assistant
+2026.12.0, Python 3.14 and the isolated Mosquitto lab. With the native
+[protocol prerequisites](README.md#run-the-protocol-tests) and
+`requirements-dev.txt` installed, run the following from the repository root.
+
+```sh
+python -m pytest -q tests/test_gx_replay.py
+```
+
+For the v2.5.0 reference at `dc29262`, I ran the same mode, schedule and
+switch actions in the Home Assistant fixture from `tests/test_tariffs.py`.
+I supplied the readings as simulated entities, refreshed the coordinator
+after each step and recorded the desired action, RAM number service values,
+discharge override and History sensors. The table shows target transitions,
+omitting duplicate writes. The native tests use the HA platforms and
+observe the Hub's MQTT writes on a separate subscriber. No live hardware
+was involved.
+
+| Input or HA action | v2.5.0 reference |
+| --- | --- |
+| Off, 8 ct/kWh, buy formula `price + 10`, sell formula `price / 2` | Meter changes from 100 to 101 kWh import and 20 to 21 kWh export added €0.18 cost and €0.04 revenue. |
+| Enable Disable Discharge, Force Charge at 65%, reach 95% Max SOC, then Off | Charge at 3,000 W, idle at 0 W with the hold still at 0 W, release to −1 on Off. |
+| Force Discharge with 1,000 W solar surplus, 65% → 10% Min SOC → 8% | −4,000 W, then solar only at −1,000 W, then idle at 0 W. |
+| Manual charge slot, disable and restore charge permission | 3,000 W → 0 W → 3,000 W with hold at 0 W throughout. |
+| Change to PV Charge, then Discharge, enable a 1,500 W Grid Consumer | 0 W and release to −1, then −4,000 W, then −3,500 W after the five-second load update. |
+| Select fixed plan 1 with a charge slot, then Auto | 3,000 W and hold at 0 W. |
+| Force Charge with battery feedback and measured import limiting | 3,000 W, then 3,800 W after settling with 2,500 W battery and 3,300 W grid. Missing grid returned to 0 W with the hold maintained. |
+
+The native grid-loss scenario removes L2 while leaving the other phases
+and the separate meter online. Off additionally requires zero broker
+writes, including on initial setup. The legacy fixture sent a zero RAM
+command during initial setup.
