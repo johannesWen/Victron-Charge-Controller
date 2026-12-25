@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -101,12 +102,22 @@ def test_package_release_rejects_missing_or_empty_card(
 
 def test_package_release_creates_rooted_valid_archive(tmp_path: Path) -> None:
     """The complete safeguard creates the layout expected by HACS."""
-    _create_integration(tmp_path)
+    integration_dir = _create_integration(tmp_path)
+    (integration_dir / "build.json").write_text('{"tag": "stale"}', encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Build", "-c", "user.email=build@example.org", "commit", "-m", "Build"],
+        cwd=tmp_path, check=True,
+    )
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
     archive_path = tmp_path / "victron_charge_control.zip"
 
     package_module.package_release(tmp_path, archive_path, "v2.0.2-rc.0")
 
     with ZipFile(archive_path) as archive:
+        assert archive.namelist().count("build.json") == 1
+        assert json.loads(archive.read("build.json")) == {"tag": "v2.0.2-rc.0", "commit": commit}
         assert "manifest.json" in archive.namelist()
         assert "static/victron-charge-controller-card.js" in archive.namelist()
         assert not any(

@@ -2,15 +2,18 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 import json
 
 import pytest
 import voluptuous as vol
 from homeassistant.components import persistent_notification
-from homeassistant.core import callback
+from homeassistant.core import Context, callback
 from homeassistant.data_entry_flow import InvalidData
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.service import async_get_all_descriptions
+from homeassistant.helpers.translation import async_get_translations
 from homeassistant.helpers.storage import Store
 
 from custom_components.victron_charge_control.const import DOMAIN
@@ -175,6 +178,11 @@ async def test_user_release_rechecks_health_and_requires_separate_mode_action(gx
         await eventually(lambda: entry.runtime_data.status.readings["ram"].value == 0)
         await gx.control(lost_soc=True)
         await eventually(lambda: entry.runtime_data.control.latched)
+        stopped = await status(hass)
+        event = stopped["last_watchdog"]
+        assert event["reason"] == stopped["reason"] == "Unavailable GX readings: soc"
+        assert event["previous_mode"] == "manual"
+        assert datetime.fromisoformat(event["timestamp"]).utcoffset() == timedelta(0)
         with pytest.raises(vol.Invalid):
             await set_mode(hass, "release")
         manager = hass.config_entries.options
@@ -194,7 +202,9 @@ async def test_user_release_rechecks_health_and_requires_separate_mode_action(gx
         assert not notifications
         assert (await status(hass))["mode"] == "off"
         await hass.config_entries.async_reload(entry.entry_id)
-        assert (await status(hass))["reason"] is None
+        restored = await status(hass)
+        assert restored["reason"] is None
+        assert restored["last_watchdog"] == event
         await set_mode(hass, "manual")
         assert (await status(hass))["mode"] == "manual"
 
@@ -212,6 +222,8 @@ async def test_confirmed_takeover_creates_persistent_repair_until_user_release(g
         [repair] = [issue for issue in registry.issues.values() if issue.domain == DOMAIN]
         assert repair.config_entry_id == entry.entry_id
         assert repair.is_persistent
+        # HA adds persistent issue records to every diagnostics download.
+        assert "aabbccddeeff" not in json.dumps(repair.to_json())
         await hass.config_entries.async_reload(entry.entry_id)
         assert registry.async_get_issue(DOMAIN, repair.issue_id)
         assert entry.runtime_data.status.readings["ram"].value == 450
@@ -438,3 +450,82 @@ async def test_export_price_loss_is_visible_until_prices_recover(gx, controller_
         await eventually(lambda: hass.states.is_state(feed, "Price unavailable"))
         hass.states.async_set("sensor.epex_spot", "-1", {"unit_of_measurement": "ct/kWh"})
         await eventually(lambda: hass.states.is_state(feed, "reduced"))
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_restored_stop_never_echoes_arbitrary_storage_text(gx, controller_hass, notifications):
+    hass = controller_hass
+    entry = configured_entry(hass, gx)
+    secret = "sample-password-221"
+    await Store(hass, 1, f"{DOMAIN}.gx_control.{entry.entry_id}").async_save({
+        "target": {"installation_id": "aabbccddeeff", "settings": "0", "hub4": "0"},
+        "state": {
+            "hold": False, "permanent": False, "reason": f"Unavailable GX readings: {secret}",
+            "previous_mode": "manual", "conflict": False, "ram": None, "recheck_ram": False,
+            "feed_unverified": False,
+        },
+    })
+    await hass.config_entries.async_add(entry)
+    stopped = await status(hass)
+    assert stopped["latched"] and stopped["last_watchdog"]["previous_mode"] == "manual"
+    assert stopped["last_watchdog"]["timestamp"] is None
+    assert secret not in str(stopped)
+    assert secret not in str(notifications)
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_release_action_requires_direct_operator_and_current_healthy_stop(gx, controller_hass):
+    hass = controller_hass
+    user = await hass.auth.async_create_user("Operator")
+    operator = Context(user_id=user.id)
+
+    async def release(stop, context):
+        await hass.services.async_call(
+            DOMAIN, "release_gx_stop", {"stop_id": stop}, blocking=True, context=context,
+        )
+
+    async with bound_entry(hass, gx) as entry:
+        await set_mode(hass, "manual")
+        await eventually(lambda: entry.runtime_data.status.readings["ram"].value == 0)
+        await gx.control(lost_soc=True)
+        await eventually(lambda: hass.states.is_state(MODE, "off"))
+        stopped = await status(hass)
+        stop_id = stopped["stop_id"]
+        assert stop_id and stopped["latched"]
+        with pytest.raises(ServiceValidationError):
+            await release(stop_id, operator)
+        await gx.control(lost_soc=False)
+        await eventually(lambda: not entry.runtime_data.control.blocker and not entry.runtime_data.control.cleanup)
+        before = [path for _, path in traffic(gx) if path.startswith("W/")]
+        for context in (None, Context(user_id=user.id, parent_id="automation")):
+            with pytest.raises(ServiceValidationError):
+                await release(stop_id, context)
+        with pytest.raises(ServiceValidationError):
+            await release("invalid", operator)
+        assert (await status(hass))["latched"]
+        await release(stop_id, operator)
+        released = await status(hass)
+        assert not released["latched"] and released["stop_id"] is None
+        assert released["mode"] == "off" and hass.states.is_state(MODE, "off")
+        assert released["last_watchdog"] == stopped["last_watchdog"]
+        assert [path for _, path in traffic(gx) if path.startswith("W/")] == before
+    assert not hass.services.has_service(DOMAIN, "release_gx_stop")
+
+
+async def test_recovery_actions_explain_their_inputs_in_ha(gx, controller_hass):
+    hass = controller_hass
+    async with bound_entry(hass, gx):
+        services = (await async_get_all_descriptions(hass))[DOMAIN]
+        translations = await async_get_translations(hass, "en", "services", [DOMAIN])
+        for action, fields in (
+            ("release_gx_stop", {"stop_id"}),
+            ("resume_gx_mode", {"mode", "confirm_force"}),
+        ):
+            assert set(services[action]["fields"]) == fields
+            key = f"component.{DOMAIN}.services.{action}"
+            assert translations[f"{key}.name"]
+            assert translations[f"{key}.description"]
+            for field in fields:
+                assert translations[f"{key}.fields.{field}.description"]
+        assert "Off" in translations[f"component.{DOMAIN}.services.release_gx_stop.description"]
+        assert "Force" in translations[f"component.{DOMAIN}.services.resume_gx_mode.fields.confirm_force.name"]

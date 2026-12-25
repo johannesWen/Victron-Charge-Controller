@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from .runtime import GXRuntime
 
 
-def gx_status(runtime: GXRuntime) -> dict:
+def gx_status(runtime: GXRuntime, *, admin: bool = False) -> dict:
     """Share the same filtered evidence across HA actions, WebSocket and diagnostics."""
     control = runtime.control
     now = control.now()
@@ -42,8 +42,10 @@ def gx_status(runtime: GXRuntime) -> dict:
         "migration_pending": runtime.migration_pending,
         "resume_mode": resume if resume in CONTROL_MODES else None,
         "latched": control.latched,
+        "stop_id": control.stop_id if admin and control.latched else None,
         "conflict": control.conflict,
         "reason": control.reason,
+        "last_watchdog": control.last_watchdog.copy() if control.last_watchdog else None,
         "previous_mode": control.previous_mode,
         "cleanup": list(control.cleanup),
         "blocker": "Complete GX setup in Repairs" if runtime.migration_pending else control.blocker,

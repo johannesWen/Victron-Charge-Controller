@@ -91,3 +91,36 @@ async def test_read_only_ws_obeys_permissions_returns_safe_status_and_stays_regi
     assert not any(path.startswith("W/") for _, path in traffic(gx))
     assert await hass.config_entries.async_unload(installation.entry_id)
     assert websocket_status(hass)["error"]["code"] == "not_found"
+
+
+@pytest.mark.parametrize("gx", [{"reports": {**OPTIMIZED, "platform/0/ProductName": "Cerbo GX"}}], indirect=True)
+async def test_download_build_capabilities_and_disconnect_evidence(installation, controller_hass, gx):
+    from importlib.metadata import version
+    from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
+    from dev.gx.tests.test_protocol import drop, writer_id
+
+    hass = controller_hass
+    report = await async_get_config_entry_diagnostics(hass, installation)
+    assert_redacted(report, installation)
+    assert report["model"] == "Cerbo GX"
+    assert report["firmware"] == "v3.85"
+    assert report["build"]["version"]
+    assert len(report["build"]["sha256"]) == 64
+    for library in ("paho-mqtt", "victron-mqtt"):
+        assert report["libraries"][library] == version(library)
+    assert report["counters"]["reports"] > 0
+    assert report["counters"]["connections"] == 1
+    assert report["status"]["measured"]["soc"] == 65
+    assert report["status"]["capabilities"]["ram"] == "inactive"
+
+    await drop(gx, writer_id(gx))
+    await eventually(lambda: not websocket_status(hass)["result"]["connected"])
+    await eventually(lambda: not websocket_status(hass)["result"]["channels"]["observer"])
+    stopped = await async_get_config_entry_diagnostics(hass, installation)
+    assert not stopped["status"]["channels"]["hub"]
+    assert stopped["status"]["measured"]["soc"] is None
+    assert stopped["status"]["last_communication"]
+    assert stopped["model"] == "Cerbo GX"
+    assert stopped["counters"]["disconnects"] == 1
+    assert stopped["last_error"] == "hub_disconnected"
+    assert_redacted(stopped, installation)

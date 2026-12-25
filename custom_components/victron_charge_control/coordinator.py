@@ -135,6 +135,7 @@ from .decision import (
     resolve_published_action as decision_resolve_published_action,
     update_soc_hysteresis as decision_update_soc_hysteresis,
 )
+from .victron import is_direct_operator
 from .victron.control import Targets
 from .victron.metrics import MISSING, ROLES, Reading
 
@@ -2827,13 +2828,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 raise ServiceValidationError("Complete the GX migration in Repairs before selecting a mode")
             return
         if mode != MODE_OFF and requires_manual_activation(self.config_entry):
-            if not resume:
-                user = (
-                    await self.hass.auth.async_get_user(context.user_id)
-                    if context and context.user_id and not context.parent_id else None
-                )
-                if not user or not user.is_active or user.system_generated:
-                    raise ServiceValidationError("Select the first mode directly after GX setup")
+            if not resume and not await is_direct_operator(self.hass, context):
+                raise ServiceValidationError("Select the first mode directly after GX setup")
             status = self._gx.status
             if not status or not status.guards.clear or status.blockers:
                 raise ServiceValidationError("GX is not ready to resume")

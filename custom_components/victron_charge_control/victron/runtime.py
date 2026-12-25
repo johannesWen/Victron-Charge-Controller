@@ -21,10 +21,10 @@ from homeassistant.helpers.storage import Store
 from ..const import (
     CONF_SAFETY_STARTUP_GRACE_SECONDS, DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
     CONF_EPEX_SPOT_ENTITY, CONTROL_MODES, DOMAIN, MODE_OFF, RAM_REFRESH_SECONDS,
-    STORAGE_KEY_PREFIX, STORAGE_VERSION,
+    MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE, STORAGE_KEY_PREFIX, STORAGE_VERSION,
 )
 from ..persistence import ScheduleStore
-from . import is_gx_entry
+from . import is_direct_operator, is_gx_entry
 from .client import GXClient
 from .control import Control, can_retire_state
 from .status import gx_status
@@ -134,6 +134,7 @@ class GXRuntime:
             entry.data, on_report=self._report, on_auth_failed=lambda: entry.async_start_reauth(hass)
         )
         self.last_communication: datetime | None = None
+        self._reports = self._invalid_reports = 0
         self._store = _control_store(hass, entry)
         binding = entry.data.get("binding", {})
         self._target = control_target(entry.data)
@@ -159,6 +160,18 @@ class GXRuntime:
     @property
     def status(self):
         return self._client.status
+
+    @property
+    def identity(self):
+        return self._client.identity
+
+    @property
+    def last_error(self) -> str | None:
+        return self._client.last_error
+
+    @property
+    def counters(self) -> dict[str, int]:
+        return {**self._client.counters, "reports": self._reports, "invalid_reports": self._invalid_reports}
 
     @property
     def channels(self) -> dict[str, bool]:
@@ -198,8 +211,11 @@ class GXRuntime:
         return target == self._target and await self.control.adopt_hold()
 
     def _report(self, path: str, reading: Reading) -> None:
+        self._reports += 1
         if reading.state in ("valid", "inactive"):
             self.last_communication = datetime.now(UTC) - timedelta(seconds=monotonic() - reading.received_at)
+        else:
+            self._invalid_reports += 1
         if self.coordinator:
             self.coordinator.gx_report(path, reading)
             self._pending_reports = True
@@ -262,6 +278,17 @@ class GXRuntime:
             vol.Schema({vol.Required("mode"): vol.In(CONTROL_MODES)}),
         )
         async_register_admin_service(
+            hass, DOMAIN, "release_gx_stop", self._recover,
+            vol.Schema({vol.Required("stop_id"): str}),
+        )
+        async_register_admin_service(
+            hass, DOMAIN, "resume_gx_mode", self._recover,
+            vol.Schema({
+                vol.Required("mode"): vol.In([mode for mode in CONTROL_MODES if mode != MODE_OFF]),
+                vol.Optional("confirm_force", default=False): bool,
+            }),
+        )
+        async_register_admin_service(
             hass, DOMAIN, "gx_control_status", self._status, supports_response=SupportsResponse.ONLY,
         )
 
@@ -311,7 +338,6 @@ class GXRuntime:
                 config_entry_id=self.entry.entry_id,
                 is_fixable=False, is_persistent=True, severity=ir.IssueSeverity.ERROR,
                 translation_key="gx_conflict",
-                translation_placeholders={"installation": self._target["installation_id"]},
             )
         elif not control.latched:
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
@@ -350,8 +376,38 @@ class GXRuntime:
             return
         await self.coordinator.async_set_mode(mode, context=call.context)
 
+    async def release_stop(self, stop_id: str) -> str | None:
+        """Recheck the reviewed event after each wait, including the durable release."""
+        control = self.control
+        await control.flush()
+        if (
+            self._stopping or self.migration_pending or self.entry.runtime_data is not self
+            or not control.latched or control.stop_id != stop_id
+        ):
+            return "stop_changed"
+        if not control.release():
+            return "release_blocked"
+        await control.flush()
+        if control.latched or self._stopping or self.entry.runtime_data is not self:
+            return "stop_changed"
+        return None
+
+    async def _recover(self, call: ServiceCall) -> None:
+        if not await is_direct_operator(self.hass, call.context):
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="direct_operator")
+        if call.service == "release_gx_stop":
+            if error := await self.release_stop(call.data["stop_id"]):
+                raise ServiceValidationError(translation_domain=DOMAIN, translation_key=error)
+            return
+        if self.migration_pending or self.coordinator is None or self._stopping:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="resume_blocked")
+        mode = call.data["mode"]
+        if mode in (MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE) and not call.data["confirm_force"]:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="confirm_force")
+        await self.coordinator.async_set_mode(mode, resume=True)
+
     async def _status(self, _call: ServiceCall) -> dict:
-        return gx_status(self)
+        return gx_status(self, admin=True)
 
     async def stop(self, _event=None) -> None:
         if self._stopping:
@@ -361,6 +417,8 @@ class GXRuntime:
         try:
             if self._cancel_timer or self.migration_pending:
                 self.hass.services.async_remove(DOMAIN, "set_gx_mode")
+                self.hass.services.async_remove(DOMAIN, "release_gx_stop")
+                self.hass.services.async_remove(DOMAIN, "resume_gx_mode")
                 self.hass.services.async_remove(DOMAIN, "gx_control_status")
             if self._cancel_timer:
                 self._cancel_timer()
