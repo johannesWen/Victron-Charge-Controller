@@ -250,19 +250,20 @@ class GXConfigFlow(ConfigFlow):
             return self._review(changed=True)
         return self._review(binding)
 
-    def _review_fields(self) -> tuple[vol.Schema, dict]:
+    def _review_fields(self, binding) -> tuple[vol.Schema, dict]:
         saved = self._saved.get("binding", {})
         if self.source == "reauth":
             return vol.Schema({}), saved
         fields = {}
         defaults = {}
+        attempted = binding or {}
 
         def add(key, options, default):
-            default = saved.get(key, default)
+            if key in saved and saved[key] not in options:
+                options.append(saved[key])
+            default = attempted.get(key, saved.get(key, default))
             if default is not vol.UNDEFINED:
                 defaults[key] = default
-                if default not in options:
-                    options.append(default)
             config = selector.SelectSelectorConfig(options=options)
             if key in ("grid_source", "phase_count"):
                 config["translation_key"] = key
@@ -276,7 +277,7 @@ class GXConfigFlow(ConfigFlow):
         phases = self._reports.read("phases").value
         add("phase_count", ["1", "3", "none"], str(int(phases)) if phases in (1, 3) else "none")
         add("grid_source", ["phases", "meter", "none"], "phases" if phases in (1, 3) else "none")
-        fields[vol.Required("recovery", default=saved.get("recovery", False))] = bool
+        fields[vol.Required("recovery", default=attempted.get("recovery", saved.get("recovery", False)))] = bool
         return vol.Schema(fields), defaults
 
     def _summary(self, selected: dict) -> str:
@@ -296,8 +297,7 @@ class GXConfigFlow(ConfigFlow):
         return "\n\n".join(lines)
 
     def _review(self, binding=None, *, changed=False) -> ConfigFlowResult:
-        schema, defaults = self._review_fields()
-        selected = binding or defaults
+        schema, selected = self._review_fields(binding)
         status = self._reports.status(selected)
         errors = {"base": "gx_changed"} if changed else {}
         if binding is not None:

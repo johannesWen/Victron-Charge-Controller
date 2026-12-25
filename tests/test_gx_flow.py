@@ -636,3 +636,27 @@ async def test_runtime_guard_discovered_after_setup_stays_required_across_reload
         assert not any(topic.startswith("W/") for _, topic in traffic(gx))
     finally:
         assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize(("source", "field", "error", "correction"), [
+    ("meter", "meter", "gx_meter_missing", "30"),
+    ("phases", "phase_count", "gx_phase_missing", "3"),
+])
+async def test_review_redisplays_incomplete_grid_selection_until_corrected(
+    flow_hass, gx, source, field, error, correction
+):
+    hass, _ = flow_hass
+    form = await gx_review(hass, gx)
+    manager = hass.config_entries.flow
+    choices = form["data_schema"]({"grid_source": source, field: "none"})
+    retry = await manager.async_configure(form["flow_id"], choices)
+    assert retry["errors"] == {field: error}
+    assert not hass.config_entries.async_entries(DOMAIN)
+    assert retry["data_schema"]({}) == choices
+    entry = (await manager.async_configure(form["flow_id"], {field: correction}))["result"]
+    try:
+        assert entry.data["binding"] == {**choices, field: correction}
+        assert entry.runtime_data.status.grid_power.value == 300
+        assert not any(path.startswith("W/") for _, path in traffic(gx))
+    finally:
+        assert await hass.config_entries.async_unload(entry.entry_id)
