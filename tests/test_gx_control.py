@@ -58,7 +58,10 @@ class GX:
         return Control(self, self.saved, self.save, lambda: None, clock=self.clock, **options)
 
 
-@pytest.mark.parametrize("record", [None, {"hold": "no"}])
+@pytest.mark.parametrize("record", [
+    None, {"hold": "no"},
+    {"hold": False, "reason": None, "previous_mode": None, "conflict": True, "ram": None},
+])
 async def test_uncertain_obligations_block_every_path(record):
     gx = GX()
     gx.saved = record
@@ -536,3 +539,23 @@ async def test_takeover_to_idle_does_not_authorize_another_ram_write():
     await control.flush()
     assert control.conflict
     assert gx.writes == [("ram", 1000)]
+
+
+async def test_waiting_for_new_idle_confirmation_preserves_takeover_detection():
+    gx = GX()
+    control = gx.control()
+    control.select("manual", Targets(ram=1000))
+    await control.flush()
+    gx.now = 1
+    gx.sample(ram=1000)
+    control.tick()
+    gx.now = 2
+    gx.sample(permanent=100)
+    control.tick()
+    for instant in [3, 4]:
+        gx.now = instant
+        gx.sample(ram=900)
+        control.tick()
+    await control.flush()
+    assert control.conflict and control.latched
+    assert gx.writes == [("ram", 1000), ("permanent", 0)]
