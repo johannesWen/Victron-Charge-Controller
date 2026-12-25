@@ -195,6 +195,31 @@ async def test_two_failed_windows_are_required_even_with_many_timer_ticks():
     assert gx.writes[-1] == ("ram", 0)
 
 
+async def test_failed_reads_latch_and_restore_without_untrusted_command_text():
+    class UnreadableGX(GX):
+        def request_read(self, role, *, since=None):
+            return False
+
+    gx = UnreadableGX()
+    control = gx.control()
+    control.select("manual", Targets(ram=1000))
+    await control.flush()
+    for instant in [0.5, 5, 5.5]:
+        gx.now = instant
+        control.tick()
+    await control.flush()
+    assert control.mode == "off" and control.latched
+    event = gx.saved["last_watchdog"]
+    assert event["command"]["reason"] == "GX read failed"
+    event["timestamp"] = "private-token"
+    event["command"]["reason"] = "private-token"
+    restored = gx.control()
+    assert restored.latched and not restored.select("manual")
+    assert restored.last_watchdog["timestamp"] is None
+    assert "command" not in restored.last_watchdog
+    assert "private-token" not in repr(restored.last_watchdog)
+
+
 async def test_lone_deviation_suspends_refresh_but_repeated_deviation_blocks_cleanup():
     gx = GX()
     control = gx.control()
@@ -298,6 +323,27 @@ async def test_owned_hold_is_saved_before_dispatch_and_released_after_restart():
     gx.now = 12
     resumed.tick()
     assert gx.writes.count(("hold", -1)) == 1
+
+
+@pytest.mark.parametrize(("role", "limits"), [
+    ("ram", {"step": 0.5}),
+    ("ram", {"min_value": 50}),
+    ("feed_in", {"max_value": None}),
+])
+async def test_incompatible_device_limits_block_export(role, limits):
+    class LimitedGX(GX):
+        def metric(self, key):
+            metric = super().metric(key)
+            if key == role:
+                vars(metric).update(limits)
+            return metric
+
+    gx = LimitedGX()
+    control = gx.control()
+    control.select("manual", Targets(ram=-3000, feed_in=400 if role == "feed_in" else None))
+    await control.flush()
+    assert control.commands.latest[role].state == "blocked"
+    assert gx.writes == ([("ram", 0)] if role == "feed_in" else [])
 
 
 async def test_export_waits_for_confirmed_limit_and_remains_clamped_without_new_decision():
@@ -490,7 +536,7 @@ async def test_busy_transport_cannot_extend_the_fifteen_second_soc_deadline():
 @pytest.mark.parametrize("role,value", [
     ("hub_mode", 3), ("hub_mode", 88), ("battery_life", 9),
     ("battery_life", 99), ("dess_mode", 1), ("dess_active", 1),
-    ("acquired", 1), ("scheduled", 1), ("slot_0", 0), ("slot_4", 9),
+    ("acquired", 1), ("scheduled", 1), ("slot_0", 0), ("slot_4", 9), ("slot_2", -0.5),
 ])
 async def test_conflicting_controls_block_initial_and_cleanup_writes(role, value):
     gx = GX()

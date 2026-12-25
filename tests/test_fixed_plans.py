@@ -203,6 +203,7 @@ class TestFixedPlanPersistence:
         plans = {1: {}, 2: {}}
         assert deserialize_active_fixed_plan(2, plans) == 2
         assert deserialize_active_fixed_plan("1", plans) == 1
+        assert deserialize_active_fixed_plan("unavailable", plans) is None
         assert deserialize_active_fixed_plan(9, plans) is None
         assert deserialize_active_fixed_plan(None, plans) is None
         assert deserialize_active_fixed_plan(True, plans) is None

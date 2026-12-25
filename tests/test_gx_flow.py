@@ -1,6 +1,7 @@
 """Read-only GX connection coverage through Home Assistant."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from pathlib import Path
 from shutil import which
 from types import MappingProxyType
@@ -27,9 +28,18 @@ from .test_config_flow import flow_hass as flow_hass  # noqa: PLC0414
 @pytest.fixture
 async def controller_hass(tmp_path, unused_tcp_port):
     """Load real HA services and platforms with no Victron entities or devices."""
-    (tmp_path / "custom_components").symlink_to(
-        Path(__file__).resolve().parents[1] / "custom_components", target_is_directory=True
-    )
+    async with controller_instance(tmp_path, unused_tcp_port) as hass:
+        yield hass
+
+
+@asynccontextmanager
+async def controller_instance(tmp_path, unused_tcp_port):
+    """Start a fresh HA instance, retaining the config directory across restarts."""
+    components = tmp_path / "custom_components"
+    if not components.exists():
+        components.symlink_to(
+            Path(__file__).resolve().parents[1] / "custom_components", target_is_directory=True
+        )
     hass = HomeAssistant(str(tmp_path))
     hass.config.skip_pip = True
     loader.async_setup(hass)
@@ -122,6 +132,29 @@ async def test_manual_password_requires_mqtt_trust(flow_hass, gx):
     assert not any(path.startswith("W/") for _, path in traffic(gx))
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert client.snapshot is None
+
+
+@pytest.mark.parametrize("reason", ["untrusted", "cannot_connect"])
+async def test_mqtt_changes_after_trust_prompt_abort_setup(flow_hass, gx, reason, caplog):
+    hass, _ = flow_hass
+    manager = hass.config_entries.flow
+    form = await manager.async_init(DOMAIN, context={"source": "user"})
+    flow_id = form["flow_id"]
+    trust = await manager.async_configure(flow_id, {
+        "host": "127.0.0.1", "port": gx.port, "security": "password",
+    })
+    assert trust["step_id"] == "trust"
+    if reason == "untrusted":
+        await gx.rotate_mqtt_certificate()
+    else:
+        await gx.control(mqtt_outage=True)
+    assert (await manager.async_configure(flow_id, {}))["step_id"] == "credentials"
+    result = await manager.async_configure(flow_id, {"username": gx.username, "password": gx.password})
+    assert result["reason"] == reason
+    assert gx.password not in repr(result)
+    assert gx.password not in caplog.text
+    assert not hass.config_entries.async_entries(DOMAIN)
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
 
 
 def discovery(gx, **properties):
@@ -220,6 +253,33 @@ async def test_revoked_credentials_trigger_reauth_for_same_entry(flow_hass, gx):
     assert hass.config_entries.async_entries(DOMAIN) == [entry]
     assert entry.data["password"] == gx.password
     assert entry.state.value == "loaded"
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_broker_outage_then_changed_certificate_requires_reauth(flow_hass, gx, caplog):
+    hass, _ = flow_hass
+    entry = gx_entry(gx)
+    await hass.config_entries.async_add(entry)
+    assert entry.runtime_data.snapshot
+    replacement = await gx.rotate_mqtt_certificate()
+    await gx.control(mqtt_outage=True)
+    await eventually(lambda: entry.runtime_data.last_error == "reconnect_failed")
+    manager = hass.config_entries.flow
+    assert not manager.async_progress_by_handler(DOMAIN)
+    gx.mqtt_tls = replacement
+    await gx.control(mqtt_outage=False)
+    await eventually(lambda: manager.async_progress_by_handler(DOMAIN))
+    (repair,) = manager.async_progress_by_handler(DOMAIN)
+    assert repair["context"]["source"] == "reauth"
+    assert repair["context"]["entry_id"] == entry.entry_id
+    assert entry.runtime_data.last_error == "authentication_or_trust"
+    assert entry.runtime_data.snapshot is None
+    trust = await manager.async_configure(repair["flow_id"], {})
+    assert trust["step_id"] == "trust"
+    assert trust["description_placeholders"]["previous"] == entry.data["mqtt_pin"]
+    assert trust["description_placeholders"]["fingerprint"] == fingerprint(replacement)
+    assert gx.password not in caplog.text
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
@@ -357,6 +417,22 @@ async def test_live_ssdp_move_after_initial_cached_address_reload(flow_hass, gx)
         assert not listeners
 
 
+@pytest.mark.parametrize(("location", "mqtt"), [
+    ("https://gx.local/device.xml", "0"),
+    ("https://[bad/device.xml", "1"),
+    ("https://user:secret@gx.local/device.xml", "1"),
+])
+async def test_invalid_ssdp_hint_never_offers_connection(flow_hass, location, mqtt):
+    hass, _ = flow_hass
+    info = SsdpServiceInfo(
+        ssdp_usn="uuid:gx", ssdp_st="upnp:rootdevice", ssdp_location=location,
+        upnp={"manufacturer": "Victron Energy", "X_MqttOnLan": mqtt},
+    )
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "ssdp"}, data=info)
+    assert result["reason"] == "invalid_discovery"
+    assert "secret" not in repr(result)
+
+
 async def test_mqtt_only_ssdp_requires_bare_host_and_valid_ports(flow_hass):
     hass, _ = flow_hass
     manager = hass.config_entries.flow
@@ -376,9 +452,12 @@ async def test_mqtt_only_ssdp_requires_bare_host_and_valid_ports(flow_hass):
             await manager.async_configure(form["flow_id"], {"port": port, "security": "pair"})
 
 
+@pytest.mark.parametrize("gx", [
+    {"reports": {"platform/0/Firmware/Installed/Version": "v3.49"}},
+    {"omit": ["platform/0/Firmware/Installed/Version"]},
+], indirect=True)
 async def test_failed_validation_releases_both_clients_without_writes(flow_hass, gx):
     hass, _ = flow_hass
-    await gx.control(firmware="v3.49")
     manager = hass.config_entries.flow
     info = discovery(gx, X_MqttTokenPairing="0", X_MqttOnLan="1")
     form = await manager.async_init(DOMAIN, context={"source": "ssdp"}, data=info)

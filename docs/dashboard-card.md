@@ -24,9 +24,24 @@ Choose a view in the card editor or with the `view` field:
 | `plan` | View prices, edit the schedule for today and tomorrow, and manage fixed plans. |
 | `history` | View grid cost, revenue, import, and export by day, week, month, or year. |
 
+Every view shows GX connection and control status. **Connected** can appear alongside **Control blocked**. Check any safety stop, pending cleanup and links to Repairs before changing mode. The screenshots below predate v3 and omit the GX status displays.
+
 ## Overview
 
 ![Overview card with mode controls and a grid target breakdown](assets/screenshots/overview_card.png)
+
+In **GX status**, compare each command with its latest observation and age.
+
+| Display | How to read it |
+| --- | --- |
+| Requested | Target before the final command limits. Your configured charge power can differ after load and feedback adjustments. |
+| Effective | Bounded command after applicable controller and GX limits and device step. Temporary caps leave saved settings intact. |
+| Observed | Latest reported GX setting. It can differ from an earlier confirmed value. |
+| Grid power and battery power | Measurements in W. Positive values indicate import and charging respectively. Check the ages and **Last communication**. |
+
+For example, a 6,500 W request may be limited to 5,000 W. A fresh matching 5,000 W observation can confirm the setting while measured import is 4,200 W. **Confirmed** cannot prove who wrote a value, that an override was renewed or that the system achieved the target.
+
+A command may be pending, sent, confirmed, blocked or failed. A mismatch means a different numeric value was observed. A timeout means no qualifying match arrived in time. Expand **Unavailable capabilities** for missing inputs. See [safety stop recovery](troubleshooting.md#controller-switched-to-off-or-stopped-updating) for **Clear stop to Off** and [migration](getting-started/migration.md#check-what-was-restored) for **Resume previous Auto**.
 
 Charge Allowed and Discharge Allowed apply to scheduled Charge and Discharge in Auto and Manual. You can change them during either Force mode, and the latest settings apply when you return to Auto or Manual.
 

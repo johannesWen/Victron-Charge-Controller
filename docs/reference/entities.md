@@ -1,5 +1,20 @@
 # Entities
 
+## Read-only observations
+
+These sensors report the current GX session and selected grid source. Renaming or disabling an HA mirror leaves native control inputs intact.
+
+| Entity | Meaning |
+| --- | --- |
+| GX connection | Binary sensor for both required MQTT channels. Check control blockers separately. |
+| Last GX communication | Timestamp of the latest successful report. |
+| Battery SOC, Battery power, Grid power | Battery percentage and signed power readings in W. Positive means charging for battery and import for grid. |
+| Configured minimum SOC, Active SOC limit | Optional recovery reference and BatteryLife diagnostic respectively. |
+| Observed permanent setpoint, Observed RAM setpoint | Latest grid settings. `observation_state` distinguishes an inactive override from a valid number. |
+| Observed maximum feed-in, Observed discharge hold | Additional diagnostics, disabled by default. |
+
+## Controller entities
+
 | Entity | Platform | Description |
 | --- | --- | --- |
 | Control Mode | Select | `off`, `auto`, `manual`, `force_charge`, or `force_discharge`. |
@@ -10,7 +25,8 @@
 | Measured Grid Import Limit | Switch | Use the site meter to limit scheduled grid charging and Force Charge. Defaults off and restores after restart. See [Measured grid import limit](grid-setpoints.md#measured-grid-import-limit). |
 | Relative Auto Mode | Switch | Use signed price deltas with Charge and Discharge Duration budgets; defaults off and restores without replanning. See [Relative Auto Mode](../operating-guides/relative-auto-mode.md). |
 | Grid Consumer | Switch | Enable the load adjustment described in [Grid Consumer](../operating-guides/grid-consumer.md). |
-| Grid Feed-in Control Enabled | Switch | Enables price-based grid feed-in limiting. |
+| Grid Feed-in Control | Switch | Enables price-based grid feed-in limiting. |
+| Control DC Coupled Feed In | Switch | Also control the optional DC PV feed-in setting during price-based limiting. |
 | Min SOC | Number | Minimum battery charge level. |
 | Max SOC | Number | Maximum battery charge level. |
 | SOC Hysteresis | Number | Buffer before charging or discharging resumes at a battery limit. |
@@ -45,7 +61,7 @@
 | Charge Plan | Sensor | Plan for today and tomorrow; nullable `price_reference_min` and `price_reference_max` attributes hold current/future price extrema in ct/kWh before block/PV exclusions. |
 | Fixed Plans | Sensor | Number of saved plans. Attributes contain the plans and active plan number. |
 | Last Schedule Update | Sensor | Timestamp of the last schedule calculation. |
-| Grid Feed-in Status | Sensor | Current feed-in mode: default or reduced. |
+| Grid Feed-in Status | Sensor | Current feed-in status, `default`, `reduced` or `Price unavailable`. |
 | Grid Energy Cost | Sensor | Cumulative grid energy cost in EUR at the applicable buy or sell price. |
 | Grid Energy Revenue | Sensor | Cumulative grid energy revenue in EUR at the applicable buy or sell price. |
 | Grid Energy Import | Sensor | Total tracked grid import in kWh. |
@@ -53,6 +69,6 @@
 | Solar Surplus Mean (15 min) | Sensor | Average spare solar power over 15 minutes, in watts. Requires a solar surplus sensor. |
 | Solar Surplus Mode | Sensor | Battery protection stage: `normal`, `solar_only`, or `blocked`. Desired Action shows whether the controller requests discharge. |
 
-The Charge Plan's detailed `plan`, `charge_hours`, `discharge_hours`, and `pv_charge_hours` attributes and the schedule sensors' `slots` attributes remain available live to cards and automations. Future recorder history omits these arrays to stay within Home Assistant's attribute size limit; existing history is not deleted. WebSocket payloads are unchanged, and saved schedules still restore after restart.
+The Charge Plan's detailed `plan`, `charge_hours`, `discharge_hours`, and `pv_charge_hours` attributes and the schedule sensors' `slots` attributes remain available live to cards and automations. Future recorder history omits these arrays to stay within Home Assistant's attribute size limit; existing history is not deleted. Saved schedules still restore after restart.
 
 See also [Actions](actions.md), [Defaults](defaults.md), and [Grid setpoints](grid-setpoints.md).
