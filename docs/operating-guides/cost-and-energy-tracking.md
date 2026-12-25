@@ -1,6 +1,6 @@
 # Cost and energy tracking
 
-For cost tracking, select energy sensors that report total grid import and export.
+For cost tracking, select a GX grid meter or independent HA counters for cumulative import and export in kWh. Each HA counter overrides its direction on the GX meter. A [changed source](../getting-started/migration.md#check-what-was-restored) starts a fresh baseline without changing historical totals.
 History uses the same import and export tariffs as battery control. A tariff change applies from the next meter reading. Earlier History totals retain the rate used when recorded. During a price outage, the energy meters continue tracking kWh, and History can still value each direction that has a constant tariff.
 
 History tracks cost and revenue separately.

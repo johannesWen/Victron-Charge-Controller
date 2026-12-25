@@ -22,6 +22,7 @@ permissions:
 
 jobs:
   update_full_release_draft:
+    if: github.ref_type != 'tag'
     permissions:
       # write permission is required to create a github release
       contents: write
@@ -45,79 +46,6 @@ jobs:
           commitish: main
           prerelease: false
 
-      - name: Verify manifest version advanced when frontend changed
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        run: |
-          set -e
-          git fetch --tags --quiet
-
-          CURRENT_TAG=${GITHUB_REF#refs/tags/}
-
-          # Previous full release tag (skip rc tags and the one being built).
-          PREVIOUS_TAG=$(git tag --sort=-version:refname --list 'v*' \
-            | grep -v -- "-rc" \
-            | grep -v "^${CURRENT_TAG}$" \
-            | head -1 || true)
-
-          if [ -z "$PREVIOUS_TAG" ]; then
-            echo "No previous full release tag found; skipping cache-bust check."
-            exit 0
-          fi
-
-          echo "Comparing HEAD against previous release ${PREVIOUS_TAG}"
-
-          if git diff --quiet "${PREVIOUS_TAG}..HEAD" -- frontend/; then
-            FRONTEND_CHANGED="false"
-            echo "frontend/ unchanged from ${PREVIOUS_TAG}"
-          else
-            FRONTEND_CHANGED="true"
-            echo "frontend/ differs from ${PREVIOUS_TAG}"
-          fi
-
-          NEW_VERSION=$(jq -r .version custom_components/victron_charge_control/manifest.json)
-          OLD_VERSION=$(git show "${PREVIOUS_TAG}:custom_components/victron_charge_control/manifest.json" \
-            | jq -r .version)
-
-          echo "Manifest version at HEAD:               ${NEW_VERSION}"
-          echo "Manifest version at ${PREVIOUS_TAG}: ${OLD_VERSION}"
-
-          if [ "$FRONTEND_CHANGED" = "true" ] && [ "$NEW_VERSION" = "$OLD_VERSION" ]; then
-            echo "::error::frontend/ changed since ${PREVIOUS_TAG} but manifest.json version did not advance. The bundled Lovelace card is served at ?v=<manifest.version> for cache-busting on companion apps; an un-bumped version means the new card will be served from a stale WebView cache. Bump custom_components/victron_charge_control/manifest.json:version and re-tag."
-            exit 1
-          fi
-
-          echo "Cache-bust check passed."
-
-      - name: Set up Node
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        uses: actions/setup-node@v7
-        with:
-          node-version: "20"
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: Build bundled Lovelace card
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        run: |
-          npm ci
-          npm run build
-        working-directory: frontend
-
-      - name: Package and validate Home Assistant release archive
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        run: |
-          python3 .github/scripts/package_release.py \
-            --tag "${GITHUB_REF_NAME}" \
-            --archive "${GITHUB_WORKSPACE}/victron_charge_control.zip"
-
-      - name: Upload release asset (replace if exists)
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload "${{ steps.release_drafter.outputs.tag_name }}" \
-            "${{ github.workspace }}/victron_charge_control.zip" \
-            --clobber
   update_pre_release_draft:
     needs: update_full_release_draft
     permissions:
@@ -172,18 +100,29 @@ jobs:
         run: |
           printf '%s' "$RELEASE_BODY" | gh release edit "$RC_TAG" --notes-file -
 
-      - name: Verify manifest version advanced when frontend changed
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        run: |
-          set -e
-          git fetch --tags --quiet
+  upload_release:
+    # Candidate and stable tags share one upload. Drafting can select a future tag.
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout triggering tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
+      - name: Verify the triggering tag points to the checkout
+        run: test "$(git rev-parse --verify "${GITHUB_REF}^{commit}")" = "$(git rev-parse HEAD)"
+
+      - name: Verify manifest version advanced when frontend changed
+        run: |
           CURRENT_TAG=${GITHUB_REF#refs/tags/}
 
           # Previous full release tag (skip rc tags and the one being built).
           PREVIOUS_TAG=$(git tag --sort=-version:refname --list 'v*' \
             | grep -v -- "-rc" \
-            | grep -v "^${CURRENT_TAG}$" \
+            | grep -Fvx -- "${CURRENT_TAG}" \
             | head -1 || true)
 
           if [ -z "$PREVIOUS_TAG" ]; then
@@ -209,14 +148,13 @@ jobs:
           echo "Manifest version at ${PREVIOUS_TAG}: ${OLD_VERSION}"
 
           if [ "$FRONTEND_CHANGED" = "true" ] && [ "$NEW_VERSION" = "$OLD_VERSION" ]; then
-            echo "::error::frontend/ changed since ${PREVIOUS_TAG} but manifest.json version did not advance. The bundled Lovelace card is served at ?v=<manifest.version> for cache-busting on companion apps; an un-bumped version means the new card will be served from a stale WebView cache. Bump custom_components/victron_charge_control/manifest.json:version and re-tag."
+            echo "::error::frontend/ changed since ${PREVIOUS_TAG} but manifest.json version did not advance. Bump custom_components/victron_charge_control/manifest.json:version and re-tag."
             exit 1
           fi
 
           echo "Cache-bust check passed."
 
       - name: Set up Node
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         uses: actions/setup-node@v7
         with:
           node-version: "20"
@@ -224,24 +162,22 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
 
       - name: Build bundled Lovelace card
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         run: |
           npm ci
           npm run build
+          git diff --exit-code HEAD -- ../custom_components/victron_charge_control/static/victron-charge-controller-card.js
         working-directory: frontend
 
       - name: Package and validate Home Assistant release archive
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         run: |
           python3 .github/scripts/package_release.py \
             --tag "${GITHUB_REF_NAME}" \
             --archive "${GITHUB_WORKSPACE}/victron_charge_control.zip"
 
       - name: Upload release asset (replace if exists)
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "${{ steps.release_drafter.outputs.tag_name }}" \
-            "${{ github.workspace }}/victron_charge_control.zip" \
+          gh release upload "${GITHUB_REF_NAME}" \
+            "${GITHUB_WORKSPACE}/victron_charge_control.zip" \
             --clobber

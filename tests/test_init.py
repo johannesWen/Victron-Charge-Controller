@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.exceptions import ConfigEntryError, ServiceValidationError
+from homeassistant.helpers import issue_registry as ir
 
 from custom_components.victron_charge_control import (
     async_migrate_entry,
@@ -16,6 +20,9 @@ from custom_components.victron_charge_control.const import (
 )
 
 from .conftest import MOCK_CONFIG_DATA, MOCK_ENTRY_ID
+from .test_gx_actions import MODE, OPTIMIZED, configured_entry, set_mode
+from .test_gx_flow import controller_hass as controller_hass, gx as gx
+from .test_gx_replay import writes as writes
 
 
 @pytest.fixture
@@ -30,9 +37,16 @@ def mock_entry():
     return entry
 
 
-async def test_legacy_invalid_and_zero_rates_migrate_independently(mock_hass, mock_entry):
+async def test_newer_entry_schema_cannot_be_downgraded(mock_hass, mock_entry):
+    mock_entry.version = 2
+    assert not await async_migrate_entry(mock_hass, mock_entry)
+    mock_hass.config_entries.async_update_entry.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", ["1e2", "9" * 309])
+async def test_legacy_invalid_and_zero_rates_migrate_independently(mock_hass, mock_entry, invalid):
     mock_entry.version = mock_entry.minor_version = 1
-    mock_entry.options = {"buy_price": "1e2", "sell_price": "0", "custom": 123}
+    mock_entry.options = {"buy_price": invalid, "sell_price": "0", "custom": 123}
     assert await async_migrate_entry(mock_hass, mock_entry)
     mock_hass.config_entries.async_update_entry.assert_called_once_with(
         mock_entry, data={
@@ -41,6 +55,41 @@ async def test_legacy_invalid_and_zero_rates_migrate_independently(mock_hass, mo
         },
         options={"custom": 123}, minor_version=3,
     )
+
+
+async def test_unbound_entry_with_overlapping_old_actuators_needs_repairs(controller_hass):
+    """Missing migration flags must not bypass Repairs or require fixing obsolete IDs."""
+    hass = controller_hass
+    data = {**MOCK_CONFIG_DATA, "ac_grid_setpoint_entity": "number.grid_setpoint"}
+    entry = ConfigEntry(
+        domain=DOMAIN, title="Saved controller", data=data, options={},
+        version=1, minor_version=3, source="user", unique_id=DOMAIN,
+        discovery_keys=MappingProxyType({}), subentries_data=None,
+    )
+    await hass.config_entries.async_add(entry)
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.data["migration_pending"]
+    assert ir.async_get(hass).async_get_issue(DOMAIN, f"gx_migration_{entry.entry_id}").is_fixable
+    assert (await hass.config_entries.options.async_init(entry.entry_id))["reason"] == "migration_required"
+    await set_mode(hass, "off")
+    with pytest.raises(ServiceValidationError, match="migration"):
+        await set_mode(hass, "auto")
+    assert hass.states.is_state(MODE, "off")
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_platform_failure_allows_clean_setup_retry(controller_hass, gx, writes):
+    hass = controller_hass
+    entry = configured_entry(hass, gx)
+    with patch.object(hass.config_entries, "async_forward_entry_setups", side_effect=ConfigEntryError):
+        await hass.config_entries.async_add(entry)
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert not hass.services.has_service(DOMAIN, "set_gx_mode")
+    assert not hass.services.has_service(DOMAIN, "clear_schedule")
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert hass.states.is_state(MODE, "off")
+    await hass.services.async_call(DOMAIN, "clear_schedule", blocking=True)
+    assert writes == []
 
 
 class TestAsyncUnloadEntry:

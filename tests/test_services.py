@@ -7,6 +7,7 @@ from tests.slots import utc_slot
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from homeassistant.exceptions import ServiceValidationError
 
 from custom_components.victron_charge_control.const import (
     ACTION_CHARGE,
@@ -31,6 +32,8 @@ from custom_components.victron_charge_control.services import (
     async_setup_services,
     async_unload_services,
 )
+
+from .test_gx_flow import controller_hass as controller_hass
 
 
 class TestGetCoordinator:
@@ -199,20 +202,28 @@ class TestServiceHandlers:
 
         assert coordinator.blocked_charging_hours == [18, 19, 20]
 
-    @pytest.mark.asyncio
-    async def test_handler_no_coordinator(self, mock_hass):
-        """Handlers should not crash when no coordinator is found."""
-        mock_hass.data = {}
-        await async_setup_services(mock_hass)
 
-        handler = None
-        for call in mock_hass.services.async_register.call_args_list:
-            if call.args[1] == SERVICE_TOGGLE_HOUR:
-                handler = call.args[2]
-                break
-
-        service_call = MagicMock()
-        service_call.data = {"hour": 5}
-
-        # Should not raise
-        await handler(service_call)
+async def test_schedule_actions_report_missing_controller(controller_hass, caplog):
+    """A service already dispatched when the controller unloads cannot edit the plan."""
+    hass = controller_hass
+    await async_setup_services(hass)
+    message = "No Victron Charge Control instance found"
+    for action, data in (
+        ("toggle_hour", {"hour": 5}),
+        ("set_hour_action", {"hour": 0, "action": "charge"}),
+        ("set_blocked_charging_hours", {"hours": [23]}),
+        ("set_blocked_discharging_hours", {"hours": [0]}),
+        ("set_fixed_plan_hour", {"plan": 1, "hour": 23, "action": "discharge"}),
+        ("set_fixed_plan_name", {"plan": 1, "name": "Weekend"}),
+        ("add_fixed_plan", {}),
+        ("remove_fixed_plan", {"plan": 1}),
+        ("calculate_schedule", {}),
+        ("clear_schedule", {}),
+    ):
+        caplog.clear()
+        await hass.services.async_call(DOMAIN, action, data, blocking=True)
+        assert message in caplog.messages, action
+    with pytest.raises(ServiceValidationError, match=message):
+        await hass.services.async_call(DOMAIN, "set_slot_action", {
+            "start_time": "2026-10-25T01:00:00+00:00", "action": "charge",
+        }, blocking=True)
