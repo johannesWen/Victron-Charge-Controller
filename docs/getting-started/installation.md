@@ -3,7 +3,7 @@
 **v3.0.0 candidate** · For stable v2, follow the [v2.5.0 installation](https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/docs/getting-started/installation.md) and [entity setup](https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/docs/getting-started/setup.md).
 
 !!! warning "Already running v2?"
-    [Back up and upgrade in place](migration.md) before changing any files. Keep your existing integration entry.
+    Follow the [upgrade guide](migration.md) before changing any files. Pause automations, select Off, restart HA on v2 and verify Off before taking the backup. Keep your existing integration entry.
 
 ## Check compatibility
 
