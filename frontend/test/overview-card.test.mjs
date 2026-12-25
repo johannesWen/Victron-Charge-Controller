@@ -1350,7 +1350,7 @@ test('A rejected release refreshes the stop, hides private errors and prevents d
   await pending;
   const output = render();
   assert.doesNotMatch(output, /private-service-error|stop-a|stop-b/);
-  assert.match(output, /Service call failed/);
+  assert.match(output, /Check the latest GX status/);
   await release();
   assert.deepEqual(plain(calls), [['victron_charge_control', 'release_gx_stop', { stop_id: 'stop-a' }]]);
 });
@@ -1399,7 +1399,7 @@ test('Selecting a new mode consumes the migration offer through the original ent
 });
 
 test('Resuming requires administrator access and all required GX readings', async t => {
-  for (const [admin, fields] of [[false, {}], [true, { required_unavailable: ['soc'] }]]) {
+  for (const [admin, fields] of [[false, {}], [true, { required_unavailable: ['soc'] }], [true, { latched: null }]]) {
     const { render, action, calls } = await recoveryCard(t, { resume_mode: 'manual', ...fields }, admin);
     const output = render();
     if (!admin) assert.match(output, /administrator/);
@@ -1416,4 +1416,33 @@ test('Previous Force also requires confirmation when selected from the ordinary 
   browser.confirm = () => false;
   await binding(mode('force_charge'), '@click')();
   assert.deepEqual(calls, []);
+});
+
+test('A stalled refresh after release cannot lock out mode selection after a fresh poll', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { card, action, mode, render } = await recoveryCard(t, { latched: true, stop_id: 'stop-a' });
+  render();
+  card.hass.callWS = () => new Promise(() => {});
+  binding(action('Clear stop to Off'), '@click')();
+  await new Promise(setImmediate);
+  render();
+  assert.equal(binding(mode('auto'), '?disabled'), true);
+  card.hass.callWS = async () => ({ connected: true, mode: 'off', latched: false, blocker: null, cleanup: [] });
+  t.mock.timers.tick(5000);
+  await new Promise(setImmediate);
+  render();
+  assert.equal(binding(mode('auto'), '?disabled'), false);
+});
+
+test('Mode help explains Off, separate stop release and one-time Auto resume', () => {
+  const { card, templates, browser } = setup();
+  browser.addEventListener = () => {};
+  card.updateComplete = Promise.resolve();
+  card.render();
+  const help = templates.find(node => node.rendered.includes('aria-label=Help for Mode'));
+  binding(help, '@click')({ currentTarget: {} });
+  const output = card.render();
+  assert.match(output, /stops refreshing/i);
+  assert.match(output, /Clear stop to Off/);
+  assert.match(output, /Resume previous Auto/);
 });

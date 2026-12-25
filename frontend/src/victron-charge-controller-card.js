@@ -167,7 +167,11 @@ const SETTINGS_HELP = {
     'Enter a number such as 25 for a fixed rate, 0 for a free rate, or clear the field to use the market price for that direction.',
   ],
   control_mode: [
-    { heading: 'Off', items: ['Uses Idle Setpoint as the grid power target. It does not turn off your Victron system or stop battery use controlled by Victron.', 'Example: with Idle Setpoint at 0 W, the controller asks for no net grid import or export. This is a target, not a guarantee.'] },
+    { heading: 'Off', items: [
+      'Stops refreshing active GX targets. Monitoring and planning continue. Victron can still use the battery.',
+      'Example: after a safety stop, resolve the fault and wait for cleanup. An administrator can then choose Clear stop to Off. Select a mode separately to restart control.',
+      'After migration, an administrator can resume the previous mode once. Resume previous Auto keeps the saved plan, including edits or an empty schedule. Selecting Auto instead rebuilds the plan. Force modes require confirmation to resume.',
+    ] },
     { heading: 'Auto', items: ['Chooses charging and discharging times from the available electricity prices. Absolute mode uses fixed price limits; Relative mode uses price differences. Both use Charge and Discharge Durations.', 'Example: set Charge Price Threshold to 10 ct/kWh and Charge Duration to 2 h. Auto chooses up to 2 hours of the cheapest available times at 10 ct/kWh or less.', 'Blocked hours are skipped. Your fixed plan or changes in the Plan card can replace the automatic choices. Charge Allowed, Discharge Allowed and battery level limits still apply.'] },
     { heading: 'Manual', items: ['Uses the times you choose in the Plan card and any active fixed plan. It does not choose times by price. Outside those times, it uses Idle Setpoint.', 'Example: choose Charge from 01:00 to 02:00 in the Plan card. Manual follows that choice if charging is allowed and the battery is below its limit.', 'Recalculation Hours clear your manual Charge and Discharge times and apply the active fixed plan again. Battery level limits and permission switches still apply.'] },
     { heading: 'Force Charge', items: ['Requests charging now at Charge Power, even with Charge Allowed off.', 'Example: use this when you want to charge before a trip, even if the current hour is blocked for automatic charging.', 'Max SOC, SOC Hysteresis and grid power limits still apply. Force Charge stays selected until you change the mode or the safety watchdog switches to Off because required battery SOC or grid setpoint data is missing or invalid.'] },
@@ -192,7 +196,7 @@ const SETTINGS_HELP = {
   grid_consumer: [
     'Adds power for a measured load, such as an EV charger, to the grid power target. Spare solar power is used first; only the part not covered by solar is added.',
     'Example: your EV uses 3000 W and there is 2000 W of spare solar power. The controller adds 1000 W to the grid target. Without spare solar, it adds all 3000 W. A 3000 W charge target would then become 6000 W, or 5000 W if Max Grid Setpoint is 5000 W.',
-    'It works in Auto, Manual, Force Charge and Force Discharge, including times when the action is Idle or PV Charge. Off uses Idle Setpoint without this extra power. Grid and reduced feed-in limits still apply. Active Battery Power Control already accounts for this load, so the extra power is not added twice.',
+    'It works in Auto, Manual, Force Charge and Force Discharge, including times when the action is Idle or PV Charge. Off stops requesting this extra power. Grid and reduced feed-in limits still apply. Active Battery Power Control already accounts for this load, so the extra power is not added twice.',
     'This does not guarantee that the load uses only grid or solar power. The battery can still discharge. For example, a −2000 W discharge target plus a 3000 W load gives a +1000 W grid target before limits.',
     'Choose Grid consumer power sensor in Settings → Devices & services → Victron Charge Control → Configure. It must measure a load already included in the consumption measured by your Victron system, in W or kW. For several loads, use one sensor that adds their power together. The switch starts off and keeps your choice after a restart.',
     'After the first change, the controller waits 5 seconds and then uses the latest readings. More changes do not restart that wait. This also applies when enabling the switch, restarting or recovering from missing data. Very small target changes can still be ignored by the normal power-change limit.',
@@ -259,19 +263,19 @@ const SETTINGS_HELP = {
     'With a buffer of 0, discharge stops at or below Min SOC and can run fully above it. Charging stops at Max SOC and can restart below Max SOC. These SOC rules apply to both scheduled and forced actions.',
   ],
   idle_setpoint: [
-    'Sets the grid power target when the controller is Idle: for example, outside planned times, at a battery level limit, or in Off mode. Positive watts mean grid import; negative watts mean export. Zero aims for no net grid flow.',
+    'Sets the permanent GX fallback and the target when an active mode is Idle, for example outside planned times or at a battery level limit. Positive watts mean grid import and negative watts mean export. Zero aims for no net grid flow.',
     'Example: 100 W asks to import 100 W from the grid while Idle. A value of −100 W asks to export 100 W. This does not disconnect the battery.',
-    'In active modes, Grid Consumer can add power for a load, and Min / Max Grid Setpoint limit the result. Off uses Idle Setpoint directly. It is also the target used at 100% PV Charging Battery Share, so changing it affects PV Charge.',
+    'In active modes, Grid Consumer can add power for a load, and Min / Max Grid Setpoint limit the result. It is also the target used at 100% PV Charging Battery Share, so changing it affects PV Charge.',
   ],
   min_grid_setpoint: [
     'Sets the lowest grid power target during active control. A negative number allows export. A more negative number allows more export.',
     'Example: −3000 W allows a target of up to 3000 W of export. A request for −4000 W is limited to −3000 W. Setting 0 W prevents this controller from requesting a negative grid target.',
-    'Reduced Max Feed-in can further limit export during reduced feed-in. Off uses Idle Setpoint directly. This is a limit on the requested target, not a guarantee of the power measured at the grid.',
+    'Reduced Max Feed-in can further limit export during reduced feed-in. This is a limit on the requested target, not a guarantee of the power measured at the grid.',
   ],
   max_grid_setpoint: [
     'Sets the highest grid power target during active control. A positive number allows import. This limit also applies during Idle and PV Charge in active modes.',
     'Example: Charge Power requests 5000 W, but Max Grid Setpoint is 3000 W. The grid target is limited to 3000 W, even if Grid Consumer asks for more.',
-    'The controller keeps active targets between Min and Max Grid Setpoint. Off uses Idle Setpoint directly. Actual grid power also depends on the Victron system, solar power and household loads.',
+    'The controller keeps active targets between Min and Max Grid Setpoint. Actual grid power also depends on the Victron system, solar power and household loads.',
   ],
   measured_grid_import_limit: [
     'The controller reads your grid meter. When your home uses more power, the controller can slow down or pause battery charging.',
@@ -811,7 +815,7 @@ class VictronChargeControllerCard extends LitElement {
 
   _canResumeGxMode(mode) {
     return this.hass.user?.is_admin && this._gxReady() && this._gxStatus.mode === 'off'
-      && !this._gxStatus.latched && !this._gxStatus.required_unavailable?.length
+      && this._gxStatus.latched === false && !this._gxStatus.required_unavailable?.length
       && this._gxStatus.resume_mode === mode;
   }
 
@@ -826,13 +830,13 @@ class VictronChargeControllerCard extends LitElement {
     this._modePending = true;
     this._lastServiceError = null;
     this.requestUpdate();
-    try {
-      await this._callService(domain, service, data);
-      await this._refreshGxStatus();
-    } finally {
-      this._modePending = false;
-      this.requestUpdate();
-    }
+    await this._callService(domain, service, data, undefined,
+      'Check the latest GX status and your permissions before trying again.');
+    // Disable activation until this refresh or a later poll supplies fresh status.
+    this._gxStatus = null;
+    this._modePending = false;
+    this.requestUpdate();
+    return this._refreshGxStatus();
   }
 
   _pressButton(key) {
@@ -1825,7 +1829,7 @@ class VictronChargeControllerCard extends LitElement {
   }
 
   _renderModeSection(showStatus = false) {
-    const mode     = this._val('select', 'control_mode');
+    const mode = this._val('select', 'control_mode');
     const status = this._gxStatus;
 
     return html`
