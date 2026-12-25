@@ -1,0 +1,93 @@
+"""Operator status and downloadable evidence through HA and the simulated GX."""
+
+from datetime import datetime
+import json
+
+import pytest
+
+from dev.gx.tests.test_protocol import eventually
+
+from .test_gx_actions import OPTIMIZED, set_mode, status
+from .test_gx_flow import controller_hass as controller_hass, gx as gx, gx_entry
+
+
+@pytest.fixture
+async def installation(gx, controller_hass):
+    hass = controller_hass
+    hass.states.async_set("sensor.private_tariff_27b", "5", {"unit_of_measurement": "ct/kWh"})
+    entry = gx_entry(
+        gx, binding={"settings": "0", "hub4": "0", "grid_source": "meter", "meter": "30"},
+        epex_spot_entity="sensor.private_tariff_27b", https_pin="pairing_pin_784",
+    )
+    await hass.config_entries.async_add(entry)
+    return entry
+
+
+def assert_redacted(report, entry):
+    serialized = json.dumps(report, allow_nan=False)
+    for key in ("host", "username", "password", "installation_id", "mqtt_pin", "https_pin", "epex_spot_entity"):
+        assert entry.data[key] not in serialized
+    assert entry.entry_id not in serialized
+    assert "system/0/" not in serialized
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_status_distinguishes_settings_commands_observations_and_measurements(
+    gx, controller_hass, installation,
+):
+    hass = controller_hass
+    await hass.services.async_call("number", "set_value", {
+        "entity_id": "number.victron_charge_control_charge_power", "value": 6500,
+    }, blocking=True)
+    await set_mode(hass, "force_charge")
+    await eventually(lambda: installation.runtime_data.status.readings["ram"].value == 5000)
+    await gx.control(grid=-32, battery=410)
+    await eventually(lambda: installation.runtime_data.status.grid_power.value == -32)
+    result = await status(hass)
+    assert result["connected"]
+    assert result["channels"] == {"hub": True, "observer": True}
+    assert datetime.fromisoformat(result["last_communication"]).tzinfo
+    assert result["settings"]["charge_power"] == 6500
+    assert result["commands"]["ram"]["state"] == "confirmed"
+    assert result["commands"]["ram"]["requested"] == result["commands"]["ram"]["value"] == 5000
+    assert {"session", "instance"}.isdisjoint(result["commands"]["ram"])
+    assert result["observed"]["ram"] == 5000
+    assert result["observed"]["permanent"] == 0
+    assert result["measured"]["battery_power"] == 410
+    assert result["measured"]["grid_power"] == -32
+    assert 0 <= result["ages"]["ram"] <= 2
+    assert result["capabilities"]["active_limit"] == "missing"
+    assert "active_limit" in result["missing"]
+    assert_redacted(result, installation)
+
+
+def websocket_status(hass, *, active=True, read=True, **extra):
+    from unittest.mock import MagicMock
+    from homeassistant.components.websocket_api import ActiveConnection
+
+    messages = []
+    user = MagicMock(is_admin=False, is_active=active)
+    user.permissions.access_all_entities.return_value = read
+    connection = ActiveConnection(MagicMock(), hass, messages.append, user, None, None)
+    connection.async_handle({"id": 1, "type": "victron_charge_control/gx_control_status", **extra})
+    response = messages[-1]
+    return json.loads(response) if isinstance(response, (str, bytes)) else response
+
+
+async def test_read_only_ws_obeys_permissions_returns_safe_status_and_stays_registered(
+    installation, controller_hass, gx,
+):
+    from dev.gx.tests.test_protocol import traffic
+
+    hass = controller_hass
+    assert websocket_status(hass, active=False)["error"]["code"] == "unauthorized"
+    assert websocket_status(hass, read=False)["error"]["code"] == "unauthorized"
+    assert websocket_status(hass, mode="manual")["error"]["code"] == "invalid_format"
+    payload = websocket_status(hass)["result"]
+    action = await status(hass)
+    for key in ("measured", "observed", "commands", "capabilities", "cleanup", "reason"):
+        assert payload[key] == action[key]
+    assert_redacted(payload, installation)
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
+    assert await hass.config_entries.async_unload(installation.entry_id)
+    assert websocket_status(hass)["error"]["code"] == "not_found"

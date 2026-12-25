@@ -1,7 +1,6 @@
 """Home Assistant lifecycle and actions for a bound GX."""
 
-from dataclasses import asdict
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 import logging
 from pathlib import Path
 from time import monotonic
@@ -28,6 +27,7 @@ from ..persistence import ScheduleStore
 from . import is_gx_entry
 from .client import GXClient
 from .control import Control, can_retire_state
+from .status import gx_status
 from .metrics import ROLES, RUNTIME_GUARD_PATHS, Reading, valid_instance
 
 if TYPE_CHECKING:
@@ -133,6 +133,7 @@ class GXRuntime:
         self._client = GXClient(
             entry.data, on_report=self._report, on_auth_failed=lambda: entry.async_start_reauth(hass)
         )
+        self.last_communication: datetime | None = None
         self._store = _control_store(hass, entry)
         binding = entry.data.get("binding", {})
         self._target = control_target(entry.data)
@@ -156,6 +157,10 @@ class GXRuntime:
     @property
     def status(self):
         return self._client.status
+
+    @property
+    def channels(self) -> dict[str, bool]:
+        return self._client.channels
 
     @property
     def snapshot(self):
@@ -191,6 +196,8 @@ class GXRuntime:
         return target == self._target and await self.control.adopt_hold()
 
     def _report(self, path: str, reading: Reading) -> None:
+        if reading.state in ("valid", "inactive"):
+            self.last_communication = datetime.now(UTC) - timedelta(seconds=monotonic() - reading.received_at)
         if self.coordinator:
             self.coordinator.gx_report(path, reading)
         elif not self._ready and self.configured and path in (ROLES["soc"].path, self._minimum_path):
@@ -338,20 +345,7 @@ class GXRuntime:
         await self.coordinator.async_set_mode(mode, context=call.context)
 
     async def _status(self, _call: ServiceCall) -> dict:
-        control = self.control
-        return {
-            "mode": control.mode,
-            "migration_pending": self.migration_pending,
-            "resume_mode": self.entry.data.get("previous_mode"),
-            "latched": control.latched,
-            "conflict": control.conflict,
-            "reason": control.reason,
-            "previous_mode": control.previous_mode,
-            "cleanup": list(control.cleanup),
-            "blocker": "Complete GX setup in Repairs" if self.migration_pending else control.blocker,
-            "warnings": control.warnings.copy(),
-            "commands": {key: asdict(value) for key, value in control.commands.latest.items()},
-        }
+        return gx_status(self)
 
     async def stop(self, _event=None) -> None:
         if self._stopping:

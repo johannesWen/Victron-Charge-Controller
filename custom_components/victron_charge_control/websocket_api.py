@@ -1,4 +1,4 @@
-"""Read-only WebSocket access to the validated local forecast snapshot."""
+"""Read-only WebSocket access to the local forecast and GX control status."""
 
 from __future__ import annotations
 
@@ -11,10 +11,13 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.util import dt as dt_util
 
+from .const import DOMAIN
+from .victron.status import gx_status
 from .forecast import ForecastSnapshot
 from .services import _get_coordinator
 
 COMMAND = "victron_charge_control/solar_forecast"
+GX_COMMAND = f"{DOMAIN}/gx_control_status"
 
 
 @callback
@@ -24,6 +27,28 @@ def async_register_commands(hass: HomeAssistant) -> None:
         hass, COMMAND, websocket_solar_forecast,
         websocket_api.BASE_COMMAND_MESSAGE_SCHEMA.extend({"type": COMMAND}),
     )
+    websocket_api.async_register_command(
+        hass, GX_COMMAND, websocket_gx_status,
+        websocket_api.BASE_COMMAND_MESSAGE_SCHEMA.extend({"type": GX_COMMAND}),
+    )
+
+
+@callback
+def websocket_gx_status(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """The aggregate exposes readings even if individual mirrors are disabled."""
+    user = connection.user
+    if not user or not user.is_active or not (user.is_admin or user.permissions.access_all_entities(POLICY_READ)):
+        connection.send_error(msg["id"], websocket_api.ERR_UNAUTHORIZED, "Controller read access required")
+        return
+    coordinator = _get_coordinator(hass)
+    if not coordinator:
+        connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, "Controller is not loaded")
+        return
+    connection.send_result(msg["id"], gx_status(coordinator.config_entry.runtime_data))
 
 
 @callback
