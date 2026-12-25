@@ -1387,3 +1387,24 @@ async def test_two_pending_targets_cannot_identify_load_before_the_revised_targe
     assert low <= 3800 < 4400 <= high
     assert float(states[RAM].state) == 4800
     assert limiter.extra_state_attributes["estimated_charge_w"] is None
+
+
+async def test_external_meter_loss_preempts_pending_charge(feedback, limiter):
+    coord, _, clock, report, _, _ = feedback
+    coord.control_mode = MODE_OFF
+    coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_GRID_POWER_ENTITY: GRID})
+    report("100", source=GRID)
+    await limiter.async_turn_on()
+    await clock.drain()
+    coord.control_mode = MODE_FORCE_CHARGE
+    gx = coord.config_entry.runtime_data
+    started, release = gx.saving = asyncio.Event(), asyncio.Event()
+    refreshing = asyncio.create_task(coord.async_request_refresh())
+    await asyncio.wait_for(started.wait(), 1)
+    report("unavailable", source=GRID)
+    release.set()
+    await refreshing
+    await clock.drain()
+    assert not any(role == "ram" and watts > 0 for role, watts in gx.writes)
+    assert coord.data.desired_action == "idle"
+    assert coord.data.target_setpoint == coord.idle_setpoint

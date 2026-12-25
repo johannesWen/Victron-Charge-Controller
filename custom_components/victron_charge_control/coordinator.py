@@ -1198,7 +1198,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             if invalid_feedback:
                 self._fall_back_battery_feedback()
             if invalid_feedback or limited_charge:
-                self.hass.async_create_task(self.async_request_refresh())
+                self.gx_tick()
+                self.hass.async_create_task(self._control.flush())
+                return
             self.async_update_listeners()
 
         self._battery_unsub = async_track_state_change_event(self.hass, entities, _changed)
