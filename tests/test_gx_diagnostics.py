@@ -211,3 +211,25 @@ async def test_nested_storage_error_keeps_credentials_out_of_loaded_interfaces(
     assert_redacted([result, report], entry)
     for secret in ("nested_token_27", "pairing_pin_784", "sensor.private_tariff_27b", gx.password):
         assert secret not in caplog.text
+
+
+async def test_selected_external_meter_status_omits_reference_and_follows_availability(
+    controller_hass, gx,
+):
+    hass = controller_hass
+    meter = "sensor.private_meter_826"
+    hass.states.async_set(meter, "-0.705", {"unit_of_measurement": "kW"})
+    entry = gx_entry(
+        gx, grid_power_entity=meter, epex_spot_entity="sensor.private_tariff_27b",
+        binding={"hub4": "0", "settings": "0"},
+    )
+    await hass.config_entries.async_add(entry)
+    result = websocket_status(hass)["result"]
+    assert result["capabilities"]["grid_power"] == "valid"
+    assert result["measured"]["grid_power"] == -705
+    assert result["ages"]["grid_power"] >= 0
+    assert meter not in json.dumps(result)
+    hass.states.async_set(meter, "unavailable")
+    unavailable = await status(hass)
+    assert unavailable["capabilities"]["grid_power"] == "unavailable"
+    assert unavailable["measured"]["grid_power"] is None

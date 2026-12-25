@@ -22,6 +22,7 @@ def gx_status(runtime: GXRuntime, *, admin: bool = False) -> dict:
         **(status.readings if status else dict.fromkeys(ROLES, MISSING)),
         "grid_power": status.grid_power if status else MISSING,
     }
+    capabilities = {key: reading.state for key, reading in readings.items()}
     ages = {
         key: max(0, now - reading.received_at) if reading.received_at is not None else None
         for key, reading in readings.items()
@@ -30,6 +31,7 @@ def gx_status(runtime: GXRuntime, *, admin: bool = False) -> dict:
     coordinator = runtime.coordinator
     if coordinator and coordinator.grid_power_entity:
         measured["grid_power"] = coordinator.grid_power
+        capabilities["grid_power"] = "valid" if measured["grid_power"] is not None else "unavailable"
         state = runtime.hass.states.get(coordinator.grid_power_entity)
         ages["grid_power"] = (dt_util.utcnow() - state.last_reported).total_seconds() if state else None
 
@@ -78,8 +80,8 @@ def gx_status(runtime: GXRuntime, *, admin: bool = False) -> dict:
         },
         "measured": measured,
         "ages": ages,
-        "capabilities": {key: reading.state for key, reading in readings.items()},
-        "missing": [key for key, reading in readings.items() if reading.state in ("missing", "removed")],
+        "capabilities": capabilities,
+        "missing": [key for key, state in capabilities.items() if state in ("missing", "removed")],
         "required_unavailable": status.blockers if status else [k for k, role in ROLES.items() if role.required],
         "conflicts": list(status.guards.conflicts) if status else [],
     }
