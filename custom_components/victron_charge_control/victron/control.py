@@ -23,6 +23,7 @@ class Targets:
     feed_in: int | float | None = None
     hold: bool = False
     dc_pv: bool | None = None
+    deadband: float = 0
 
 
 _STORAGE_ERROR = "Uncertain GX control storage"
@@ -369,6 +370,15 @@ class Control:
             self.blocker = "RAM target unavailable"
             if "ram" not in self.commands.latest:
                 self.commands.block("ram", requested, self.blocker)
+            return
+        prior = self.commands.latest.get("ram")
+        if (
+            prior and prior.state == "confirmed" and prior.value != effective
+            and abs(prior.value - effective) <= self._targets.deadband
+            and self._clock() < prior.sent_at + RAM_REFRESH_SECONDS
+            and self._minimum <= prior.value <= self._maximum
+            and self.commands.effective("ram", _cap_export(prior.value, limit)) == prior.value
+        ):
             return
         self._ram = effective
         if self._saved != self._record() or self._saving:

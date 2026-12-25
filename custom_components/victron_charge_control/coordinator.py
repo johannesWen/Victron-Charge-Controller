@@ -2849,10 +2849,28 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._control.set_limits(self.idle_setpoint, self.min_grid_setpoint, self.max_grid_setpoint)
         self._ram_action = action
         ram = None if action == ACTION_IDLE and setpoint == self.idle_setpoint else setpoint
-        targets = Targets(ram=ram, feed_in=feed, dc_pv=dc_pv, hold=hold)
+        force = (
+            self._setpoint_write_pending or self._grid_consumer_clear_pending or self._battery_clear_pending
+            or action == ACTION_IDLE or self._battery_feedback is not None
+            or action == ACTION_DISCHARGE and self._discharge_solar_only
+            or action == ACTION_CHARGE and self.grid_import_limit_enabled
+            and self._site_grid_report and self._site_grid_report.watts > self.max_grid_setpoint
+        )
+        self._setpoint_write_pending = False
+        targets = Targets(
+            ram=ram, feed_in=feed, dc_pv=dc_pv, hold=hold,
+            deadband=0 if force else self.setpoint_deadband,
+        )
         if self._discharge_release_entity or not self._control.select(self.control_mode, targets):
             self.control_mode = MODE_OFF
             return ACTION_IDLE, self.idle_setpoint, None, False, price
+        command = self._control.commands.latest.get("ram")
+        if command and command.state == "confirmed" and command.value == setpoint:
+            # A matching established target needs no extra write when feedback is enabled.
+            if self._battery_baseline is None and self._battery_action == action:
+                self._battery_baseline_changed_at = dt_util.utcnow()
+                self._battery_baseline = command.value
+            self._battery_clear_pending = self._grid_consumer_clear_pending = False
         return action, setpoint, calculation, reduced, price
 
     def _ram_sent(self, previous: float | None, target: int, sent_at: float) -> None:
