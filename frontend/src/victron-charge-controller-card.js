@@ -454,6 +454,7 @@ class VictronChargeControllerCard extends LitElement {
     this._priceFormulaDrafts = {};
     this._warnedMissingFixedPlans = false;
     this._planChartMode = 'price';
+    this._gxStatus = null;
     this._solarForecast = { usable: false, reason: 'Loading PV forecast' };
     this._forecastPoller = new ForecastPoller(message => this._callWS(message), state => {
       this._solarForecast = state;
@@ -508,6 +509,7 @@ class VictronChargeControllerCard extends LitElement {
 
   connectedCallback() {
     super.connectedCallback();
+    this._refreshGxStatus();
     document.addEventListener('visibilitychange', this._onForecastVisibilityBound);
     this._syncSolarForecast();
     this._syncPlanTimers();
@@ -519,6 +521,15 @@ class VictronChargeControllerCard extends LitElement {
     this._syncPlanTimers();
     if (this.isConnected === false) this._chartPeriods = {};
     if (this._pickerBar && (this.config?.view !== 'plan' || this._planPage !== 'auto')) this._closePicker();
+  }
+
+  async _refreshGxStatus() {
+    try {
+      this._gxStatus = await this._callWS({ type: 'victron_charge_control/gx_control_status' });
+    } catch {
+      this._gxStatus = null;
+    }
+    this.requestUpdate();
   }
 
   _syncSolarForecast() {
@@ -1759,6 +1770,14 @@ class VictronChargeControllerCard extends LitElement {
         </div>
         ` : nothing}
       `, 'control_mode')}`;
+  }
+
+  _renderGxStatus() {
+    const status = this._gxStatus;
+    if (!status) return html`<div class="gx-status">GX status unavailable · Control unavailable</div>`;
+    const control = status.blocker || status.latched || !status.connected
+      ? 'blocked' : status.mode === 'off' ? 'off' : 'active';
+    return html`<div class="gx-status">GX ${status.connected ? 'connected' : 'offline'} · Control ${control}</div>`;
   }
 
   _renderOverviewView() {
@@ -3531,6 +3550,7 @@ class VictronChargeControllerCard extends LitElement {
           </div>
         </div>
         <div class="card-content">
+          ${this._renderGxStatus()}
           ${view === 'overview' ? this._renderOverviewView() : view === 'plan'
             ? this._renderPlanView()
             : (view === 'history' ? this._renderHistoryView() : this._renderControlsView())}
