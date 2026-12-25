@@ -25,6 +25,43 @@ victron-mqtt 2026.11.6, Paho MQTT 2.1.0, Mosquitto 2.0.21 and the Venus OS
 protocol, trust and stop runs and [transport evidence](evidence.md) for the
 readback, SOC, feedback and tariff-loss traces.
 
+## Verify a downloaded release
+
+Run the current rehearsal from the repository root with the same prerequisites.
+Set `tag` to the published release under test. Compare the printed commit to the
+reviewed release SHA before proceeding. A detached worktree lets the rehearsal
+check earlier tags even when its own code has changed.
+
+```bash
+tag=v3.0.0-rc.0
+git fetch origin "refs/tags/$tag:refs/tags/$tag"
+git rev-parse "refs/tags/$tag^{commit}"
+```
+
+Once the SHA matches, download the release asset and run the simulation.
+
+```bash
+run=$(mktemp -d)
+git worktree add --detach "$run/source" "refs/tags/$tag"
+gh release download "$tag" --pattern victron_charge_control.zip --dir "$run"
+archive="$run/victron_charge_control.zip"
+sha256sum "$archive"
+python -m dev.gx.rehearse_upgrade --tag "$tag" --archive "$archive" --repository-root "$run/source"
+```
+
+Keep the download and its SHA-256 with the run log. Before any HA boot, the
+rehearsal checks a private copy against the exact tag and checkout commit,
+including all tracked runtime files, the card, license texts and attribution.
+It installs those same bytes for the fresh setup and upgrade. For a ZIP check
+alone, run `python .github/scripts/package_release.py --verify-only` with the
+same three arguments. When finished, run `git worktree remove "$run/source"`.
+
+On both fresh install and completed migration, the rehearsal checks the
+diagnostic tag, commit and version. It fetches the card from HA on loopback
+using the registered content-hashed URL and checks the response against the
+installed bundle. This tests cache invalidation at the URL level. Browser
+caches and HACS delivery remain outside the simulation.
+
 ## Backup, interruption and rollback
 
 For an actual upgrade, follow the [backup and recovery guide](../../docs/getting-started/migration.md).
