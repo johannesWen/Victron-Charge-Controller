@@ -38,4 +38,4 @@ class GXConnection(CoordinatorEntity[VictronChargeControlCoordinator], BinarySen
 
     @property
     def is_on(self) -> bool:
-        return self.coordinator.config_entry.runtime_data.status is not None
+        return self.coordinator.gx_connected

@@ -134,6 +134,7 @@ class GXRuntime:
             entry.data, on_report=self._report, on_auth_failed=lambda: entry.async_start_reauth(hass)
         )
         self.last_communication: datetime | None = None
+        self.battery_power_configured = False
         self._reports = self._invalid_reports = 0
         self._store = _control_store(hass, entry)
         binding = entry.data.get("binding", {})
@@ -212,6 +213,9 @@ class GXRuntime:
 
     def _report(self, path: str, reading: Reading) -> None:
         self._reports += 1
+        if path == ROLES["battery_power"].path:
+            # Remember source support across reconnects, never the reading.
+            self.battery_power_configured = True
         if reading.state in ("valid", "inactive"):
             self.last_communication = datetime.now(UTC) - timedelta(seconds=monotonic() - reading.received_at)
         else:
