@@ -40,7 +40,17 @@ jobs:
         run: |
           pytest --cov=custom_components --cov-report=xml --cov-report=term
 
-      # - name: Upload coverage reports to Codecov
-      #   uses: codecov/codecov-action@57e3a136b779b570ffcdbf80b3bdc90e7fab3de2 # v6
-      #   with:
-      #     token: ${{ secrets.CODECOV_TOKEN }}
+      - name: Compare exact line coverage with v2.5.0 (dc29262)
+        run: |
+          python - <<'PYTHON'
+          from fractions import Fraction
+          from xml.etree import ElementTree
+
+          report = ElementTree.parse("coverage.xml").getroot()
+          covered = int(report.attrib["lines-covered"])
+          total = int(report.attrib["lines-valid"])
+          baseline = Fraction(4404, 4492)
+          print(f"Line coverage {covered}/{total} ({covered/total:.4%}), v2 {float(baseline):.4%}")
+          if Fraction(covered, total) < baseline:
+              raise SystemExit("Line coverage dropped below the v2.5.0 baseline")
+          PYTHON

@@ -11,6 +11,7 @@ on:
     branches:
       - main
       - develop
+      - feature/native-victron-mqtt
 
 jobs:
   validation:
@@ -38,9 +39,12 @@ jobs:
       - name: Build card
         run: npm run build
         working-directory: frontend
-      - name: Package and validate release artifact
+      - name: Verify the tracked bundle
+        run: git diff --exit-code HEAD -- custom_components/victron_charge_control/static/victron-charge-controller-card.js
+      - name: Validate candidate and stable release archives
         run: |
-          MANIFEST_VERSION=$(jq -r .version custom_components/victron_charge_control/manifest.json)
-          python3 .github/scripts/package_release.py \
-            --tag "v${MANIFEST_VERSION}" \
-            --archive "${RUNNER_TEMP}/victron_charge_control.zip"
+          version=$(jq -r .version custom_components/victron_charge_control/manifest.json)
+          for tag in "v${version}-rc.0" "v${version}"; do
+            python3 .github/scripts/package_release.py \
+              --tag "$tag" --archive "$RUNNER_TEMP/$tag.zip"
+          done
