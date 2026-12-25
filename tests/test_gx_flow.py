@@ -1,7 +1,6 @@
 """Read-only GX connection coverage through Home Assistant."""
 
 import asyncio
-import hashlib
 from shutil import which
 from types import MappingProxyType
 from unittest.mock import patch
@@ -13,7 +12,8 @@ from homeassistant.data_entry_flow import InvalidData
 from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
 
 from custom_components.victron_charge_control.const import DOMAIN
-from dev.gx.lab import simulator
+from dev.gx.lab import fingerprint, simulator
+from dev.gx.tests.test_protocol import eventually, traffic
 
 from .test_config_flow import flow_hass as flow_hass  # noqa: PLC0414
 
@@ -24,11 +24,6 @@ async def gx():
         pytest.skip("GX simulator requires Mosquitto")
     async with simulator() as lab:
         yield lab
-
-
-def fingerprint(context):
-    (cert,) = context.get_ca_certs(binary_form=True)
-    return hashlib.sha256(cert).hexdigest()
 
 
 async def test_manual_password_requires_mqtt_trust(flow_hass, gx):
@@ -74,7 +69,7 @@ async def test_manual_password_requires_mqtt_trust(flow_hass, gx):
     assert entry.state.value == "loaded"
     client = entry.runtime_data
     assert client.snapshot is not None
-    assert not any("W/" in line for line in gx.trace if line.startswith("Received PUBLISH"))
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert client.snapshot is None
 
@@ -315,3 +310,24 @@ async def test_mqtt_only_ssdp_requires_bare_host_and_valid_ports(flow_hass):
     for port in (0, 65536, True, 1.5):
         with pytest.raises(InvalidData):
             await manager.async_configure(form["flow_id"], {"port": port, "security": "pair"})
+
+
+async def test_failed_validation_releases_both_clients_without_writes(flow_hass, gx):
+    hass, _ = flow_hass
+    await gx.control(firmware="v3.49")
+    manager = hass.config_entries.flow
+    info = discovery(gx, X_MqttTokenPairing="0", X_MqttOnLan="1")
+    form = await manager.async_init(DOMAIN, context={"source": "ssdp"}, data=info)
+    flow_id = form["flow_id"]
+    await manager.async_configure(flow_id, {"port": gx.port})
+    await manager.async_configure(flow_id, {})
+    result = await manager.async_configure(
+        flow_id, {"username": gx.username, "password": gx.password}
+    )
+    assert result["reason"] == "unsupported_firmware"
+    assert not hass.config_entries.async_entries(DOMAIN)
+    for prefix in ("vcc-", "victron_mqtt-"):
+        await eventually(lambda: any(
+            line.startswith(f"Client {prefix}") and "disconnected" in line for line in gx.trace
+        ))
+    assert not any(path.startswith("W/") for _, path in traffic(gx))

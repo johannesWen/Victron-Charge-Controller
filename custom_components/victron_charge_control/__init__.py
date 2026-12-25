@@ -25,6 +25,7 @@ from .coordinator import VictronChargeControlCoordinator
 from .services import async_setup_services, async_unload_services
 from .tariffs import legacy_fixed_formula
 from .websocket_api import async_register_commands
+from .victron import is_gx_entry
 from .victron.client import GXClient, IdentityError, UnsupportedFirmware
 from .victron.discovery import watch_addresses
 from .victron.trust import AuthenticationError, TrustError
@@ -152,7 +153,7 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Victron Charge Control from a config entry."""
-    if "installation_id" in entry.data:
+    if is_gx_entry(entry):
         await watch_addresses(hass, entry)
         client = GXClient(entry.data, on_auth_failed=lambda: entry.async_start_reauth(hass))
         entry.async_on_unload(client.stop)
@@ -223,7 +224,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
-    if "installation_id" in entry.data:
+    if is_gx_entry(entry):
         # HA awaits the registered stop callback on both failed setup and unload.
         return True
 

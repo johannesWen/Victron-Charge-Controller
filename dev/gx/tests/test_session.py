@@ -1,7 +1,6 @@
 """Read-only controller connection over real loopback MQTT sockets."""
 
 import asyncio
-import hashlib
 import json
 import logging
 import secrets
@@ -11,19 +10,18 @@ import pytest
 from victron.client import GXClient, IdentityError, UnsupportedFirmware
 from victron.trust import AuthenticationError, TrustError
 
-from dev.gx.lab import simulator
+from dev.gx.lab import fingerprint, simulator
 from dev.gx.tests.test_protocol import SOC, connection, drop, eventually, traffic, writer_id
 
 
 def settings(lab):
-    [cert] = lab.mqtt_tls.get_ca_certs(binary_form=True)
     return {
         "host": "127.0.0.1",
         "port": lab.port,
         "security": "password",
         "username": lab.username,
         "password": lab.password,
-        "mqtt_pin": hashlib.sha256(cert).hexdigest(),
+        "mqtt_pin": fingerprint(lab.mqtt_tls),
     }
 
 

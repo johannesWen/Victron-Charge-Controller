@@ -71,7 +71,7 @@ class Lab:
 
     async def rotate_mqtt_certificate(self) -> ssl.SSLContext:
         """Reload Mosquitto in place. Existing clients retain their original trust."""
-        new_tls = await asyncio.to_thread(_certificate, self._root, "mqtt")
+        new_tls = await asyncio.to_thread(generate_certificate, self._root, "mqtt")
         start = len(self.trace)
         self._process.send_signal(signal.SIGHUP)
         async with asyncio.timeout(3):
@@ -87,7 +87,14 @@ class Lab:
                 return await response.json()
 
 
-def _certificate(root, name):
+def fingerprint(context: ssl.SSLContext) -> str:
+    """Return the SHA-256 pin for the lab's single self-signed certificate."""
+    [cert] = context.get_ca_certs(binary_form=True)
+    return hashlib.sha256(cert).hexdigest()
+
+
+def generate_certificate(root: Path, name: str) -> ssl.SSLContext:
+    """Write a disposable server key and certificate and return client trust."""
     key, cert = root / f"{name}.key", root / f"{name}.pem"
     subprocess.run(
         [
@@ -163,8 +170,8 @@ async def simulator(*, compose=False, anonymous=False):
     bind = "0.0.0.0" if compose else LOCAL
     with TemporaryDirectory() as directory:
         root = Path(directory)
-        mqtt_tls = await asyncio.to_thread(_certificate, root, "mqtt")
-        https_tls = await asyncio.to_thread(_certificate, root, "https")
+        mqtt_tls = await asyncio.to_thread(generate_certificate, root, "mqtt")
+        https_tls = await asyncio.to_thread(generate_certificate, root, "https")
         with socket.socket() as sock:
             sock.bind((LOCAL, 8883 if compose else 0))
             lab = Lab(sock.getsockname()[1], mqtt_tls, https_tls, root)
@@ -224,8 +231,7 @@ async def _dashboard():
         print(f"Simulated GX dashboard https://{lab.host}/")
         print(f"MQTT {LOCAL}:{lab.port}, directed SSDP {LOCAL}:{lab.ssdp_port}")
         for name, context in [("HTTPS", lab.https_tls), ("MQTT", lab.mqtt_tls)]:
-            [cert] = context.get_ca_certs(binary_form=True)
-            print(f"{name} SHA-256 {hashlib.sha256(cert).hexdigest()}")
+            print(f"{name} SHA-256 {fingerprint(context)}")
         await stop.wait()
 
 

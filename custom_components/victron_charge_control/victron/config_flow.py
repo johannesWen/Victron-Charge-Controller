@@ -17,7 +17,7 @@ from homeassistant.helpers import selector
 from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
 
 from ..const import DOMAIN
-from .client import GXClient, IdentityError, UnsupportedFirmware
+from .client import IdentityError, UnsupportedFirmware, check_identity
 from .discovery import discovered_host, valid_host
 from .trust import AuthenticationError, TrustError, pair, probe
 
@@ -202,9 +202,8 @@ class GXConfigFlow(ConfigFlow):
 
     async def _validate(self) -> ConfigFlowResult:
         """Read the identity and release the validation session before review."""
-        client = GXClient(self._gx)
         try:
-            identity = await client.start()
+            identity = await check_identity(self._gx)
         except IdentityError:
             return self.async_abort(reason="wrong_installation")
         except UnsupportedFirmware:
@@ -215,8 +214,6 @@ class GXConfigFlow(ConfigFlow):
             return self.async_abort(reason="invalid_auth")
         except ConnectionError:
             return self.async_abort(reason="cannot_connect")
-        finally:
-            await client.stop()
 
         self._gx["installation_id"] = identity.installation_id
         self._firmware = identity.firmware

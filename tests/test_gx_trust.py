@@ -1,10 +1,8 @@
 """Verify trust and credential handling against real TLS peers on loopback."""
 
 import asyncio
-import hashlib
 import logging
 import ssl
-import subprocess
 
 import paho.mqtt.client as mqtt
 import pytest
@@ -12,25 +10,13 @@ from aiohttp import web
 
 from custom_components.victron_charge_control.victron import trust
 
-HOST = "127.0.0.1"
+from dev.gx.lab import LOCAL as HOST, fingerprint, generate_certificate
 
 
 def _rotate_certificate(context, tmp_path):
-    cert = tmp_path / "cert.pem"
-    key = tmp_path / "key.pem"
-    subprocess.run(
-        [
-            "openssl", "req", "-x509", "-newkey", "ec",
-            "-pkeyopt", "ec_paramgen_curve:prime256v1",
-            "-nodes", "-days", "1", "-subj", "/CN=gx",
-            "-addext", f"subjectAltName=IP:{HOST}",
-            "-out", cert, "-keyout", key,
-        ],
-        check=True,
-        capture_output=True,
-    )
-    context.load_cert_chain(cert, key)
-    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+    trust_context = generate_certificate(tmp_path, "cert")
+    context.load_cert_chain(tmp_path / "cert.pem", tmp_path / "cert.key")
+    return fingerprint(trust_context)
 
 
 @pytest.fixture

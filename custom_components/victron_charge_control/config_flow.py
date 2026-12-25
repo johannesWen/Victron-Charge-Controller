@@ -47,6 +47,7 @@ from .const import (
     TARIFF_FORMULAS,
 )
 from .tariffs import validated_formula
+from .victron import is_gx_entry
 from .victron.config_flow import GXConfigFlow
 from .writable_entities import writable_entity_conflicts
 
@@ -290,7 +291,7 @@ class VictronChargeControlConfigFlow(_TariffForm, GXConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Add the RAM actuator without replacing the entry or stored plan."""
         entry = self._get_reconfigure_entry()
-        if "installation_id" in entry.data:
+        if is_gx_entry(entry):
             self._entry = entry
             return await self.async_step_connect()
         errors = {}
@@ -318,7 +319,7 @@ class VictronChargeControlConfigFlow(_TariffForm, GXConfigFlow, domain=DOMAIN):
     @callback
     def async_supports_options_flow(cls, config_entry: ConfigEntry) -> bool:
         """The read-only GX connection is edited through Reconfigure."""
-        return "installation_id" not in config_entry.data
+        return not is_gx_entry(config_entry)
 
     @staticmethod
     @callback

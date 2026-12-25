@@ -42,6 +42,15 @@ class IdentityError(Exception):
     """The broker did not identify one matching installation."""
 
 
+async def check_identity(data: Mapping[str, Any]) -> GXIdentity:
+    """Check a candidate address once without starting the reconnect supervisor."""
+    session = _Session(data, data.get("installation_id"))
+    try:
+        return await session.start()
+    finally:
+        await session.stop()
+
+
 class GXClient:
     """Own both channels for one config entry."""
 

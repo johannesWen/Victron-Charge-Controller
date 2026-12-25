@@ -8,7 +8,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
 
-from .client import GXClient, IdentityError, UnsupportedFirmware
+from .client import IdentityError, UnsupportedFirmware, check_identity
 from .trust import AuthenticationError, TrustError
 
 
@@ -58,9 +58,8 @@ async def watch_addresses(hass: HomeAssistant, entry: ConfigEntry) -> None:
     async def verify(host: str, *, reload: bool) -> None:
         """Only send credentials on the pinned socket and verify the bound ID."""
         candidate = {**original, "host": host}
-        client = GXClient(candidate)
         try:
-            await client.start()
+            await check_identity(candidate)
         except (
             AuthenticationError,
             TrustError,
@@ -70,7 +69,6 @@ async def watch_addresses(hass: HomeAssistant, entry: ConfigEntry) -> None:
         ):
             return
         finally:
-            await client.stop()
             checking.discard(host)
         if entry.data is original:
             hass.config_entries.async_update_entry(entry, data=candidate)
