@@ -77,6 +77,7 @@ class Control:
                 isinstance(state, dict) and state.keys() == self._record().keys()
                 and (
                     state["reason"] is None and state["previous_mode"] is None
+                    and not state["conflict"]
                     or isinstance(state["reason"], str) and state["reason"]
                     and state["previous_mode"] in CONTROL_MODES
                 )
@@ -296,7 +297,10 @@ class Control:
     def _active(self, status: Status) -> None:
         idle = self._ensure_idle(status)
         if idle is None:
-            self.commands.block("ram", self._idle, "Waiting for permanent Idle")
+            # A prior confirmed RAM command is still needed for takeover checks.
+            self.blocker = "Waiting for permanent Idle"
+            if "ram" not in self.commands.latest:
+                self.commands.block("ram", self._idle, self.blocker)
             return
         limit = self._setting(status, "feed_in", self._targets.feed_in)
         if self._targets.dc_pv is not None:
@@ -308,7 +312,9 @@ class Control:
             requested = max(requested, -(limit or 0))
         effective = self.commands.effective("ram", requested)
         if effective is None:
-            self.commands.block("ram", requested, "RAM target unavailable")
+            self.blocker = "RAM target unavailable"
+            if "ram" not in self.commands.latest:
+                self.commands.block("ram", requested, self.blocker)
             return
         self._ram = effective
         if self._saved != self._record() or self._saving:
