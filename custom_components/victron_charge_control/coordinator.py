@@ -83,6 +83,7 @@ from .const import (
     RAM_REFRESH_SECONDS,
 )
 
+from .migration import consume_resume
 from .solar import sample_solar_surplus
 from .epex import (
     EpexSource,
@@ -492,6 +493,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self.forecast_coordinator = SolcastForecastCoordinator(hass, entry)
 
         self._gx = entry.runtime_data
+        self.migration_pending = bool(entry.data.get("migration_pending"))
         self._control = self._gx.control
         self._control.ram_sent = self._ram_sent
         self._binding = entry.data.get("binding", {})
@@ -2764,8 +2766,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     # Setpoint application
     # ------------------------------------------------------------------
 
-    async def async_set_mode(self, mode: str) -> None:
+    async def async_set_mode(self, mode: str, *, resume: bool = False) -> None:
         """Handle both the HA mode selector and the administrator action."""
+        if self.migration_pending:
+            if mode != MODE_OFF:
+                raise ServiceValidationError("Complete the GX migration in Repairs before selecting a mode")
+            return
         if not self._controls_ready or self._shutdown_requested and mode != MODE_OFF:
             raise ServiceValidationError("Controller not ready")
         if mode != MODE_OFF and self._store_load_failed:
@@ -2775,13 +2781,21 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             or self._discharge_release_entity
         ):
             raise ServiceValidationError(self._control.reason or "Unresolved controller state")
+        if resume and (
+            self.control_mode != MODE_OFF or self._control.blocker
+            or self.config_entry.data.get("previous_mode") != mode
+        ):
+            raise ServiceValidationError("GX is not ready to resume")
         changed = mode != self.control_mode
         self.control_mode = mode
-        if changed and mode == MODE_AUTO:
+        if changed and mode == MODE_AUTO and not resume:
             self.calculate_auto_schedule()
         await self.async_refresh_operator_control(cancel_recovery=mode in (MODE_OFF, MODE_FORCE_DISCHARGE))
         if self._control.mode != mode and not self._store_load_failed:
             raise ServiceValidationError(self._control.reason or self._control.blocker or "GX control blocked")
+
+        if mode != MODE_OFF:
+            consume_resume(self.hass, self.config_entry)
 
     def gx_notify(self) -> None:
         """A stop is authoritative, including when it interrupts a plan update."""
@@ -2879,7 +2893,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             deadband=0 if force else self.setpoint_deadband,
             price_unavailable=self.grid_feed_in_control_enabled and price is None,
         )
-        if self._discharge_release_entity or not self._control.select(self.control_mode, targets):
+        if self.migration_pending or self._discharge_release_entity or not self._control.select(self.control_mode, targets):
             self.control_mode = MODE_OFF
             return ACTION_IDLE, self.idle_setpoint, None, False, price
         command = self._control.commands.latest.get("ram")

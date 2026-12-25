@@ -22,6 +22,7 @@ from .const import (
     CONF_REPLAN_TARIFFS, TARIFF_FORMULAS,
 )
 from .coordinator import VictronChargeControlCoordinator
+from .migration import offer_resume, publish_migration_issue
 from .services import async_setup_services, async_unload_services
 from .tariffs import legacy_fixed_formula
 from .websocket_api import async_register_commands
@@ -136,8 +137,8 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Move fixed History tariffs into each direction's shared formula."""
     if entry.version != 1:
         return False
+    data, options = dict(entry.data), dict(entry.options)
     if entry.minor_version < 2:
-        data, options = dict(entry.data), dict(entry.options)
         for old_key, key in TARIFF_FORMULAS.items():
             fixed = legacy_fixed_formula(options.pop(old_key, None))
             if (data.get(key) or "").strip():
@@ -147,19 +148,17 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             else:
                 data[key] = fixed
                 data[CONF_REPLAN_TARIFFS] = True
-        hass.config_entries.async_update_entry(entry, data=data, options=options, minor_version=2)
+    if not is_gx_entry(entry):
+        data["migration_pending"] = True
+    hass.config_entries.async_update_entry(entry, data=data, options=options, minor_version=3)
     return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Victron Charge Control from a config entry."""
-    if not is_gx_entry(entry):
-        # Keep v2 schedules and restore data untouched until migration.
-        _LOGGER.warning("Victron Charge Control is inactive pending GX setup")
-        return True
-
-    await watch_addresses(hass, entry)
     runtime = GXRuntime(hass, entry)
+    if not runtime.migration_pending:
+        await watch_addresses(hass, entry)
     try:
         await runtime.start()
     except (AuthenticationError, TrustError):
@@ -169,7 +168,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     except ConnectionError:
         raise ConfigEntryNotReady("Cannot connect to GX") from None
     entry.runtime_data = runtime
-    if not runtime.configured:
+    if not runtime.configured and not runtime.migration_pending:
         return True
 
     coordinator = VictronChargeControlCoordinator(hass, entry)
@@ -182,6 +181,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         runtime.attach(coordinator)
         await coordinator.async_setup()
+        if runtime.migration_pending:
+            publish_migration_issue(hass, entry)
+        elif "previous_mode" in entry.data:
+            offer_resume(hass, entry)
     except BaseException:
         hass.data[DOMAIN].pop(entry.entry_id, None)
         await runtime.stop()
