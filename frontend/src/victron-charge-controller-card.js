@@ -25,6 +25,8 @@ const MODE_META = {
 };
 
 const ACTION_META = {
+  unavailable: { icon: 'mdi:help-circle-outline', label: 'Action unavailable' },
+  blocked:     { icon: 'mdi:cancel',              label: 'Action blocked' },
   idle:      { icon: 'mdi:pause-circle-outline', label: 'Idle' },
   charge:    { icon: 'mdi:battery-charging',     label: 'Charging' },
   pv_charge: { icon: 'mdi:solar-power-variant',  label: 'PV Charging' },
@@ -39,9 +41,69 @@ const RECOVERY_PAUSE_REASONS = new Map([
 ]);
 
 const FEED_IN_META = {
+  'Price unavailable': { icon: 'mdi:currency-eur-off', label: 'Price unavailable' },
+  unavailable: { icon: 'mdi:help-circle-outline', label: 'Feed-in unavailable' },
   default: { icon: 'mdi:transmission-tower',          label: 'Default' },
   reduced: { icon: 'mdi:transmission-tower-off',      label: 'Reduced' },
 };
+
+const GX_TARGETS = {
+  ram: 'RAM grid setpoint', permanent: 'Permanent AC power', feed_in: 'Maximum feed-in',
+  hold: 'Discharge hold', dc_pv: 'DC PV feed-in',
+};
+
+const GX_CAPABILITIES = {
+  ...GX_TARGETS,
+  soc: 'Battery SOC', grid_power: 'Measured grid power', battery_power: 'Measured battery power',
+  minimum_soc: 'Minimum SOC', active_limit: 'Active SOC limit',
+  phases: 'Phase count', L1: 'Phase L1', L2: 'Phase L2', L3: 'Phase L3',
+  meter_power: 'Grid meter', import: 'Import counter', export: 'Export counter',
+  hub_mode: 'Hub4 mode', battery_life: 'BatteryLife', dess_mode: 'Dynamic ESS mode',
+  dess_active: 'Dynamic ESS active', acquired: 'Charge control', scheduled: 'Scheduled charge',
+};
+
+const gxAge = seconds => Number.isFinite(seconds) ? `${Math.max(0, Math.floor(seconds))} s` : null;
+const gxState = state => ['invalid', 'inactive', 'removed', 'missing', 'stale', 'malformed'].includes(state)
+  ? state : 'unavailable';
+
+const GX_COMMAND_STATES = ['pending', 'sent', 'confirmed', 'mismatch', 'timeout', 'failed', 'blocked'];
+
+// Only display controller-defined messages, never arbitrary diagnostics or exception text.
+const GX_MESSAGES = new Set([
+  'Uncertain GX control storage', 'Incomplete GX configuration', 'GX disconnected', 'GX connection lost',
+  'Waiting for schedule and release evidence', 'Waiting for permanent Idle', 'RAM target unavailable',
+  'Waiting for a fresh RAM ownership check', 'Waiting for the competing RAM override to become inactive',
+  'Unexpected RAM setpoint confirmed by reread', 'RAM setpoint ownership uncertain',
+  'Two consecutive RAM verification failures', 'Discharge override unavailable or already owned',
+  'Cannot verify ownership for discharge release', 'GX setting unavailable', 'Idle target unavailable',
+  'Unsupported setting', 'Unsupported target, range or device step', 'GX authority unavailable',
+  'GX target unavailable', 'Lost GX session', 'Lost GX session or target', 'GX read failed', 'GX write failed',
+  'Verification mismatch', 'Verification timeout', 'Verification failed', 'Verification blocked',
+  'External control', 'Unknown Hub4 mode', 'Keep batteries charged', 'Unknown BatteryLife state',
+  'Dynamic ESS enabled', 'Unknown Dynamic ESS mode', 'Dynamic ESS active', 'Dynamic ESS active unknown',
+  'Dynamic ESS acquired control', 'Dynamic ESS acquired control unknown', 'Scheduled charge active',
+  'Scheduled charge active unknown',
+]);
+
+function gxMessage(message) {
+  if (GX_MESSAGES.has(message)) return message;
+  if (typeof message !== 'string') return 'Details unavailable';
+  if (message.startsWith('Unavailable GX readings: ')) {
+    const labels = message.slice('Unavailable GX readings: '.length).split(', ')
+      .filter(key => Object.hasOwn(GX_CAPABILITIES, key)).map(key => GX_CAPABILITIES[key]);
+    return labels.length ? `Unavailable GX readings — ${labels.join(', ')}` : 'GX readings unavailable';
+  }
+  return message.split(', ').every(part => GX_MESSAGES.has(part) || /^Charge slot [0-4] (enabled|unknown)$/.test(part))
+    ? message : 'Details unavailable';
+}
+
+function gxTarget(key, value) {
+  if (!Number.isFinite(value)) return '—';
+  if (key === 'dc_pv') return value === 1 ? 'On' : 'Off';
+  if (key === 'feed_in' && value === -1) return 'Unlimited';
+  if (key === 'hold' && value === -1) return 'Released';
+  return `${value} W`;
+}
 
 const HELP_TEXT = {
   overview: [
@@ -1881,15 +1943,96 @@ class VictronChargeControllerCard extends LitElement {
   _renderGxStatus() {
     const status = this._gxStatus;
     if (!status) return html`<div class="gx-status">GX status unavailable · Control unavailable</div>`;
-    const control = status.blocker || status.latched || !status.connected
-      ? 'blocked' : status.mode === 'off' ? 'off' : 'active';
-    return html`<div class="gx-status">GX ${status.connected ? 'connected' : 'offline'} · Control ${control}</div>`;
+    const blocked = !status.connected || status.blocker || status.latched || status.conflict
+      || status.migration_pending || status.cleanup?.length;
+    const repair = status.migration_pending ? 'Complete GX setup in Repairs'
+      : status.conflict ? 'Review GX control conflict in Repairs'
+      : CONTROL_MODES.includes(status.resume_mode) && status.resume_mode !== 'off' ? 'Review previous mode in Repairs' : null;
+    const control = blocked ? 'blocked' : status.mode === 'off' ? 'off'
+      : CONTROL_MODES.includes(status.mode) ? 'active' : 'unavailable';
+    return html`
+      <div class="gx-status" role="status" data-control=${control}>
+        GX ${status.connected ? 'connected' : 'offline'} · Control ${control}
+        ${status.latched ? ' · Safety stop' : nothing}
+        ${status.blocker && !status.migration_pending ? html`<div>${gxMessage(status.blocker)}</div>` : nothing}
+        ${repair ? html`<a href="/config/repairs">${repair}</a>` : nothing}
+      </div>`;
+  }
+
+  _renderGxTargets(status) {
+    return html`
+      <div class="gx-targets">
+        <table aria-label="GX targets and latest commands">
+          <thead>
+            <tr><th>Command</th><th>Requested</th><th>Effective</th><th>Observed</th></tr>
+          </thead>
+          <tbody>
+            ${Object.entries(GX_TARGETS).map(([key, label]) => {
+              const command = status.commands?.[key];
+              const state = GX_COMMAND_STATES.includes(command?.state) ? command.state : '—';
+              const observed = status.observed?.[key];
+              const time = gxAge(status.ages?.[key]);
+              return html`
+                <tr>
+                  <th scope="row">${label}<span>${state}</span></th>
+                  <td>${gxTarget(key, command?.requested)}</td>
+                  <td>${gxTarget(key, command?.value)}</td>
+                  <td>
+                    ${Number.isFinite(observed) ? gxTarget(key, observed) : gxState(status.capabilities?.[key])}
+                    ${time ? html`<span>· ${time}</span>` : nothing}
+                  </td>
+                </tr>`;
+            })}
+          </tbody>
+        </table>
+      </div>
+      <small>Confirmed means the GX reported a matching value. Actual power can differ.</small>`;
+  }
+
+  _renderGxEvidence() {
+    const status = this._gxStatus;
+    if (!status) return nothing;
+    const cleanup = status.cleanup?.filter(key => Object.hasOwn(GX_TARGETS, key)).map(key => GX_TARGETS[key]) || [];
+    const failed = status.latched && status.last_watchdog?.command;
+    const age = gxAge((Date.now() - Date.parse(status.last_communication)) / 1000);
+    const measured = ['soc', 'grid_power', 'battery_power'];
+    const unavailable = Object.keys(GX_CAPABILITIES).filter(key => !measured.includes(key)
+      && status.capabilities?.[key] && !['valid', 'inactive'].includes(status.capabilities[key]));
+    const reading = key => {
+      const value = status.measured?.[key];
+      const time = gxAge(status.ages?.[key]);
+      return html`<div>
+        <dt>${GX_CAPABILITIES[key]}</dt>
+        <dd>${Number.isFinite(value) ? `${value}${key === 'soc' ? '%' : ' W'}` : gxState(status.capabilities?.[key])}${time ? ` · ${time}` : ''}</dd>
+      </div>`;
+    };
+    return this._renderSection('GX status', 'mdi:access-point', html`
+      ${status.latched ? html`<div>Safety stop — ${gxMessage(status.reason)}</div>` : nothing}
+      ${failed?.role === 'ram' && GX_COMMAND_STATES.includes(failed.state) ? html`
+        <div>At stop · RAM ${failed.state} · Requested ${gxTarget('ram', failed.requested)}
+          · Effective ${gxTarget('ram', failed.value)} · Observed ${gxTarget('ram', failed.observation?.value)}</div>
+      ` : nothing}
+      ${cleanup.length ? html`<div>Pending cleanup — ${cleanup.join(', ')}</div>` : nothing}
+      ${Object.entries(GX_TARGETS).map(([key, label]) => status.warnings?.[key]
+        ? html`<div>Warning · ${label} — ${gxMessage(status.warnings[key])}</div>` : nothing)}
+      ${this._renderGxTargets(status)}
+      <dl class="gx-readings">
+        <div><dt>Last communication</dt><dd>${age ? `${age} ago` : 'unavailable'}</dd></div>
+        ${measured.map(reading)}
+      </dl>
+      ${unavailable.length ? html`
+        <details>
+          <summary>Unavailable capabilities (${unavailable.length})</summary>
+          <dl class="gx-readings">${unavailable.map(reading)}</dl>
+        </details>` : nothing}
+    `);
   }
 
   _renderOverviewView() {
     return html`
       ${this._renderServiceErrorBanner()}
       ${this._renderModeSection(true)}
+      ${this._renderGxEvidence()}
       ${this._renderSection('Grid Setpoint', 'mdi:transmission-tower', this._renderSetpointCalculation())}
       ${this._renderSection('Settings', 'mdi:cog', html`
         ${this._renderTogglePair([
@@ -3582,6 +3725,7 @@ class VictronChargeControllerCard extends LitElement {
       return html`
         <ha-card>
           <div class="card-content">
+            ${this._renderGxStatus()}
             <div class="warning">
               <ha-icon icon="mdi:alert-outline"></ha-icon>
               <span>
@@ -3594,13 +3738,13 @@ class VictronChargeControllerCard extends LitElement {
     }
 
     const actionSensor = this._state('sensor', 'desired_action');
-    const action = actionSensor?.state || 'idle';
+    const action = Object.hasOwn(ACTION_META, actionSensor?.state) ? actionSensor.state : 'unavailable';
     const recovery = ['auto', 'manual'].includes(modeEntity.state) ? actionSensor?.attributes : undefined;
     const recoveryTarget = recovery?.soc_recovery_target;
     const recoveryPauseReason = RECOVERY_PAUSE_REASONS.get(recovery?.soc_recovery_pause_reason);
-    const actMeta = ACTION_META[action] || ACTION_META.idle;
+    const actMeta = ACTION_META[action];
     let actionLabel = actMeta.label;
-    if (!recoveryPauseReason && Number.isFinite(recoveryTarget)) {
+    if (!recoveryPauseReason && Number.isFinite(recoveryTarget) && ['charge', 'idle'].includes(action)) {
       if (action === 'charge') {
         actionLabel = `SOC recovery charging to ${recoveryTarget}%`;
       } else {
@@ -3609,8 +3753,9 @@ class VictronChargeControllerCard extends LitElement {
         actionLabel = `SOC recovery to ${recoveryTarget}% ${status}`;
       }
     }
-    const feedInStatus = this._val('sensor', 'grid_feed_in_status') || 'default';
-    const feedInMeta = FEED_IN_META[feedInStatus] || FEED_IN_META.default;
+    const feedIn = this._val('sensor', 'grid_feed_in_status');
+    const feedInStatus = Object.hasOwn(FEED_IN_META, feedIn) ? feedIn : 'unavailable';
+    const feedInMeta = FEED_IN_META[feedInStatus];
     const view = normalizeView(this.config.view);
     const viewTitle = view === 'overview' ? 'Overview' : (view === 'plan' ? 'Plan' : (view === 'history' ? 'History' : 'Settings'));
     const viewIcon = view === 'plan'
@@ -3782,6 +3927,8 @@ class VictronChargeControllerCard extends LitElement {
       .header-badge[data-action="pv_charge"] { background: rgba(255,183,77,0.12); color: var(--vcc-pv-charge); }
       .header-badge[data-action="discharge"] { background: rgba(255,152,0,0.12);  color: var(--vcc-warning); }
       .header-badge[data-feed-in="default"]  { background: rgba(76,175,80,0.12);  color: var(--vcc-success); }
+      .header-badge[data-action="blocked"],
+      .header-badge[data-feed-in="Price unavailable"],
       .header-badge[data-recovery="paused"],
       .header-badge[data-feed-in="reduced"]  { background: rgba(255,152,0,0.12);  color: var(--vcc-warning); }
       .header-badge ha-icon { --mdc-icon-size: 11px; }
@@ -3878,6 +4025,24 @@ class VictronChargeControllerCard extends LitElement {
 
       /* ── Content ───────────────────────────────── */
       .card-content { padding: 12px 16px 16px; }
+
+      .gx-status {
+        font-size: 0.85em; font-weight: 500; line-height: 1.5;
+        margin-bottom: 10px; color: var(--vcc-text);
+      }
+      .gx-status[data-control="blocked"] { color: var(--vcc-warning); }
+      .gx-status a { display: block; color: var(--vcc-accent); }
+      .gx-targets { overflow-x: auto; margin: 6px 0; }
+      .gx-targets table { width: 100%; border-collapse: collapse; font-size: 0.8em; }
+      .gx-targets th, .gx-targets td {
+        padding: 5px 3px; border-bottom: 1px solid var(--vcc-border);
+        text-align: right; font-variant-numeric: tabular-nums;
+      }
+      .gx-targets th:first-child { text-align: left; }
+      .gx-targets span { display: block; font-weight: normal; color: var(--secondary-text-color); }
+      .gx-readings { margin: 4px 0; font-size: 0.9em; }
+      .gx-readings div { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; }
+      .gx-readings dd { margin: 0; font-variant-numeric: tabular-nums; text-align: right; }
 
       /* ── Warning ───────────────────────────────── */
       .warning {

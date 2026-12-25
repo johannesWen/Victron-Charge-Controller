@@ -122,6 +122,136 @@ test('A stalled GX status request cannot leave active control on screen indefini
   assert.match(card.render(), /GX status unavailable/);
 });
 
+test('Unknown actions and unavailable feed-in prices are explicit in the header', () => {
+  const { card, states, prefix, renderAction } = setup();
+  states[`sensor.${prefix}_grid_feed_in_status`] = { state: 'Price unavailable' };
+  for (const output of [card.render(), ...['unknown', 'unavailable', 'private-action'].map(
+    state => renderAction(state, { soc_recovery_target: 20 }),
+  )]) {
+    assert.match(output, /<span>Action unavailable<\/span>/);
+    assert.match(output, /<span>Price unavailable<\/span>/);
+    assert.doesNotMatch(output, /private-action|<span>(Idle|Default)<\/span>/);
+  }
+  assert.match(renderAction('blocked'), /<span>Action blocked<\/span>/);
+});
+
+test('A control conflict explains the safety stop, cleanup and Repair without exposing its stop ID', async t => {
+  const { card } = await connectGx(t, {
+    connected: true, mode: 'off', latched: true, conflict: true, stop_id: 'private-id',
+    reason: 'Unexpected RAM setpoint confirmed by reread',
+    blocker: 'Waiting for the competing RAM override to become inactive',
+    cleanup: ['permanent', 'ram', 'hold'], warnings: { hold: 'Cannot verify ownership for discharge release' },
+    password: 'private-password', diagnostics: { host: 'private-host' },
+  });
+  const output = card.render();
+  assert.match(output, /Control blocked/);
+  assert.match(output, /Safety stop/);
+  assert.match(output, /Unexpected RAM setpoint confirmed by reread/);
+  assert.match(output, /Waiting for the competing RAM override to become inactive/);
+  assert.match(output, /Pending cleanup.*Permanent AC power, RAM grid setpoint, Discharge hold/);
+  assert.match(output, /Discharge hold.*Cannot verify ownership for discharge release/);
+  assert.match(output, /href="\/config\/repairs">Review GX control conflict in Repairs/);
+  assert.doesNotMatch(output, /private-/);
+});
+
+test('GX migration links to Repairs before entities load, then offers the previous mode Repair', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let status = { connected: false, mode: 'off', migration_pending: true, resume_mode: 'manual',
+    blocker: 'Complete GX setup in Repairs' };
+  const { card, states, prefix } = await connectGx(t, () => status);
+  const modeId = `select.${prefix}_control_mode`;
+  const mode = states[modeId];
+  delete states[modeId];
+  const pending = card.render();
+  assert.match(pending, /GX offline · Control blocked/);
+  assert.match(pending, /href="\/config\/repairs">Complete GX setup in Repairs/);
+  assert.doesNotMatch(pending, /Review previous mode/);
+  states[modeId] = mode;
+  status = { connected: true, mode: 'off', migration_pending: false, resume_mode: 'manual' };
+  t.mock.timers.tick(5000);
+  await new Promise(setImmediate);
+  assert.match(card.render(), /href="\/config\/repairs">Review previous mode in Repairs/);
+});
+
+test('Stale SOC and a missing phase show their ages and gaps independently of measured battery power', async t => {
+  const { card } = await connectGx(t, {
+    connected: true, mode: 'off', latched: true, reason: 'Unavailable GX readings: soc',
+    blocker: 'Unavailable GX readings: soc', required_unavailable: ['soc'], missing: ['L2', 'grid_power'],
+    last_communication: new Date(Date.now() - 7000).toISOString(),
+    capabilities: { soc: 'stale', L2: 'missing', grid_power: 'missing', battery_power: 'valid' },
+    ages: { soc: 16.4, L2: null, grid_power: null, battery_power: 2 },
+    measured: { soc: null, grid_power: null, battery_power: -325 },
+  });
+  const text = card.render().replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
+  assert.match(text, /Control blocked/);
+  assert.match(text, /Last communication 7 s ago/);
+  assert.match(text, /Battery SOC stale · 16 s/);
+  assert.match(text, /Phase L2 missing/);
+  assert.match(text, /Measured grid power missing/);
+  assert.match(text, /Measured battery power -325 W · 2 s/);
+  assert.doesNotMatch(text, /Measured grid power 0 W|Battery SOC 0%/);
+});
+
+test('Overview distinguishes RAM requests, bounded targets, observed setpoints and measured watts', async t => {
+  const { card } = await connectGx(t, {
+    connected: true, mode: 'force_charge', measured: { grid_power: 1234, battery_power: 892, soc: 0 },
+    observed: { ram: 1870, permanent: 20, feed_in: -1, hold: null, dc_pv: 0 },
+    commands: { ram: { requested: 3000, value: 2000, state: 'sent', observation: null } },
+    capabilities: { hold: 'inactive' }, ages: { ram: 3 },
+  });
+  const text = card.render().replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
+  assert.match(text, /Requested Effective Observed/);
+  assert.match(text, /RAM grid setpoint sent 3000 W 2000 W 1870 W · 3 s/);
+  assert.match(text, /Permanent AC power .*20 W/);
+  assert.match(text, /Maximum feed-in .*Unlimited/);
+  assert.match(text, /Discharge hold .*inactive/);
+  assert.match(text, /DC PV feed-in .*Off/);
+  assert.match(text, /Measured grid power 1234 W/);
+  assert.match(text, /Measured battery power 892 W/);
+  assert.match(text, /Battery SOC 0%/);
+});
+
+test('Command failures remain distinct from later cleanup and the watchdog preserves the failed observation', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const commands = { ram: { requested: 3000, value: 3000, state: 'confirmed' } };
+  let status = { connected: true, mode: 'auto', commands, observed: { ram: 3000 } };
+  const { card } = await connectGx(t, () => status);
+  const read = () => card.render().replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
+  assert.match(read(), /RAM grid setpoint confirmed 3000 W 3000 W 3000 W/);
+  for (const state of ['mismatch', 'timeout', 'failed', 'blocked']) {
+    status = { ...status, observed: { ram: 10 },
+      commands: { ram: { requested: 3000, value: state === 'blocked' ? null : 3000, state } } };
+    t.mock.timers.tick(5000);
+    await new Promise(setImmediate);
+    assert.ok(read().includes(`RAM grid setpoint ${state} 3000 W ${state === 'blocked' ? '—' : '3000 W'} 10 W`));
+  }
+  status = { connected: true, mode: 'off', latched: true, reason: 'Two consecutive RAM verification failures',
+    commands: { ram: { requested: 0, value: 0, state: 'confirmed' } }, observed: { ram: 0 },
+    last_watchdog: { reason: 'Two consecutive RAM verification failures', command: {
+      role: 'ram', state: 'mismatch', requested: 3000, value: 3000,
+      observation: { state: 'valid', value: 10, age: 1.5 },
+    } },
+  };
+  t.mock.timers.tick(5000);
+  await new Promise(setImmediate);
+  assert.match(read(), /RAM grid setpoint confirmed 0 W 0 W 0 W/);
+  assert.match(read(), /At stop.*mismatch.*3000 W.*10 W/);
+});
+
+test('GX guards explain blocked control while unrecognized diagnostic text stays private', async t => {
+  const { card } = await connectGx(t, {
+    connected: true, mode: 'off', latched: true, blocker: 'Dynamic ESS enabled, Scheduled charge active',
+    conflicts: ['Dynamic ESS enabled', 'Scheduled charge active'], reason: 'private-token',
+    warnings: { ram: 'private-device', feed_in: 'GX setting unavailable' },
+    commands: { ram: { requested: 'private-command', state: 'private-state' } },
+  });
+  const output = card.render();
+  assert.match(output, /Control blocked/);
+  assert.match(output, /Dynamic ESS enabled, Scheduled charge active/);
+  assert.match(output, /Maximum feed-in.*GX setting unavailable/);
+  assert.doesNotMatch(output, /private-/);
+});
+
 test('Overview distinguishes recovery charging from a regular charge slot', () => {
   const { card, states, prefix } = setup();
   const action = { state: 'charge', attributes: { soc_recovery_target: 20.5 } };
