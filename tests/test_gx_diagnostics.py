@@ -124,3 +124,136 @@ async def test_download_build_capabilities_and_disconnect_evidence(installation,
     assert stopped["counters"]["disconnects"] == 1
     assert stopped["last_error"] == "hub_disconnected"
     assert_redacted(stopped, installation)
+
+
+@pytest.mark.parametrize("gx", [{"reports": {"platform/0/ProductName": "sensor.private_tariff_27b"}}], indirect=True)
+async def test_device_strings_and_log_records_are_private(gx, controller_hass, caplog):
+    import logging
+
+    from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
+
+    hass = controller_hass
+    caplog.set_level(logging.DEBUG, logger="victron_mqtt")
+    await gx.control(firmware="v3.85~N/aabbccddeeff/private_topic")
+    entry = gx_entry(gx, https_pin="pairing_pin_784", epex_spot_entity="sensor.private_tariff_27b")
+    await hass.config_entries.async_add(entry)
+    report = await async_get_config_entry_diagnostics(hass, entry)
+    assert report["firmware"] == "v3.85"
+    assert report["model"] == "Unknown"
+    assert_redacted(report, entry)
+    assert_redacted([r.getMessage() for r in caplog.records if r.name.startswith("victron_mqtt")], entry)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+async def test_auth_failure_and_nested_hub_errors_do_not_surface_secrets(
+    controller_hass, gx, nested, caplog, monkeypatch,
+):
+    import logging
+
+    from victron_mqtt import AuthenticationError, Hub
+    from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
+
+    hass = controller_hass
+    caplog.set_level(logging.DEBUG, logger="victron_mqtt")
+    caplog.set_level(logging.DEBUG, logger="custom_components.victron_charge_control")
+    entry = gx_entry(
+        gx, https_pin="pairing_pin_784", epex_spot_entity="sensor.private_tariff_27b",
+        password=gx.password if nested else "revoked_pass_421",
+    )
+    if nested:
+        async def refused(self):
+            try:
+                raise ValueError(f"N/aabbccddeeff/private_topic {self.host} {self.password}")
+            except ValueError as cause:
+                logging.getLogger("victron_mqtt.hub").exception("pairing_pin_784")
+                raise AuthenticationError("nested_token_27") from cause
+
+        monkeypatch.setattr(Hub, "connect", refused)
+    await hass.config_entries.async_add(entry)
+    await hass.async_block_till_done()
+    response = websocket_status(hass)
+    assert response["error"]["code"] == "not_found"
+    report = await async_get_config_entry_diagnostics(hass, entry)
+    assert_redacted([response, report], entry)
+    assert "nested_token_27" not in json.dumps(report)
+    for secret in ("nested_token_27", "pairing_pin_784", "private_topic", "aabbccddeeff", entry.data["password"]):
+        assert secret not in caplog.text
+    assert report["last_error"] == "authentication_or_trust"
+
+
+async def test_nested_storage_error_keeps_credentials_out_of_loaded_interfaces(
+    controller_hass, gx, caplog, monkeypatch,
+):
+    from homeassistant.helpers.storage import Store
+    from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
+
+    hass = controller_hass
+    load = Store.async_load
+
+    async def broken_store(store):
+        if ".gx_control." not in store.key:
+            return await load(store)
+        try:
+            raise OSError("sensor.private_tariff_27b pairing_pin_784")
+        except OSError as cause:
+            raise ValueError(f"{gx.password} nested_token_27") from cause
+
+    monkeypatch.setattr(Store, "async_load", broken_store)
+    entry = gx_entry(
+        gx, https_pin="pairing_pin_784", epex_spot_entity="sensor.private_tariff_27b",
+        binding={"hub4": "0", "settings": "0"},
+    )
+    await hass.config_entries.async_add(entry)
+    result = websocket_status(hass)["result"]
+    assert result["latched"] and result["stop_id"] is None
+    report = await async_get_config_entry_diagnostics(hass, entry)
+    assert report["status"]["reason"] == "Uncertain GX control storage"
+    assert_redacted([result, report], entry)
+    for secret in ("nested_token_27", "pairing_pin_784", "sensor.private_tariff_27b", gx.password):
+        assert secret not in caplog.text
+
+
+async def test_selected_external_meter_status_omits_reference_and_follows_availability(
+    controller_hass, gx,
+):
+    hass = controller_hass
+    meter = "sensor.private_meter_826"
+    hass.states.async_set(meter, "-0.705", {"unit_of_measurement": "kW"})
+    entry = gx_entry(
+        gx, grid_power_entity=meter, epex_spot_entity="sensor.private_tariff_27b",
+        binding={"hub4": "0", "settings": "0"},
+    )
+    await hass.config_entries.async_add(entry)
+    result = websocket_status(hass)["result"]
+    assert result["capabilities"]["grid_power"] == "valid"
+    assert result["measured"]["grid_power"] == -705
+    assert result["ages"]["grid_power"] >= 0
+    assert meter not in json.dumps(result)
+    hass.states.async_set(meter, "unavailable")
+    unavailable = await status(hass)
+    assert unavailable["capabilities"]["grid_power"] == "unavailable"
+    assert unavailable["measured"]["grid_power"] is None
+
+
+@pytest.mark.parametrize("valid", [True, False])
+async def test_release_identity_is_limited_to_tag_and_commit(
+    installation, controller_hass, monkeypatch, tmp_path, valid,
+):
+    from custom_components.victron_charge_control import diagnostics
+
+    # Load the HA hook against a minimal local package, including untrusted metadata.
+    monkeypatch.setattr(diagnostics, "__file__", str(tmp_path / "diagnostics.py"))
+    (tmp_path / "manifest.json").write_text('{"version":"3.0.0"}')
+    tag = "v3.0.0-rc.3" if valid else "v3.0.0-rc.3-pairing_pin_784"
+    (tmp_path / "build.json").write_text(json.dumps({
+        "tag": tag, "commit": "f" * 40, "ignored": "pairing_pin_784",
+    }))
+    result = await diagnostics.async_get_config_entry_diagnostics(controller_hass, installation)
+    build = result["build"]
+    assert_redacted(result, installation)
+    assert build["version"] == "3.0.0"
+    if valid:
+        assert build["tag"] == tag
+        assert build["commit"] == "f" * 40
+    else:
+        assert "tag" not in build and "commit" not in build

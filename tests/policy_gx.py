@@ -98,6 +98,10 @@ class PolicyGX(GX):
                     self._record(role, None)
         return self.reports.status(self.binding)
 
+    @property
+    def channels(self):
+        return {"hub": bool(self.generation), "observer": bool(self.generation)}
+
     def request_read(self, role, *, since=None):
         if not self.mock and role not in self.defer:
             def echo():
