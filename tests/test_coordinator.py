@@ -457,8 +457,8 @@ class TestCostTracking:
     def test_initial_readings_establish_baselines(self, mock_hass):
         coord = self._make_cost_coordinator(mock_hass)
         coord.hass.states.get.side_effect = lambda eid: {
-            "sensor.grid_consumption_kwh": MockState("100"),
-            "sensor.grid_feed_in_kwh": MockState("20"),
+            "sensor.grid_consumption_kwh": MockState("100", {"unit_of_measurement": "kWh"}),
+            "sensor.grid_feed_in_kwh": MockState("20", {"unit_of_measurement": "kWh"}),
         }.get(eid)
 
         coord._update_cost_tracking(0.25, 0.25)
@@ -475,8 +475,8 @@ class TestCostTracking:
         coord._grid_energy_cost = 1.0
         coord._grid_energy_revenue = 2.0
         coord.hass.states.get.side_effect = lambda eid: {
-            "sensor.grid_consumption_kwh": MockState("102"),
-            "sensor.grid_feed_in_kwh": MockState("21.5"),
+            "sensor.grid_consumption_kwh": MockState("102", {"unit_of_measurement": "kWh"}),
+            "sensor.grid_feed_in_kwh": MockState("21.5", {"unit_of_measurement": "kWh"}),
         }.get(eid)
 
         coord._update_cost_tracking(0.20, 0.20)
@@ -491,8 +491,8 @@ class TestCostTracking:
         coord._last_grid_consumption_kwh = 100
         coord._grid_energy_revenue = 1.0
         coord.hass.states.get.side_effect = lambda eid: {
-            "sensor.grid_consumption_kwh": MockState("101"),
-            "sensor.grid_feed_in_kwh": MockState("unknown"),
+            "sensor.grid_consumption_kwh": MockState("101", {"unit_of_measurement": "kWh"}),
+            "sensor.grid_feed_in_kwh": MockState("unknown", {"unit_of_measurement": "kWh"}),
         }.get(eid)
 
         coord._update_cost_tracking(-0.10, -0.10)
@@ -505,8 +505,8 @@ class TestCostTracking:
         coord._last_grid_consumption_kwh = 100
         coord._last_grid_feed_in_kwh = 20
         coord.hass.states.get.side_effect = lambda eid: {
-            "sensor.grid_consumption_kwh": MockState("101"),
-            "sensor.grid_feed_in_kwh": MockState("21"),
+            "sensor.grid_consumption_kwh": MockState("101", {"unit_of_measurement": "kWh"}),
+            "sensor.grid_feed_in_kwh": MockState("21", {"unit_of_measurement": "kWh"}),
         }.get(eid)
 
         coord._update_cost_tracking(0.20, 0.20)
@@ -515,8 +515,8 @@ class TestCostTracking:
         assert coord.grid_energy_revenue == pytest.approx(0.20)
 
         coord.hass.states.get.side_effect = lambda eid: {
-            "sensor.grid_consumption_kwh": MockState("102"),
-            "sensor.grid_feed_in_kwh": MockState("22"),
+            "sensor.grid_consumption_kwh": MockState("102", {"unit_of_measurement": "kWh"}),
+            "sensor.grid_feed_in_kwh": MockState("22", {"unit_of_measurement": "kWh"}),
         }.get(eid)
 
         coord._update_cost_tracking(-0.10, -0.10)
@@ -529,8 +529,8 @@ class TestCostTracking:
         coord._last_grid_consumption_kwh = 100
         coord._grid_energy_cost = 5.0
         coord.hass.states.get.side_effect = lambda eid: {
-            "sensor.grid_consumption_kwh": MockState("2"),
-            "sensor.grid_feed_in_kwh": MockState("unknown"),
+            "sensor.grid_consumption_kwh": MockState("2", {"unit_of_measurement": "kWh"}),
+            "sensor.grid_feed_in_kwh": MockState("unknown", {"unit_of_measurement": "kWh"}),
         }.get(eid)
 
         coord._update_cost_tracking(0.30, 0.30)
@@ -542,8 +542,8 @@ class TestCostTracking:
         coord = self._make_cost_coordinator(mock_hass)
         coord._last_grid_consumption_kwh = 100
         coord.hass.states.get.side_effect = lambda eid: {
-            "sensor.grid_consumption_kwh": MockState("101"),
-            "sensor.grid_feed_in_kwh": MockState("unknown"),
+            "sensor.grid_consumption_kwh": MockState("101", {"unit_of_measurement": "kWh"}),
+            "sensor.grid_feed_in_kwh": MockState("unknown", {"unit_of_measurement": "kWh"}),
         }.get(eid)
 
         coord._update_cost_tracking(None, None)
@@ -556,8 +556,8 @@ class TestCostTracking:
         coord = self._make_cost_coordinator(mock_hass)
         coord._last_grid_consumption_kwh = 100
         coord.hass.states.get.side_effect = lambda eid: {
-            "sensor.grid_consumption_kwh": MockState("abc"),
-            "sensor.grid_feed_in_kwh": MockState("unknown"),
+            "sensor.grid_consumption_kwh": MockState("abc", {"unit_of_measurement": "kWh"}),
+            "sensor.grid_feed_in_kwh": MockState("unknown", {"unit_of_measurement": "kWh"}),
         }.get(eid)
 
         coord._update_cost_tracking(0.30, 0.30)
@@ -571,8 +571,8 @@ class TestCostTracking:
 
         def sample(imported, exported):
             coord.hass.states.get.side_effect = {
-                "sensor.grid_consumption_kwh": MockState(imported),
-                "sensor.grid_feed_in_kwh": MockState(exported),
+                "sensor.grid_consumption_kwh": MockState(imported, {"unit_of_measurement": "kWh"}),
+                "sensor.grid_feed_in_kwh": MockState(exported, {"unit_of_measurement": "kWh"}),
             }.get
             coord._update_cost_tracking(0.25, 0.10)
             return (

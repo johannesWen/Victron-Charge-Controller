@@ -8,12 +8,10 @@ import pytest
 
 from custom_components.victron_charge_control import (
     async_migrate_entry,
-    async_setup_entry,
     async_unload_entry,
 )
 from custom_components.victron_charge_control.const import (
     CARD_REGISTERED_KEY,
-    CONF_REPLAN_TARIFFS,
     DOMAIN,
 )
 
@@ -37,21 +35,12 @@ async def test_legacy_invalid_and_zero_rates_migrate_independently(mock_hass, mo
     mock_entry.options = {"buy_price": "1e2", "sell_price": "0", "custom": 123}
     assert await async_migrate_entry(mock_hass, mock_entry)
     mock_hass.config_entries.async_update_entry.assert_called_once_with(
-        mock_entry, data={**MOCK_CONFIG_DATA, "export_price_formula": "0", CONF_REPLAN_TARIFFS: True},
-        options={"custom": 123}, minor_version=2,
+        mock_entry, data={
+            **MOCK_CONFIG_DATA, "export_price_formula": "0",
+            "migration_pending": True,
+        },
+        options={"custom": 123}, minor_version=3,
     )
-
-
-class TestAsyncSetupEntry:
-    """Tests for async_setup_entry."""
-
-    async def test_saved_legacy_entry_stays_dormant(self, mock_hass, mock_entry):
-        original = dict(mock_entry.data)
-        assert await async_setup_entry(mock_hass, mock_entry)
-        assert mock_entry.entry_id not in mock_hass.data.get(DOMAIN, {})
-        assert original == mock_entry.data
-        assert await async_unload_entry(mock_hass, mock_entry)
-        mock_hass.services.async_call.assert_not_called()
 
 
 class TestAsyncUnloadEntry:

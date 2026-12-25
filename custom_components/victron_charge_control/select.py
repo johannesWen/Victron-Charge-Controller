@@ -10,8 +10,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CONTROL_MODES, DOMAIN
+from .const import CONTROL_MODES, DOMAIN, MODE_OFF
 from .coordinator import VictronChargeControlCoordinator
+from .migration import requires_manual_activation
 
 
 async def async_setup_entry(
@@ -54,15 +55,22 @@ class ControlModeSelect(CoordinatorEntity[VictronChargeControlCoordinator], Sele
         """Set the control mode."""
         if option not in CONTROL_MODES:
             return
-        await self.coordinator.async_set_mode(option)
+        await self.coordinator.async_set_mode(option, context=self._context)
         self.async_write_ha_state()
 
     async def async_added_to_hass(self) -> None:
         """Restore last known value on startup."""
         await super().async_added_to_hass()
         last_state = await self.async_get_last_state()
+        entry = self.coordinator.config_entry
+        if entry.data.get("migration_pending") and not requires_manual_activation(entry):
+            # Capture only the v2 state. Subsequent reloads restore effective Off.
+            mode = last_state.state if last_state and last_state.state in CONTROL_MODES else MODE_OFF
+            self.hass.config_entries.async_update_entry(entry, data={**entry.data, "previous_mode": mode})
         if (
-            last_state is not None
+            not requires_manual_activation(entry)
+            and not entry.data.get("migration_pending")
+            and last_state is not None
             and last_state.state in CONTROL_MODES
             and not self.coordinator.config_entry.runtime_data.control.latched
             and not self.coordinator.config_entry.runtime_data.control.cleanup

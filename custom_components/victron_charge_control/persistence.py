@@ -10,6 +10,7 @@ working) and the async save/load methods stay on the coordinator.
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from homeassistant.helpers.storage import Store
@@ -20,6 +21,20 @@ from .schedule import ScheduleSlot, local_hour_slots, normalize_fixed_plan, sort
 
 class ScheduleStore(Store):
     """Upgrade actual HA storage envelopes, preserving unrelated recovery fields."""
+
+    async def async_load(self):
+        data = await super().async_load()
+        # HA moves unreadable JSON aside and returns None, just as on a new
+        # install. Keep control blocked on retries until a backup is restored.
+        if data is None and await self.hass.async_add_executor_job(self._has_unreadable_plan):
+            raise ValueError("Restore the unreadable Victron charge schedule")
+        if data is not None and not isinstance(data, dict):
+            raise ValueError("Invalid Victron charge schedule")
+        return data
+
+    def _has_unreadable_plan(self) -> bool:
+        path = Path(self.path)
+        return path.exists() or any(path.parent.glob(f"{path.name}.corrupt.*"))
 
     async def _async_migrate_func(self, old_major_version, old_minor_version, old_data):
         if old_major_version != 1 or not isinstance(old_data, dict):
