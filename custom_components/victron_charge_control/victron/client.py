@@ -21,7 +21,7 @@ from uuid import uuid4
 import paho.mqtt.client as mqtt
 from victron_mqtt import CannotConnectError, Hub
 
-from .metrics import RUNTIME_GUARD_PATHS, Reading, Reports, Status, bound_paths
+from .metrics import RUNTIME_GUARD_PATHS, Reading, Reports, Status
 from .trust import AuthenticationError, TrustError, mqtt_context
 
 _SERIAL = "system/0/Serial"
@@ -309,7 +309,7 @@ class _Session:
 
     def refresh(self) -> None:
         """Get fresh receipt times for unchanged readings on the reader only."""
-        for _, path in bound_paths(self._data.get("binding", {})):
+        for path in self.reports.refresh_paths(self._data.get("binding", {})):
             self._reader.publish(f"R/{self._expected}/{path}", b"")
 
     def _suback(self, mid: int) -> None:

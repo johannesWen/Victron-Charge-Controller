@@ -460,12 +460,37 @@ async def test_refresh_reads_bound_paths_and_never_uses_an_old_guard_or_meter():
             assert f"R/aabbccddeeff/{SOC}" in requests
             assert "R/aabbccddeeff/grid/7/Ac/Power" in requests
             assert "R/aabbccddeeff/grid/30/Ac/Power" not in requests
+            assert not any("/Ac/Grid/" in request for request in requests)
+            assert "R/aabbccddeeff/grid/7/Ac/Energy/Forward" not in requests
+            assert f"R/aabbccddeeff/{CGWACS}/BatteryLife/MinimumSocLimit" not in requests
             await drop(lab, reader_id(lab))
             await eventually(lambda: client.status is None)
             await eventually(lambda: client.status is not None)
             assert client.status.grid_power.value is None
             assert client.status.readings["acquired"].value is None
             assert not client.status.guards.clear
+            assert not any(path.startswith("W/") for _, path in traffic(lab))
+        finally:
+            await client.stop()
+
+
+async def test_single_phase_refresh_skips_unused_phases_and_defers_fresh_counters():
+    binding = {"phase_count": "1", "grid_source": "phases", "meter": "30"}
+    reports = {"system/0/Ac/Grid/NumberOfPhases": 1, "grid/30/Ac/Energy/Forward": 40}
+    now = 0.0
+    async with simulator(reports=reports) as lab:
+        client = GXClient({**settings(lab), "binding": binding}, clock=lambda: now)
+        try:
+            await client.start()
+            now = 5
+            await eventually(lambda: client.status.grid_power.received_at == now)
+            now = 60
+            await eventually(lambda: client.status.readings["import"].received_at == now)
+            requests = [path for sender, path in traffic(lab) if sender.startswith("vcc-")]
+            assert requests.count("R/aabbccddeeff/grid/30/Ac/Energy/Forward") == 1
+            assert "R/aabbccddeeff/grid/30/Ac/Power" not in requests
+            assert "R/aabbccddeeff/system/0/Ac/Grid/L2/Power" not in requests
+            assert "R/aabbccddeeff/system/0/Ac/Grid/L3/Power" not in requests
             assert not any(path.startswith("W/") for _, path in traffic(lab))
         finally:
             await client.stop()

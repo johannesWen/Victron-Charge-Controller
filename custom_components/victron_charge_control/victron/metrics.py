@@ -53,16 +53,6 @@ RUNTIME_GUARD_PATHS = (ROLES["acquired"].path, ROLES["scheduled"].path)
 SERVICES = {"settings": "settings", "hub4": "hub4", "grid": "meter"}
 
 
-def bound_paths(binding: dict):
-    """Use only canonical numeric GX service instances in targeted reads."""
-    for key, role in ROLES.items():
-        service = role.path.split("/")[0]
-        if service == "system":
-            yield key, role.path
-        elif _instance(instance := binding.get(SERVICES[service])):
-            yield key, role.path.format(instance)
-
-
 def _instance(value) -> bool:
     return (
         isinstance(value, str) and len(value) <= 10
@@ -129,6 +119,35 @@ class Reports:
         )
         self.readings[path] = reading
         return reading
+
+    def refresh_paths(self, binding: dict):
+        """Refresh critical paths and only the selected source of grid power."""
+        source = binding.get("grid_source")
+        count = binding.get("phase_count")
+        for key, role in ROLES.items():
+            service = role.path.split("/")[0]
+            instance = binding.get(SERVICES.get(service))
+            if service != "system" and not _instance(instance):
+                continue
+            path = role.path.format(instance)
+            if path in RUNTIME_GUARD_PATHS and path not in self.known_guards:
+                continue
+            if key == "meter_power":
+                if source != "meter":
+                    continue
+            elif key in ("phases", "L1", "L2", "L3"):
+                if source != "phases" or count not in ("1", "3"):
+                    continue
+                if count == "1" and key in ("L2", "L3"):
+                    continue
+            elif not role.required and key not in GUARD_ROLES:
+                reading = self.readings.get(path)
+                if reading is None:
+                    continue
+                # Allow time to retry before the 120-second freshness limit.
+                if key != "battery_power" and self._clock() - reading.received_at < 60:
+                    continue
+            yield path
 
     def instances(self, service: str) -> list[str]:
         """Only recognized paths contribute service instances."""
