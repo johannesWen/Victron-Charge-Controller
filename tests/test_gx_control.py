@@ -704,3 +704,33 @@ async def test_off_retries_unverified_permanent_idle_even_before_first_ram(resta
     await control.flush()
     assert not control.cleanup and gx.saved == {}
     assert gx.writes == [("permanent", 0)] * 2
+
+
+@pytest.mark.parametrize("limit,requested,idle", [
+    (None, None, 0), (0, None, 0), (103, None, -100),
+    (-1, None, -200), (-1, 100, 0),
+])
+async def test_negative_idle_obeys_verified_feed_in_through_off(limit, requested, idle):
+    gx = GX()
+    gx.sample(permanent=50, feed_in=limit)
+    control = gx.control(idle=-200)
+    control.select("manual", Targets(feed_in=requested))
+    await control.flush()
+    assert ("permanent", idle) in gx.writes
+    gx.now = 1
+    gx.sample(permanent=idle)
+    control.tick()
+    await control.flush()
+    assert ("ram", idle) in gx.writes
+    gx.now = 1.5
+    gx.sample(ram=idle)
+    control.tick()
+    control.select("off")
+    await control.flush()
+    assert gx.writes.count(("ram", idle)) == 2
+    assert [w for w in gx.writes if w[0] == "permanent"] == [("permanent", idle)]
+    gx.now = 2
+    gx.sample(ram=idle)
+    control.tick()
+    await control.flush()
+    assert not control.cleanup

@@ -28,6 +28,11 @@ class Targets:
 _STORAGE_ERROR = "Uncertain GX control storage"
 
 
+def _cap_export(target: int | float, limit: int | float | None) -> int | float:
+    """Only a confirmed −1 permits unlimited export."""
+    return target if limit == -1 else max(target, -(limit or 0))
+
+
 class Control:
     """Handle reports and timer ticks in order, without waiting for readback."""
 
@@ -51,6 +56,7 @@ class Control:
         self._ram_confirmed = False
         self._hold = self._issued_hold = self._releasing = False
         self._permanent = False
+        self._feed_unverified = False
         self._flash_after = 0.0
         self._failed_ram = 0
         self._last_failure = None
@@ -84,6 +90,7 @@ class Control:
                     and state["previous_mode"] in CONTROL_MODES
                 )
                 and (state["ram"] is None or type(state["ram"]) is int)
+                and type(state["feed_unverified"]) is bool
                 and type(state["permanent"]) is bool
                 and type(state["recheck_ram"]) is bool
                 and (not state["recheck_ram"] or state["ram"] is not None and not state["conflict"])
@@ -95,6 +102,7 @@ class Control:
                 self._ram = self._issued_ram = state["ram"]
                 self._hold = self._issued_hold = self._releasing = state["hold"]
                 self._permanent = state["permanent"]
+                self._feed_unverified = state["feed_unverified"]
                 if self._permanent:
                     # Monotonic retry deadlines cannot cross a restart.
                     self._flash_after = clock() + 60
@@ -129,6 +137,7 @@ class Control:
         return dict(
             reason=self.reason, previous_mode=self.previous_mode,
             permanent=self._permanent, conflict=self.conflict, ram=self._ram, hold=self._hold,
+            feed_unverified=self._feed_unverified,
             recheck_ram=self._deviation is not None and not self.conflict,
         )
 
@@ -184,9 +193,14 @@ class Control:
             self._recheck[role] = (command.sequence, self._clock())
         return False
 
+    def _idle_target(self, status: Status) -> int | None:
+        # Cancelling an outstanding feed-in change cannot authorize export.
+        limit = None if self._feed_unverified else status.readings["feed_in"].value
+        return self.commands.effective("permanent", _cap_export(self._idle, limit))
+
     def _ensure_idle(self, status: Status) -> int | None:
         """Only correct a fresh difference, at most once per minute."""
-        idle = self.commands.effective("permanent", self._idle)
+        idle = self._idle_target(status)
         reading = status.readings["permanent"]
         if idle is None or reading.state != "valid":
             self.commands.block("permanent", self._idle, "Idle target unavailable")
@@ -197,7 +211,7 @@ class Control:
         self._permanent = True
         now = self._clock()
         if now >= self._flash_after:
-            self.commands.send("permanent", self._idle)
+            self.commands.send("permanent", idle).requested = self._idle
             self._flash_after = now + 60
         return None
 
@@ -243,7 +257,7 @@ class Control:
                 self.blocker = "Waiting for the competing RAM override to become inactive"
                 return False
         if self.mode == MODE_OFF or self._issued_ram is None:
-            idle = self.commands.effective("permanent", self._idle)
+            idle = self._idle_target(status)
             if reading.value not in (None, idle) and (self.conflict or reading.value != self._issued_ram):
                 self.blocker = "RAM setpoint ownership uncertain"
                 if self.mode != MODE_OFF:
@@ -321,6 +335,8 @@ class Control:
         return target
 
     def _active(self, status: Status) -> None:
+        limit = self._setting(status, "feed_in", self._targets.feed_in)
+        self._feed_unverified = limit is None
         idle = self._ensure_idle(status)
         if idle is None:
             # A prior confirmed RAM command is still needed for takeover checks.
@@ -328,15 +344,12 @@ class Control:
             if "ram" not in self.commands.latest:
                 self.commands.block("ram", self._idle, self.blocker)
             return
-        limit = self._setting(status, "feed_in", self._targets.feed_in)
         if self._targets.dc_pv is not None and (not self._targets.dc_pv or limit is not None):
             self._setting(status, "dc_pv", int(self._targets.dc_pv))
         self._discharge(status, self._targets.hold)
         target = self._targets.ram
         requested = idle if target is None else min(max(target, self._minimum), self._maximum)
-        if requested < 0 and limit != -1:
-            requested = max(requested, -(limit or 0))
-        effective = self.commands.effective("ram", requested)
+        effective = self.commands.effective("ram", _cap_export(requested, limit))
         if effective is None:
             self.blocker = "RAM target unavailable"
             if "ram" not in self.commands.latest:
