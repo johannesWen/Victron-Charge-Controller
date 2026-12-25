@@ -353,6 +353,8 @@ async def test_in_flight_write_cannot_reinstate_stale_feedback(feedback, change)
     expected = coord.idle_setpoint if change in ("soc", "off") else 3500 if change == "settings" else 3000
     assert float(states[RAM].state) == expected
     assert coord.data.target_setpoint == expected
+    assert coord.data.desired_action == (ACTION_IDLE if change in ("soc", "off") else ACTION_CHARGE)
+    assert sum(coord.data.setpoint_calculation.values()) == expected
     if change != "settings":
         assert coord._battery_feedback is None
 

@@ -2826,7 +2826,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if self._store_load_failed:
             self.hass.async_create_task(self.async_request_refresh())
             return
-        action, setpoint, calculation, reduced, price = self._dispatch()
+        action, setpoint, calculation, reduced, price = self._latest_dispatch = self._dispatch()
         if self.data is not None:
             self.data = replace(
                 self.data, desired_action=action, target_setpoint=setpoint,
@@ -2941,8 +2941,10 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if self._store_load_failed:
             action, setpoint, calculation, reduced = ACTION_IDLE, self.idle_setpoint, None, False
         else:
-            action, setpoint, calculation, reduced, _ = self._dispatch()
+            self._latest_dispatch = self._dispatch()
             await self._control.flush()
+            # GX reports can supersede this decision while obligations are saved.
+            action, setpoint, calculation, reduced, _ = self._latest_dispatch
         price_view = self._step_load_epex_view()
         self._clean_expired_slots()
         if self._tariffs == _configured_tariffs(self.config_entry.data):
