@@ -286,3 +286,21 @@ set_slot_action:
             - "charge"
             - "pv_charge"
             - "discharge"
+
+set_gx_mode:
+  name: Set GX mode
+  description: "Manual holds the permanent and RAM grid setpoints at Idle (0 W). Off stops refreshes and requests safe cleanup. A safety stop can only be cleared in integration options."
+  fields:
+    mode:
+      name: Mode
+      description: Choose Manual Idle or Off.
+      required: true
+      selector:
+        select:
+          options:
+            - "off"
+            - "manual"
+
+gx_control_status:
+  name: Get GX control status
+  description: "Show the mode, blockers, cleanup, warnings and latest command results. Confirmation means a matching report was observed. It cannot establish authorship, renewal or actual power."

@@ -12,7 +12,7 @@ from pathlib import Path
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError, ConfigEntryNotReady
 from homeassistant.helpers.typing import ConfigType
@@ -26,9 +26,9 @@ from .services import async_setup_services, async_unload_services
 from .tariffs import legacy_fixed_formula
 from .websocket_api import async_register_commands
 from .victron import is_gx_entry
-from .victron.client import GXClient, IdentityError, UnsupportedFirmware
+from .victron.client import IdentityError, UnsupportedFirmware
 from .victron.discovery import watch_addresses
-from .victron.metrics import RUNTIME_GUARD_PATHS, Reading
+from .victron.runtime import GXRuntime
 from .victron.trust import AuthenticationError, TrustError
 from .writable_entities import writable_entity_conflicts
 
@@ -156,36 +156,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Victron Charge Control from a config entry."""
     if is_gx_entry(entry):
         await watch_addresses(hass, entry)
-        installation_id = entry.data["installation_id"]
-
-        def remember_guard(path: str, _reading: Reading) -> None:
-            """Only path support survives reload, never a previous session's value."""
-            if path not in RUNTIME_GUARD_PATHS or entry.data.get("installation_id") != installation_id:
-                return
-            known = entry.data.get("runtime_guards", ())
-            if path not in known:
-                hass.config_entries.async_update_entry(
-                    entry, data={**entry.data, "runtime_guards": sorted((*known, path))}
-                )
-
-        client = GXClient(
-            entry.data, on_report=remember_guard, on_auth_failed=lambda: entry.async_start_reauth(hass)
-        )
-        entry.async_on_unload(client.stop)
+        runtime = GXRuntime(hass, entry)
         try:
-            await client.start()
+            await runtime.start()
         except (AuthenticationError, TrustError):
             raise ConfigEntryAuthFailed("Check GX credentials and TLS trust") from None
         except (IdentityError, UnsupportedFirmware):
             raise ConfigEntryError("Check the bound GX installation and Venus OS version") from None
         except ConnectionError:
             raise ConfigEntryNotReady("Cannot connect to GX") from None
-        entry.runtime_data = client
-
-        async def shutdown(_event):
-            await client.stop()
-
-        entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, shutdown))
+        entry.runtime_data = runtime
         return True
 
     ram_entity = entry.data.get(CONF_AC_GRID_SETPOINT_ENTITY)

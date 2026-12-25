@@ -1,4 +1,4 @@
-"""Read-only local GX transport."""
+"""Local GX transport and control."""
 
 from typing import TYPE_CHECKING
 

@@ -124,3 +124,24 @@ to 0.2, 1.0 and 1.8 seconds into a silent command window and count two reads
 in each case. A delayed echo from a superseded request needs another observation
 after a new read. A match cannot identify the writer, prove renewal of an
 unchanged override or establish actual power at the battery or grid.
+
+### Home Assistant stop and release
+
+The [broker cycle test](../../tests/test_gx_actions.py) recorded these writes
+on the loopback simulator and checked the same topics in Mosquitto's log.
+The test supplies a 6,500 W request with Disable Discharge through the
+controller's planner input. The Home Assistant mode action only offers
+Manual Idle and Off.
+
+| Stage | Observed writes |
+| --- | --- |
+| Permanent Idle | One correction from 50 W to 0 W. The delayed 0 W report arrived before active RAM. |
+| First command and five-second refresh | Two 5,000 W RAM requests and two 0 W discharge holds. The configured upper bound was 5,000 W. |
+| Observer disconnected, Dynamic ESS enabled, reconnect and entry reload | None. The stop and release obligation survived. Automated Auto and Manual selections failed. |
+| Dynamic ESS cleared | One 0 W RAM reset and one −1 discharge release. |
+| Clean Off for 5.3 seconds, then explicit release in integration options | None. Release left control Off. |
+| Separate Manual selection | One 0 W RAM request. |
+
+The trace ends before test teardown. Neither the 5,000 W request nor the
+hold replayed after reconnect. The run exercises simulated MQTT reports
+and cannot establish battery power or physical export behavior.
