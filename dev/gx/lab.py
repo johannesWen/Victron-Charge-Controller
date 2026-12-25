@@ -164,7 +164,7 @@ async def _mqtt(root, lab, bind, gx):
 
 
 @asynccontextmanager
-async def simulator(*, compose=False, anonymous=False):
+async def simulator(*, compose=False, anonymous=False, reports=None, omit=()):
     """Use ephemeral loopback ports except behind Docker's loopback mappings."""
     if compose and not Path("/.dockerenv").is_file():
         raise RuntimeError("The fixed Compose listeners require Docker")
@@ -206,6 +206,9 @@ async def simulator(*, compose=False, anonymous=False):
                     await mqtt.enter_async_context(_mqtt(root, lab, bind, gx))
 
             gx = emulator.Emulator(set_outage)
+            gx.values.update(reports or {})
+            for path in omit:
+                gx.values.pop(path, None)
             app.router.add_get("/", emulator.dashboard)
             app.router.add_post("/control", gx.control)
             await set_outage(False)

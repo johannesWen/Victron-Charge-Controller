@@ -40,7 +40,21 @@
       },
       "review": {
         "title": "Review GX installation",
-        "description": "Confirm installation **{installation_id}** running Venus OS **{firmware}** at **{host}** on MQTT port **{port}**. This connection is read-only. Control remains off."
+        "description": "Confirm **{installation_id}** running Venus OS **{firmware}** at **{host}** on port **{port}**. This connection is read-only. Control remains off.\n\n**Setup blockers** · {blockers}\n\n**ESS checks**\n\n{guards}\n\nConflicts prevent control but allow monitoring. Missing or invalid optional readings disable their respective features. Positive grid power means import. Positive battery power means charging.\n\n{capabilities}",
+        "data": {
+          "settings": "Settings service instance",
+          "hub4": "RAM override service instance",
+          "meter": "Grid meter instance for total power and energy",
+          "phase_count": "Confirmed grid phases",
+          "grid_source": "Grid power source",
+          "recovery": "Use configured ESS minimum for SOC recovery"
+        },
+        "data_description": {
+          "meter": "Choose one meter for both cumulative kWh counters. Select none to skip GX meter readings.",
+          "phase_count": "Confirm the installation topology. A missing phase or a changed count disables the phase total.",
+          "grid_source": "The selected source stays fixed through outages. Use Reconfigure to change it.",
+          "recovery": "Recovery needs a valid configured minimum. The active BatteryLife limit is diagnostic only."
+        }
       },
       "reauth_confirm": {
         "title": "Reconnect to the GX",
@@ -160,7 +174,12 @@
       "distinct_power_sources": "Select separate sensors for grid power and battery power.",
       "invalid_price_formula": "Use price, finite numbers, +, -, *, / and parentheses (up to 128 characters). Check for division by zero.",
       "tariff_changed": "This rate changed while the form was open. Submit again to apply your edit, or reopen the form to see the saved rate.",
-      "invalid_host": "Enter a hostname or IP address without a port, path or credentials."
+      "invalid_host": "Enter a hostname or IP address without a port, path or credentials.",
+      "gx_changed": "Available service instances changed. Review the current choices and confirm again.",
+      "gx_missing": "Restore the required readings or select services with valid targets, then try again.",
+      "gx_minimum_missing": "Restore the configured ESS minimum or disable recovery.",
+      "gx_meter_missing": "Select a GX meter or choose another grid power source.",
+      "gx_phase_missing": "Confirm one or three phases or choose another grid power source."
     },
     "abort": {
       "already_configured": "Already configured. Only one instance is supported.",
@@ -475,6 +494,20 @@
         "password": "Username and password over TLS",
         "plaintext": "Plaintext without credentials (insecure)",
         "reuse": "Keep the saved TLS credentials"
+      }
+    },
+    "grid_source": {
+      "options": {
+        "phases": "Sum of all confirmed phases",
+        "meter": "Selected meter total",
+        "none": "No GX grid power"
+      }
+    },
+    "phase_count": {
+      "options": {
+        "1": "One phase",
+        "3": "Three phases",
+        "none": "Unconfirmed"
       }
     }
   }
