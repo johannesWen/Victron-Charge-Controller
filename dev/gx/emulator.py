@@ -45,7 +45,8 @@ def valid_control(key, value):
 
 
 class Emulator:
-    def __init__(self, set_outage):
+    def __init__(self, set_outage, sync_reports=()):
+        self.sync_reports = sync_reports
         self.set_outage = set_outage
         self.lock = asyncio.Lock()
         self.client = None
@@ -177,6 +178,8 @@ class Emulator:
             if not isinstance(options, list):
                 return
             if "suppress-republish" not in options:
+                for key, value in self.sync_reports:
+                    self.client.publish(f"N/{PORTAL_ID}/{key}", json.dumps({"value": value}))
                 for key in self.values:
                     self.report(key)
             echo = next((item for item in options if isinstance(item, dict)), {})

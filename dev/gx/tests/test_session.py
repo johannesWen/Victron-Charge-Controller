@@ -268,12 +268,43 @@ async def test_hub_reconnect_during_busy_loop_discards_old_reports():
             await client.stop()
 
 
+async def test_only_verified_sessions_forward_all_reports_during_sync():
+    power = "system/0/Dc/Battery/Power"
+    burst = [(SOC, 20), (power, 0), (SOC, 0), (power, 0)]
+    async with simulator(sync_reports=burst) as lab:
+        events = []
+
+        def observe(path, reading):
+            if path in (SOC, power):
+                events.append((path, reading.value))
+
+        client = GXClient(settings(lab), on_report=observe)
+        try:
+            await lab.control(firmware="v3.49")
+            with pytest.raises(UnsupportedFirmware):
+                await client.start()
+            assert not events
+            await lab.control(firmware="v3.85")
+            await client.start()
+            assert events == burst + [(SOC, 65), (power, 0)]
+            events.clear()
+            await lab.control(mqtt_outage=True)
+            await eventually(lambda: client.status is None)
+            await lab.control(mqtt_outage=False)
+            await eventually(lambda: client.status is not None)
+            assert events == burst + [(SOC, 65), (power, 0)]
+            assert not any(path.startswith("W/") for _, path in traffic(lab))
+        finally:
+            await client.stop()
+
+
 async def test_ordered_observations_keep_every_soc_transition_and_power_receipt():
     async with simulator() as lab:
         events = []
         client = GXClient(settings(lab), on_report=lambda path, reading: events.append((path, reading)))
         try:
             await client.start()
+            events.clear()
             for soc in (20, 0, 20):
                 await lab.control(soc=soc, battery=-20)
             power = "system/0/Dc/Battery/Power"
@@ -294,6 +325,7 @@ async def test_invalidations_do_not_extend_soc_freshness_or_confirm_ram():
         ram = "hub4/0/Overrides/Setpoint"
         try:
             await client.start()
+            events.clear()
             for payload in ('{"value":100}', '{"value":101}', '{"value":-1}', '{"value":null}',
                             '{"value":true}', '{"value":1e400}', 'bad', ''):
                 gx.publish(f"N/aabbccddeeff/{SOC}", payload)

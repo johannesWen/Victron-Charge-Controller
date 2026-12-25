@@ -107,9 +107,11 @@ class GXClient:
         return identity
 
     async def _open(self) -> GXIdentity:
-        self._session = _Session(self._data, self._expected, self._clock, self._known_guards)
+        self._session = _Session(
+            self._data, self._expected, self._clock, self._known_guards.copy(), self._on_report
+        )
         identity = await self._session.start()
-        self._session.on_report = self._on_report
+        self._known_guards = self._session.reports.known_guards
         self._next_refresh = self._clock() + 5
         return identity
 
@@ -154,6 +156,7 @@ class _Session:
     def __init__(
         self, data: Mapping[str, Any], expected: str | None,
         clock=monotonic, known_guards: set[str] | None = None,
+        on_report: Callable[[str, Reading], None] | None = None,
     ) -> None:
         self._clock = clock
         self._data = data
@@ -168,7 +171,8 @@ class _Session:
         self._tree_mid = None
         self._full = asyncio.Event()
         self.reports = Reports(clock, known_guards)
-        self.on_report: Callable[[str, Reading], None] | None = None
+        self._on_report = on_report
+        self._pending: list[tuple[str, Reading]] | None = []
         self.values: dict[str, Any] = {}
         self._hub: Hub | None = None
         self._ready = False
@@ -295,6 +299,12 @@ class _Session:
         self._ready = True
         if not self.ready:
             raise ConnectionError
+        # Forward transitions in wire order only after validating this generation.
+        for path, reading in self._pending:
+            if not self.ready:
+                raise ConnectionError
+            self._on_report(path, reading)
+        self._pending = None
         return GXIdentity(installation, firmware)
 
     def refresh(self) -> None:
@@ -343,8 +353,11 @@ class _Session:
         if not error:
             self.values[path] = value
         reading = self.reports.record(path, value, received_at, error)
-        if reading and self.on_report and self.ready:
-            self.on_report(path, reading)
+        if reading and self._on_report:
+            if self._pending is not None:
+                self._pending.append((path, reading))
+            elif self.ready:
+                self._on_report(path, reading)
 
     async def stop(self) -> None:
         """Release both connections."""
