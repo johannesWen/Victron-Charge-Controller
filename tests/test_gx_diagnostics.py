@@ -142,3 +142,40 @@ async def test_device_strings_and_log_records_are_private(gx, controller_hass, c
     assert report["model"] == "Unknown"
     assert_redacted(report, entry)
     assert_redacted([r.getMessage() for r in caplog.records if r.name.startswith("victron_mqtt")], entry)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+async def test_auth_failure_and_nested_hub_errors_do_not_surface_secrets(
+    controller_hass, gx, nested, caplog, monkeypatch,
+):
+    import logging
+
+    from victron_mqtt import AuthenticationError, Hub
+    from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
+
+    hass = controller_hass
+    caplog.set_level(logging.DEBUG, logger="victron_mqtt")
+    caplog.set_level(logging.DEBUG, logger="custom_components.victron_charge_control")
+    entry = gx_entry(
+        gx, https_pin="pairing_pin_784", epex_spot_entity="sensor.private_tariff_27b",
+        password=gx.password if nested else "revoked_pass_421",
+    )
+    if nested:
+        async def refused(self):
+            try:
+                raise ValueError(f"N/aabbccddeeff/private_topic {self.host} {self.password}")
+            except ValueError as cause:
+                logging.getLogger("victron_mqtt.hub").exception("pairing_pin_784")
+                raise AuthenticationError("nested_token_27") from cause
+
+        monkeypatch.setattr(Hub, "connect", refused)
+    await hass.config_entries.async_add(entry)
+    await hass.async_block_till_done()
+    response = websocket_status(hass)
+    assert response["error"]["code"] == "not_found"
+    report = await async_get_config_entry_diagnostics(hass, entry)
+    assert_redacted([response, report], entry)
+    assert "nested_token_27" not in json.dumps(report)
+    for secret in ("nested_token_27", "pairing_pin_784", "private_topic", "aabbccddeeff", entry.data["password"]):
+        assert secret not in caplog.text
+    assert report["last_error"] == "authentication_or_trust"

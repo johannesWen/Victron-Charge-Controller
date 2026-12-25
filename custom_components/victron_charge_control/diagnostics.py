@@ -51,11 +51,17 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigE
     runtime = entry.runtime_data if entry.state is ConfigEntryState.LOADED else None
     identity = runtime.identity if runtime else None
     firmware = re.match(r"v?\d{1,3}\.\d{2}(?:\.\d{1,3})?(?:~\d{1,3})?", identity.firmware) if identity else None
+    # HA can retain an arbitrary exception string in entry.reason.
+    setup_error = {
+        "Check GX credentials and TLS trust": "authentication_or_trust",
+        "Check the bound GX installation and Venus OS version": "identity_or_firmware",
+        "Cannot connect to GX": "connection_failed",
+    }.get(entry.reason, entry.state.value)
     return {
         **report,
         "model": identity.model if identity and identity.model in _MODELS else "Unknown",
         "firmware": firmware[0] if firmware else None,
         "status": gx_status(runtime) if runtime else None,
         "counters": runtime.counters if runtime else {},
-        "last_error": runtime.last_error if runtime else entry.state.value,
+        "last_error": runtime.last_error if runtime else setup_error,
     }
