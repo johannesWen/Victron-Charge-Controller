@@ -47,7 +47,8 @@ class Control:
         self._targets = Targets()
         self._closing = False
         self._ram: int | None = None
-        self._hold = self._releasing = False
+        self._issued_ram: int | None = None
+        self._hold = self._issued_hold = self._releasing = False
         self._flash_after = 0.0
         self._failed_ram = 0
         self._last_failure = None
@@ -85,8 +86,8 @@ class Control:
                 self.reason = state["reason"]
                 self.previous_mode = state["previous_mode"]
                 self.conflict = state["conflict"]
-                self._ram = state["ram"]
-                self._hold = self._releasing = state["hold"]
+                self._ram = self._issued_ram = state["ram"]
+                self._hold = self._issued_hold = self._releasing = state["hold"]
             else:
                 self._saved = None
                 self.reason = _STORAGE_ERROR
@@ -134,10 +135,10 @@ class Control:
             await asyncio.shield(self._saving)
 
     def _stop(self, reason: str | None = None) -> None:
-        if self._saving and self._saved is not None:
-            # Nothing staged during a pending save could have been dispatched.
-            self._ram = self._saved.get("ram")
-            self._hold = self._saved.get("hold", False)
+        # A safety event can interrupt the store before publication.
+        if self._saved is not None:
+            self._hold = self._issued_hold
+            self._ram = self._issued_ram
         self.commands.cancel()
         self._failed_ram = 0
         self.warnings.clear()
@@ -150,12 +151,16 @@ class Control:
         """A late echo can prompt a fresh read but cannot confirm the command."""
         command = self.commands.latest.get(role)
         if not command or command.state in ("blocked", "confirmed"):
+            self.warnings.pop(role, None)
             return True
         if command.state in ("pending", "sent"):
             return False
         previous = self._recheck.get(role)
         if previous and previous[0] == command.sequence:
-            return reading.received_at > previous[1]
+            if reading.received_at > previous[1]:
+                self.warnings.pop(role, None)
+                return True
+            return False
         if self._client.request_read(role):
             self._recheck[role] = (command.sequence, self._clock())
         return False
@@ -187,7 +192,7 @@ class Control:
             if self._failed_ram >= 2:
                 self._stop("Two consecutive RAM verification failures")
 
-    def _ownership(self, status) -> bool:
+    def _ownership(self, status: Status) -> bool:
         """A single out-of-order report suspends dispatch until a fresh read."""
         reading = status.readings["ram"]
         if reading.state not in ("valid", "inactive"):
@@ -204,30 +209,51 @@ class Control:
             if reading.received_at <= self._deviation:
                 return False
             self.conflict = True
+            self._deviation = reading.received_at
             self._stop("Unexpected RAM setpoint confirmed by reread")
-        if self.mode == MODE_OFF or self._ram is None:
+            self._client.request_read("ram")
+            return False
+        if self.conflict and self._ram is not None and not command:
+            if reading.state != "inactive" or reading.received_at == self._deviation:
+                self.blocker = "Waiting for the competing RAM override to become inactive"
+                return False
+        if self.mode == MODE_OFF or self._issued_ram is None:
             idle = self.commands.effective("permanent", self._idle)
-            if reading.value not in (None, idle) and (self.conflict or reading.value != self._ram):
+            if reading.value not in (None, idle) and (self.conflict or reading.value != self._issued_ram):
                 self.blocker = "RAM setpoint ownership uncertain"
                 if self.mode != MODE_OFF:
                     self._stop(self.blocker)
                 return False
         return True
 
-    def _refresh(self, role: str, target: int) -> None:
+    def _refresh(self, role: str, target: int, requested: int | None = None) -> None:
         previous = self.commands.latest.get(role)
         if (
             previous is None or previous.value != target or previous.sent_at is None
             or self._clock() >= previous.sent_at + RAM_REFRESH_SECONDS
         ):
-            self.commands.send(role, target)
+            command = self.commands.send(role, target)
+            if role == "ram" and self.mode != MODE_OFF and command.sent_at is not None:
+                self._issued_ram = command.value
+            if role == "hold" and target == 0 and command.sent_at is not None:
+                self._issued_hold = True
+            if requested is not None:
+                command.requested = requested
 
-    def _discharge(self, status, hold: bool) -> None:
+    def _discharge(self, status: Status, hold: bool) -> None:
         reading = status.readings["hold"]
         if self._releasing and not self._hold:
             if self._saving:
                 return
             self._releasing = False
+        if not self._issued_hold:
+            if not hold:
+                self._hold = False
+                return
+            if reading.state != "inactive" and reading.value != -1:
+                self._hold = False
+                self.warnings["hold"] = "Discharge override unavailable or already owned"
+                return
         if self._hold and (self._releasing or not hold):
             self._releasing = True
             command = self.commands.latest.get("hold")
@@ -235,23 +261,20 @@ class Control:
                 command and command.value == -1 and command.state == "confirmed"
                 and reading.value == -1
             ):
-                self._hold = False
+                self._hold = self._issued_hold = False
             elif reading.state == "inactive" or reading.value in (-1, 0):
                 self._refresh("hold", -1)
             else:
                 self.warnings["hold"] = "Cannot verify ownership for discharge release"
         elif hold:
             if not self._hold:
-                if reading.state != "inactive" and reading.value != -1:
-                    self.warnings["hold"] = "Discharge override unavailable or already owned"
-                    return
                 self._hold = True
             elif reading.state != "inactive" and reading.value not in (0, -1):
                 self.warnings["hold"] = "Discharge override unavailable or already owned"
             elif not self._saving and self._saved.get("hold"):
                 self._refresh("hold", 0)
 
-    def _setting(self, status, role: str, requested: int | None) -> int | None:
+    def _setting(self, status: Status, role: str, requested: int | None) -> int | None:
         """Change only a verified difference. Never rely on an unresolved change."""
         reading = status.readings[role]
         if reading.state != "valid":
@@ -264,14 +287,13 @@ class Control:
             self.commands.block(role, requested, "Unsupported setting")
             return None
         if reading.value != target:
-            self._refresh(role, target)
+            self._refresh(role, target, requested)
             return None
         if not self._verified_setting(role, reading):
             return None
-        self.warnings.pop(role, None)
         return target
 
-    def _active(self, status) -> None:
+    def _active(self, status: Status) -> None:
         idle = self._ensure_idle(status)
         if idle is None:
             self.commands.block("ram", self._idle, "Waiting for permanent Idle")
@@ -291,9 +313,9 @@ class Control:
         self._ram = effective
         if self._saved != self._record() or self._saving:
             return
-        self._refresh("ram", effective)
+        self._refresh("ram", effective, target)
 
-    def _cleanup(self, status) -> None:
+    def _cleanup(self, status: Status) -> None:
         self._discharge(status, False)
         if self._ram is None:
             return
@@ -302,7 +324,7 @@ class Control:
             return
         command = self.commands.latest.get("ram")
         if command and command.state == "confirmed" and status.readings["ram"].value == idle:
-            self._ram = None
+            self._ram = self._issued_ram = None
         else:
             self._refresh("ram", idle)
 

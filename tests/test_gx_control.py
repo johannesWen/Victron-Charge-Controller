@@ -133,6 +133,9 @@ async def test_permanent_idle_then_bounded_active_ram_and_periodic_refresh():
     gx.sample(ram=3000)
     control.tick()
     assert control.commands.latest["ram"].state == "confirmed"
+    assert control.commands.latest["ram"].requested == 5000
+    assert control.commands.latest["ram"].value == 3000
+    assert not control.warnings
     gx.now = 11.1
     control.tick()
     assert gx.writes == [("permanent", 20), ("ram", 3000), ("ram", 3000)]
@@ -493,3 +496,43 @@ async def test_conflicting_controls_block_initial_and_cleanup_writes(role, value
     assert control.blocker and not control.release()
     await control.shutdown()
     assert gx.writes == []
+
+
+async def test_storage_completion_rechecks_initial_ram_ownership():
+    gx = GX()
+    control = gx.control()
+    control.select("manual", Targets(ram=1000))
+    gx.sample(ram=750)
+    await control.flush()
+    assert gx.writes == []
+    assert control.mode == "off" and control.blocker
+    gx.sample(ram=None)
+    control.tick()
+    await control.flush()
+    assert gx.writes == []
+
+
+async def test_storage_completion_cannot_claim_another_writers_hold():
+    gx = GX()
+    control = gx.control()
+    control.select("manual", Targets(hold=True))
+    gx.sample(hold=0)
+    await control.flush()
+    control.select("off")
+    await control.flush()
+    assert all(role != "hold" for role, _ in gx.writes)
+    assert "hold" not in control.cleanup
+
+
+async def test_takeover_to_idle_does_not_authorize_another_ram_write():
+    gx = GX()
+    control = gx.control()
+    control.select("manual", Targets(ram=1000))
+    await control.flush()
+    for instant, value in [(1, 1000), (2, 0), (3, 0)]:
+        gx.now = instant
+        gx.sample(ram=value)
+        control.tick()
+    await control.flush()
+    assert control.conflict
+    assert gx.writes == [("ram", 1000)]
