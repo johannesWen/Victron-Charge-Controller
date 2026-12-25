@@ -734,3 +734,23 @@ async def test_negative_idle_obeys_verified_feed_in_through_off(limit, requested
     control.tick()
     await control.flush()
     assert not control.cleanup
+
+
+async def test_manual_after_clean_off_does_not_inherit_ram_cleanup_confirmation():
+    gx = GX()
+    control = gx.control()
+    control.select("manual", Targets(ram=1000))
+    await control.flush()
+    gx.now = 1
+    gx.sample(ram=1000)
+    control.tick()
+    control.select("off")
+    gx.now = 2
+    gx.sample(ram=0)
+    control.tick()
+    await control.flush()
+    assert not control.cleanup
+    assert control.select("manual")
+    await control.flush()
+    assert gx.writes == [("ram", 1000), ("ram", 0), ("ram", 0)]
+    assert not control.blocker

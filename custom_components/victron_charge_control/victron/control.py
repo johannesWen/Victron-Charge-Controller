@@ -439,6 +439,9 @@ class Control:
         ):
             return False
         else:
+            if self.mode == MODE_OFF:
+                # A cleanup echo does not confirm the next active request.
+                self.commands.cancel()
             self.mode = mode
             self._targets = targets
         self.tick()
