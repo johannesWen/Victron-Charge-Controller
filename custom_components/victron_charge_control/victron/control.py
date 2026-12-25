@@ -75,6 +75,7 @@ class Control:
         self._saved = state
         self._last_notice = None
         self.mode = MODE_OFF
+        self.stop_id = object()
         self.reason: str | None = None
         self.previous_mode: str | None = None
         self.conflict = False
@@ -171,6 +172,7 @@ class Control:
         self._failed_ram = 0
         self.warnings.clear()
         if reason:
+            self.stop_id = object()
             self.reason = reason
             self.previous_mode = self.mode
         self.mode = MODE_OFF

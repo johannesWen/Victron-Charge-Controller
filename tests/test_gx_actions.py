@@ -331,3 +331,34 @@ async def test_entry_rebind_cannot_transfer_cleanup_to_another_actuator(flow_has
         assert (await status(hass))["latched"]
     finally:
         assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_release_form_cannot_clear_a_later_stop_with_the_same_reason(flow_hass, gx):
+    hass, _ = flow_hass
+    entry = gx_entry(gx, binding={"settings": "0", "hub4": "0"})
+    await hass.config_entries.async_add(entry)
+    manager = hass.config_entries.options
+
+    async def trip_and_recover():
+        await set_mode(hass, "manual")
+        await eventually(lambda: entry.runtime_data.control.commands.latest.get("ram")
+                         and entry.runtime_data.control.commands.latest["ram"].state == "confirmed")
+        await gx.control(lost_soc=True)
+        await eventually(lambda: entry.runtime_data.control.latched)
+        await gx.control(lost_soc=False)
+        await eventually(lambda: not entry.runtime_data.control.blocker and not entry.runtime_data.control.cleanup)
+
+    try:
+        await trip_and_recover()
+        stale = await manager.async_init(entry.entry_id)
+        await manager.async_configure(stale["flow_id"], {"next_step_id": "gx_release"})
+        current = await manager.async_init(entry.entry_id)
+        await manager.async_configure(current["flow_id"], {"next_step_id": "gx_release"})
+        assert (await manager.async_configure(current["flow_id"], {}))["type"] == "create_entry"
+        await trip_and_recover()
+        result = await manager.async_configure(stale["flow_id"], {})
+        assert result["type"] == "abort" and result["reason"] == "stop_changed"
+        assert (await status(hass))["latched"]
+    finally:
+        assert await hass.config_entries.async_unload(entry.entry_id)

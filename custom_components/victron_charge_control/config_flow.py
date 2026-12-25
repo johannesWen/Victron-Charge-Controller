@@ -363,6 +363,7 @@ class GXOptionsFlow(OptionsFlow):
         runtime = getattr(self.config_entry, "runtime_data", None)
         if runtime and runtime.control.latched:
             self._stopped = runtime.control
+            self._stop_id = runtime.control.stop_id
             return await self.async_step_gx_safety()
         return await self.async_step_gx_watchdog()
 
@@ -373,16 +374,20 @@ class GXOptionsFlow(OptionsFlow):
 
     async def async_step_gx_release(self, user_input=None) -> ConfigFlowResult:
         """Only explicit confirmation in the options UI can clear the latch."""
-        runtime = getattr(self.config_entry, "runtime_data", None)
-        if not runtime or runtime.control is not self._stopped or not self._stopped.latched:
-            return self.async_abort(reason="stop_changed")
         control = self._stopped
         if user_input is not None:
             await control.flush()
-            if control.release():
-                await control.flush()
-                if not control.latched:
-                    return self.async_create_entry(title="", data=dict(self.config_entry.options))
+        runtime = getattr(self.config_entry, "runtime_data", None)
+        if (
+            not runtime or runtime.control is not control or not control.latched
+            or control.stop_id is not self._stop_id
+        ):
+            return self.async_abort(reason="stop_changed")
+        if user_input is not None and control.release():
+            await control.flush()
+            if control.latched or getattr(self.config_entry, "runtime_data", None) is not runtime:
+                return self.async_abort(reason="stop_changed")
+            return self.async_create_entry(title="", data=dict(self.config_entry.options))
         return self.async_show_form(
             step_id="gx_release",
             errors={"base": "release_blocked"} if user_input is not None else {},
