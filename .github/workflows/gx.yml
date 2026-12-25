@@ -1,0 +1,22 @@
+name: GX simulator
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "dev/gx/**"
+      - "!dev/gx/**/*.md"
+      - ".github/workflows/gx.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  protocol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run isolated GX protocol tests
+        working-directory: dev/gx
+        run: docker compose --profile test run --rm --build tests

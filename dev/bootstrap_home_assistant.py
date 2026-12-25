@@ -9,10 +9,11 @@ import sys
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 DOMAIN = "victron_charge_control"
 ENTRY_PATH = f"/api/config/config_entries/entry?domain={DOMAIN}"
+DEV_URL = "http://homeassistant:8123"
 CLIENT_ID = "http://localhost:8123/"
 ENTITIES = {
     "battery_soc_entity": "sensor.battery_soc",
@@ -28,9 +29,16 @@ ENTITIES = {
 }
 
 
+class NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class Client:
     def __init__(self, url: str) -> None:
-        self.url = url.rstrip("/")
+        if url.rstrip("/") != DEV_URL:
+            raise RuntimeError(f"Bootstrap requires the devcontainer simulator at {DEV_URL}")
+        self.opener = build_opener(ProxyHandler({}), NoRedirects())
         self.token = None
 
     def request(self, path: str, data=None, *, form=False):
@@ -43,7 +51,7 @@ class Client:
                 "application/x-www-form-urlencoded" if form else "application/json"
             )
             body = (urlencode(data) if form else json.dumps(data)).encode()
-        with urlopen(Request(self.url + path, body, headers), timeout=30) as response:
+        with self.opener.open(Request(DEV_URL + path, body, headers), timeout=30) as response:
             content = response.read()
             return json.loads(content) if content else None
 
@@ -189,6 +197,13 @@ def configure_solcast(client: Client) -> None:
 def bootstrap(client: Client, username: str, password: str) -> None:
     wait_for(lambda: client.request("/manifest.json"), "Home Assistant")
     try:
+        marker = client.request("/local/victron-simulator.json")
+    except (HTTPError, ValueError) as error:
+        raise RuntimeError("Cannot verify the devcontainer simulator marker") from error
+    if marker != {"simulator": "victron-v2"}:
+        raise RuntimeError("Unexpected devcontainer simulator marker")
+
+    try:
         steps = client.request("/api/onboarding")
     except HTTPError as error:
         if error.code != 404:
@@ -221,7 +236,7 @@ def bootstrap(client: Client, username: str, password: str) -> None:
 if __name__ == "__main__":
     try:
         bootstrap(
-            Client(os.environ.get("HA_DEV_URL", "http://homeassistant:8123")),
+            Client(os.environ.get("HA_DEV_URL", DEV_URL)),
             os.environ.get("HA_DEV_USERNAME", "dev"),
             os.environ.get("HA_DEV_PASSWORD", "victron-dev"),
         )
