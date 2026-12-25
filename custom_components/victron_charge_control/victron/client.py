@@ -21,6 +21,7 @@ from uuid import uuid4
 import paho.mqtt.client as mqtt
 from victron_mqtt import CannotConnectError, Hub
 
+from .metrics import RUNTIME_GUARD_PATHS, Reading, Reports, Status
 from .trust import AuthenticationError, TrustError, mqtt_context
 
 _SERIAL = "system/0/Serial"
@@ -47,9 +48,15 @@ class IdentityError(Exception):
 
 async def check_identity(data: Mapping[str, Any]) -> GXIdentity:
     """Check a candidate address once without starting the reconnect supervisor."""
+    identity, _ = await inspect_gx(data)
+    return identity
+
+
+async def inspect_gx(data: Mapping[str, Any]) -> tuple[GXIdentity, Reports]:
+    """Collect a full read-only preview and close both connections."""
     session = _Session(data, data.get("installation_id"))
     try:
-        return await session.start()
+        return await session.start(), session.reports
     finally:
         await session.stop()
 
@@ -61,13 +68,25 @@ class GXClient:
         self,
         data: Mapping[str, Any],
         *,
+        clock: Callable[[], float] = monotonic,
+        on_report: Callable[[str, Reading], None] | None = None,
         on_auth_failed: Callable[[], None] | None = None,
     ) -> None:
         self._data = data
+        self._clock = clock
+        self._known_guards = set(data.get("runtime_guards", ()))
+        self._on_report = on_report
         self._on_auth_failed = on_auth_failed
         self._expected = data.get("installation_id")
         self._session: _Session | None = None
         self._monitor: asyncio.Task | None = None
+
+    @property
+    def status(self) -> Status | None:
+        """Expose current capabilities of the confirmed service instances."""
+        if self._session and self._session.ready:
+            return self._session.reports.status(self._data.get("binding", {}))
+        return None
 
     @property
     def snapshot(self) -> Mapping[str, Any] | None:
@@ -88,8 +107,13 @@ class GXClient:
         return identity
 
     async def _open(self) -> GXIdentity:
-        self._session = _Session(self._data, self._expected)
-        return await self._session.start()
+        self._session = _Session(
+            self._data, self._expected, self._clock, self._known_guards.copy(), self._on_report
+        )
+        identity = await self._session.start()
+        self._known_guards = self._session.reports.known_guards
+        self._next_refresh = self._clock() + 5
+        return identity
 
     async def _supervise(self) -> None:
         delay = 1
@@ -97,6 +121,9 @@ class GXClient:
             # The public Hub API has a connection flag but no loss callback.
             # Test the flag on every snapshot access as well as between reads.
             while self._session.ready:
+                if self._clock() >= self._next_refresh:
+                    self._session.refresh()
+                    self._next_refresh = self._clock() + 5
                 await asyncio.sleep(0.1)
             await self._session.stop()
             await asyncio.sleep(delay)
@@ -126,7 +153,12 @@ class GXClient:
 class _Session:
     """One generation. Callbacks retain only their own generation's state."""
 
-    def __init__(self, data: Mapping[str, Any], expected: str | None) -> None:
+    def __init__(
+        self, data: Mapping[str, Any], expected: str | None,
+        clock=monotonic, known_guards: set[str] | None = None,
+        on_report: Callable[[str, Reading], None] | None = None,
+    ) -> None:
+        self._clock = clock
         self._data = data
         self._expected = expected
         self._reader = mqtt.Client(
@@ -138,6 +170,9 @@ class _Session:
         self._failure: Exception | None = None
         self._tree_mid = None
         self._full = asyncio.Event()
+        self.reports = Reports(clock, known_guards)
+        self._on_report = on_report
+        self._pending: list[tuple[str, Reading]] | None = []
         self.values: dict[str, Any] = {}
         self._hub: Hub | None = None
         self._ready = False
@@ -204,7 +239,7 @@ class _Session:
         reader.on_disconnect = lambda *_: loop.call_soon_threadsafe(self._fail, ConnectionError())
         reader.on_connect = connected
         reader.on_subscribe = subscribed
-        reader.on_message = lambda _, __, msg: loop.call_soon_threadsafe(self._receive, msg)
+        reader.on_message = lambda _, __, msg: loop.call_soon_threadsafe(self._receive, msg, self._clock())
         # Paho sets the TLS handshake timeout from keepalive. Cancelling a
         # thread await cannot cancel connect(), so join it before teardown.
         connecting = asyncio.create_task(
@@ -220,6 +255,10 @@ class _Session:
         if self._failure:
             raise self._failure
         installation = self.values[_SERIAL]
+        # Neither runtime guard is in the Hub topic catalogue. Ask after the
+        # reader SUBACK, before the Hub initiates the full publish.
+        for path in RUNTIME_GUARD_PATHS:
+            reader.publish(f"R/{installation}/{path}", b"")
 
         # Hub logs the username during construction and connect. Suppress
         # records containing our credentials only while it sets up auth.
@@ -260,7 +299,19 @@ class _Session:
         self._ready = True
         if not self.ready:
             raise ConnectionError
+        # Forward transitions in wire order only after validating this generation.
+        if self._on_report and self._pending:
+            for path, reading in self._pending:
+                if not self.ready:
+                    raise ConnectionError
+                self._on_report(path, reading)
+        self._pending = None
         return GXIdentity(installation, firmware)
+
+    def refresh(self) -> None:
+        """Get fresh receipt times for unchanged readings on the reader only."""
+        for path in self.reports.refresh_paths(self._data.get("binding", {})):
+            self._reader.publish(f"R/{self._expected}/{path}", b"")
 
     def _suback(self, mid: int) -> None:
         if mid == self._tree_mid:
@@ -274,7 +325,7 @@ class _Session:
         self._subscribed.set()
         self._full.set()
 
-    def _receive(self, message: mqtt.MQTTMessage) -> None:
+    def _receive(self, message: mqtt.MQTTMessage, received_at: float) -> None:
         if self._failure:
             return
         _, installation, path = message.topic.split("/", 2)
@@ -283,13 +334,16 @@ class _Session:
         if path == "full_publish_completed":
             self._full.set()
             return
+        error = None
         try:
             value = json.loads(message.payload)["value"]
         except (ValueError, KeyError, TypeError):
             self.values.pop(path, None)
             if path == _SERIAL:
                 self._fail(IdentityError())
-            return
+                return
+            value = None
+            error = "malformed" if message.payload else "removed"
         if path == _SERIAL:
             if not installation or value != installation or self._expected not in (None, value):
                 self._fail(IdentityError())
@@ -297,7 +351,14 @@ class _Session:
             if self._tree_mid is None:
                 self._expected = value
                 _, self._tree_mid = self._reader.subscribe(f"N/{installation}/#")
-        self.values[path] = value
+        if not error:
+            self.values[path] = value
+        reading = self.reports.record(path, value, received_at, error)
+        if reading and self._on_report:
+            if self._pending is not None:
+                self._pending.append((path, reading))
+            elif self.ready:
+                self._on_report(path, reading)
 
     async def stop(self) -> None:
         """Release both connections."""

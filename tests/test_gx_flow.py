@@ -13,16 +13,16 @@ from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
 
 from custom_components.victron_charge_control.const import DOMAIN
 from dev.gx.lab import fingerprint, simulator
-from dev.gx.tests.test_protocol import eventually, traffic
+from dev.gx.tests.test_protocol import connection, eventually, traffic
 
 from .test_config_flow import flow_hass as flow_hass  # noqa: PLC0414
 
 
 @pytest.fixture
-async def gx():
+async def gx(request):
     if not which("mosquitto") or not which("mosquitto_passwd"):
         pytest.skip("GX simulator requires Mosquitto")
-    async with simulator() as lab:
+    async with simulator(**getattr(request, "param", {})) as lab:
         yield lab
 
 
@@ -273,6 +273,7 @@ async def test_cached_ssdp_move_requires_trusted_certificate_and_installation(
         assert not listeners
 
 
+@pytest.mark.parametrize("gx", [{"reports": {"system/0/Control/ScheduledCharge": 0}}], indirect=True)
 async def test_live_ssdp_move_after_initial_cached_address_reload(flow_hass, gx):
     hass, _ = flow_hass
     hass.config.components.add("ssdp")
@@ -293,6 +294,7 @@ async def test_live_ssdp_move_after_initial_cached_address_reload(flow_hass, gx)
             listeners[0](current, ssdp.SsdpChange.UPDATE)
             await hass.async_block_till_done(wait_background_tasks=True)
             assert entry.data["host"] == "localhost"
+            assert entry.data["runtime_guards"] == ["system/0/Control/ScheduledCharge"]
             assert entry.state.value == "loaded"
             assert first.snapshot is None
             assert entry.runtime_data.snapshot is not None
@@ -399,3 +401,269 @@ async def test_revoked_anonymous_access_can_upgrade_to_tls(flow_hass, gx, reject
     assert entry.data["installation_id"] == "aabbccddeeff"
     assert len(received) == 1
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def gx_review(hass, gx):
+    manager = hass.config_entries.flow
+    info = discovery(gx, X_MqttTokenPairing="0", X_MqttOnLan="1")
+    form = await manager.async_init(DOMAIN, context={"source": "ssdp"}, data=info)
+    flow_id = form["flow_id"]
+    await manager.async_configure(flow_id, {"port": gx.port})
+    await manager.async_configure(flow_id, {})
+    return await manager.async_configure(
+        flow_id, {"username": gx.username, "password": gx.password}
+    )
+
+
+async def test_review_pins_unique_instances_and_explains_optional_capabilities(flow_hass, gx):
+    hass, _ = flow_hass
+    form = await gx_review(hass, gx)
+    summary = form["description_placeholders"]["capabilities"]
+    assert "Battery SOC 65 %" in summary
+    assert "Permanent AC power 50 W" in summary
+    assert "RAM AC grid inactive" in summary
+    assert "Maximum feed-in -1 W" in summary
+    assert "Discharge hold inactive" in summary
+    assert "DC PV feed-in 0" in summary
+    assert "Configured recovery minimum missing" in summary
+    assert "Active limit (diagnostic) missing" in summary
+    assert "Grid import missing" in summary
+    assert "Grid export missing" in summary
+    result = await hass.config_entries.flow.async_configure(form["flow_id"], {})
+    entry = result["result"]
+    try:
+        assert entry.data["binding"] == {
+            "settings": "0", "hub4": "0", "meter": "30",
+            "phase_count": "3", "grid_source": "phases", "recovery": False,
+        }
+        status = entry.runtime_data.status
+        assert not status.blockers
+        assert status.readings["battery_power"].value == 0
+        assert status.readings["ram"].state == "inactive"
+        assert status.readings["minimum_soc"].state == "missing"
+        assert not any(path.startswith("W/") for _, path in traffic(gx))
+    finally:
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_review_rechecks_blockers_before_saving(flow_hass, gx):
+    hass, _ = flow_hass
+    form = await gx_review(hass, gx)
+    await gx.control(lost_soc=True)
+    retry = await hass.config_entries.flow.async_configure(form["flow_id"], {})
+    assert retry["errors"] == {"base": "gx_missing"}
+    assert "Battery SOC missing" in retry["description_placeholders"]["blockers"]
+    assert not hass.config_entries.async_entries(DOMAIN)
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
+
+
+@pytest.mark.parametrize("gx", [{
+    "reports": {
+        "settings/7/Settings/CGwacs/BatteryLife/MinimumSocLimit": 15,
+        "system/0/Control/ActiveSocLimit": 30,
+        "settings/7/Settings/CGwacs/AcPowerSetPoint": -40,
+        "settings/7/Settings/CGwacs/MaxFeedInPower": 0,
+        "hub4/3/Overrides/Setpoint": None,
+        "grid/7/Ac/Power": -125,
+        "grid/7/Ac/Energy/Forward": 0,
+        "grid/7/Ac/L1/Energy/Reverse": 111,
+        "grid/30/Ac/Energy/Reverse": 222,
+    }
+}], indirect=True)
+async def test_multiple_candidates_require_independent_selection(flow_hass, gx):
+    hass, _ = flow_hass
+    form = await gx_review(hass, gx)
+    summary = form["description_placeholders"]["capabilities"]
+    assert "grid 30" in summary and "grid 7" in summary
+    manager = hass.config_entries.flow
+    choices = {"settings": "7", "hub4": "3", "meter": "7", "grid_source": "meter", "recovery": True}
+    for key in ("settings", "hub4", "meter"):
+        with pytest.raises(InvalidData):
+            await manager.async_configure(form["flow_id"], {k: v for k, v in choices.items() if k != key})
+    entry = (await manager.async_configure(form["flow_id"], choices))["result"]
+    try:
+        readings = entry.runtime_data.status.readings
+        assert readings["permanent"].value == -40
+        assert readings["feed_in"].value == 0
+        assert readings["hold"].state == "missing"
+        assert readings["minimum_soc"].value == 15
+        assert readings["active_limit"].value == 30
+        assert readings["import"].value == 0
+        assert readings["export"].state == "missing"
+        assert readings["meter_power"].value == -125
+    finally:
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_reauth_and_reload_cannot_change_lost_meter_or_topology(flow_hass, gx):
+    hass, _ = flow_hass
+    hass.states.async_set("sensor.grid_power", "888", {"unit_of_measurement": "W"})
+    binding = {"phase_count": "1", "grid_source": "meter", "meter": "7",
+               "settings": "7", "hub4": "0", "recovery": False}
+    entry = gx_entry(gx, binding=binding, password="revoked")
+    await hass.config_entries.async_add(entry)
+    await hass.async_block_till_done()
+    manager = hass.config_entries.flow
+    (progress,) = manager.async_progress_by_handler(DOMAIN)
+    flow_id = progress["flow_id"]
+    await manager.async_configure(flow_id, {})
+    review = await manager.async_configure(
+        flow_id, {"username": gx.username, "password": gx.password}
+    )
+    assert review["data_schema"]({}) == {}
+    preview = review["description_placeholders"]
+    assert "Selected grid power · meter 7 · missing" in preview["capabilities"]
+    assert "grid 7 (selected)** · Grid total missing, Grid import missing, Grid export missing" in preview["capabilities"]
+    assert "grid 30** · Grid total 300 W" in preview["capabilities"]
+    assert "Settings 7 (selected) · Unknown Hub4 mode" in preview["guards"]
+    assert "Settings 0" in preview["guards"]
+    await manager.async_configure(flow_id, {})
+    await hass.async_block_till_done()
+    try:
+        assert entry.data["binding"] == binding
+        assert entry.runtime_data.status.grid_power.value is None
+        await gx.control(mqtt_outage=True)
+        await eventually(lambda: entry.runtime_data.status is None)
+        await gx.control(mqtt_outage=False)
+        await eventually(lambda: entry.runtime_data.status is not None)
+        assert entry.runtime_data.status.grid_power.value is None
+        await hass.config_entries.async_reload(entry.entry_id)
+        assert entry.runtime_data.status.grid_power.value is None
+        form = await manager.async_init(
+            DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id}
+        )
+        flow_id = form["flow_id"]
+        form = await manager.async_configure(flow_id, {})
+        assert form["data_schema"]({}) == binding
+        assert "Selected grid power · meter 7 · missing" in form["description_placeholders"]["capabilities"]
+        await manager.async_configure(flow_id, {"settings": "0", "meter": "30", "phase_count": "3"})
+        await hass.async_block_till_done()
+        assert entry.runtime_data.status.grid_power.value == 300
+        assert entry.data["binding"]["phase_count"] == "3"
+    finally:
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize("gx", [{
+    "reports": {
+        "settings/0/Settings/CGwacs/Hub4Mode": 2,
+        "settings/0/Settings/CGwacs/BatteryLife/State": 11,
+        "settings/0/Settings/DynamicEss/Mode": 1,
+        "settings/0/Settings/CGwacs/BatteryLife/Schedule/Charge/4/Day": 0,
+        "system/0/Control/ScheduledCharge": 0,
+        "system/0/Ac/Grid/NumberOfPhases": 1,
+        "system/0/Ac/Grid/L1/Power": -39,
+        "grid/30/Ac/Energy/Reverse": -1,
+        "settings/0/Settings/CGwacs/OvervoltageFeedIn": 2,
+        "settings/0/Settings/CGwacs/MaxDischargePower": 500,
+    },
+    "omit": ["hub4/0/Overrides/MaxDischargePower", "system/0/Dc/Battery/Power"],
+}], indirect=True)
+async def test_conflicts_and_missing_optional_features_allow_monitoring(flow_hass, gx):
+    hass, _ = flow_hass
+    form = await gx_review(hass, gx)
+    preview = form["description_placeholders"]
+    assert "Optimized without BatteryLife" in preview["guards"]
+    assert "Dynamic ESS enabled" in preview["guards"]
+    assert "Charge slot 4 enabled" in preview["guards"]
+    assert "Charge slot 0 unknown" in preview["guards"]
+    assert "DC PV feed-in invalid" in preview["capabilities"]
+    assert "Battery power missing" in preview["capabilities"]
+    assert "Discharge hold missing" in preview["capabilities"]
+    assert "Grid export invalid" in preview["capabilities"]
+    assert preview["blockers"] == "None"
+    manager = hass.config_entries.flow
+    retry = await manager.async_configure(form["flow_id"], {"recovery": True})
+    assert retry["errors"] == {"recovery": "gx_minimum_missing"}
+    entry = (await manager.async_configure(form["flow_id"], {"recovery": False}))["result"]
+    try:
+        assert entry.runtime_data.status.grid_power.value == -39
+        assert not entry.runtime_data.status.guards.clear
+        assert not any(path.startswith("W/") for _, path in traffic(gx))
+    finally:
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize("gx", [{
+    "omit": ["system/0/Dc/Battery/Soc", "hub4/0/Overrides/Setpoint",
+             "settings/0/Settings/CGwacs/AcPowerSetPoint", "settings/0/Settings/CGwacs/MaxFeedInPower",
+             "system/0/Ac/Grid/L2/Power"],
+}], indirect=True)
+async def test_missing_targets_and_partial_phase_total_are_visible(flow_hass, gx):
+    hass, _ = flow_hass
+    form = await gx_review(hass, gx)
+    preview = form["description_placeholders"]
+    for role in ("Battery SOC", "RAM AC grid", "Permanent AC power", "Maximum feed-in"):
+        assert f"{role} missing" in preview["blockers"]
+    assert "Phase total unavailable" in preview["capabilities"]
+    retry = await hass.config_entries.flow.async_configure(form["flow_id"], {})
+    assert retry["errors"] == {"base": "gx_missing"}
+    assert not hass.config_entries.async_entries(DOMAIN)
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
+
+
+@pytest.mark.parametrize("gx", [{
+    "reports": {"grid/7/Ac/Power": -125}, "omit": ["grid/30/Ac/Power"],
+}], indirect=True)
+async def test_new_candidate_before_submit_requires_review(flow_hass, gx):
+    hass, _ = flow_hass
+    form = await gx_review(hass, gx)
+    assert form["data_schema"]({})["meter"] == "7"
+    await gx.control(grid=300)
+    retry = await hass.config_entries.flow.async_configure(form["flow_id"], {})
+    assert retry["errors"] == {"base": "gx_changed"}
+    assert "Choose a meter instance" in retry["description_placeholders"]["blockers"]
+    assert not hass.config_entries.async_entries(DOMAIN)
+
+
+@pytest.mark.parametrize("gx", [{"reports": {
+    "settings/0/Settings/CGwacs/Hub4Mode": 1,
+    "settings/0/Settings/CGwacs/BatteryLife/State": 8,
+    **{f"settings/0/Settings/CGwacs/BatteryLife/Schedule/Charge/{i}/Day": -1 for i in range(5)},
+}}], indirect=True)
+async def test_runtime_guard_discovered_after_setup_stays_required_across_reload(flow_hass, gx):
+    hass, _ = flow_hass
+    entry = gx_entry(gx, binding={"settings": "0", "hub4": "0"})
+    await hass.config_entries.async_add(entry)
+    first = entry.runtime_data
+    path = "system/0/DynamicEss/ChargeControlAcquired"
+    try:
+        assert first.status.guards.clear
+        async with connection(gx, "late-guard") as publisher:
+            publisher.publish(f"N/aabbccddeeff/{path}", '{"value":0}')
+            await eventually(lambda: first.status.readings["acquired"].value == 0)
+        assert first.status.guards.clear
+        await hass.config_entries.async_reload(entry.entry_id)
+        assert entry.runtime_data is not first
+        status = entry.runtime_data.status
+        assert not status.guards.clear
+        assert status.readings["acquired"].state == "unavailable"
+        assert status.readings["scheduled"].state == "missing"
+        assert entry.data["runtime_guards"] == [path]
+        assert not any(topic.startswith("W/") for _, topic in traffic(gx))
+    finally:
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize(("source", "field", "error", "correction"), [
+    ("meter", "meter", "gx_meter_missing", "30"),
+    ("phases", "phase_count", "gx_phase_missing", "3"),
+])
+async def test_review_redisplays_incomplete_grid_selection_until_corrected(
+    flow_hass, gx, source, field, error, correction
+):
+    hass, _ = flow_hass
+    form = await gx_review(hass, gx)
+    manager = hass.config_entries.flow
+    choices = form["data_schema"]({"grid_source": source, field: "none"})
+    retry = await manager.async_configure(form["flow_id"], choices)
+    assert retry["errors"] == {field: error}
+    assert not hass.config_entries.async_entries(DOMAIN)
+    assert retry["data_schema"]({}) == choices
+    entry = (await manager.async_configure(form["flow_id"], {field: correction}))["result"]
+    try:
+        assert entry.data["binding"] == {**choices, field: correction}
+        assert entry.runtime_data.status.grid_power.value == 300
+        assert not any(path.startswith("W/") for _, path in traffic(gx))
+    finally:
+        assert await hass.config_entries.async_unload(entry.entry_id)

@@ -17,8 +17,9 @@ from homeassistant.helpers import selector
 from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
 
 from ..const import DOMAIN
-from .client import IdentityError, UnsupportedFirmware, check_identity
+from .client import IdentityError, UnsupportedFirmware, inspect_gx
 from .discovery import discovered_host, valid_host
+from .metrics import ROLES, SERVICES, Reading, Reports
 from .trust import AuthenticationError, TrustError, pair, probe
 
 
@@ -33,6 +34,7 @@ class GXConfigFlow(ConfigFlow):
     _security: str = "pair"
     _expected: str | None = None
     _firmware: str
+    _reports: Reports
 
     async def async_step_ssdp(self, discovery_info: SsdpServiceInfo) -> ConfigFlowResult:
         """Treat SSDP as a hint only. MQTT must establish the actual identity."""
@@ -219,10 +221,10 @@ class GXConfigFlow(ConfigFlow):
             ),
         )
 
-    async def _validate(self) -> ConfigFlowResult:
+    async def _validate(self, binding=None) -> ConfigFlowResult:
         """Read the identity and release the validation session before review."""
         try:
-            identity = await check_identity(self._gx)
+            identity, reports = await inspect_gx(self._gx)
         except IdentityError:
             return await self._connection_error("wrong_installation")
         except UnsupportedFirmware:
@@ -236,22 +238,143 @@ class GXConfigFlow(ConfigFlow):
 
         self._gx["installation_id"] = identity.installation_id
         self._firmware = identity.firmware
-        return await self.async_step_review()
+        changed = binding is not None and self.source != "reauth" and any(
+            reports.instances(service) != self._reports.instances(service)
+            for service in SERVICES
+        )
+        reports.known_guards.update(self._saved.get("runtime_guards", ()))
+        if binding is not None:
+            reports.known_guards.update(self._reports.known_guards)
+        self._reports = reports
+        if changed:
+            return self._review(changed=True)
+        return self._review(binding)
+
+    def _review_fields(self, binding) -> tuple[vol.Schema, dict]:
+        saved = self._saved.get("binding", {})
+        if self.source == "reauth":
+            return vol.Schema({}), saved
+        fields = {}
+        defaults = {}
+        attempted = binding or {}
+
+        def add(key, options, default):
+            if key in saved and saved[key] not in options:
+                options.append(saved[key])
+            default = attempted.get(key, saved.get(key, default))
+            if default is not vol.UNDEFINED:
+                defaults[key] = default
+            config = selector.SelectSelectorConfig(options=options)
+            if key in ("grid_source", "phase_count"):
+                config["translation_key"] = key
+            fields[vol.Required(key, default=default)] = selector.SelectSelector(config)
+
+        for service, key in SERVICES.items():
+            instances = self._reports.instances(service)
+            default = instances[0] if len(instances) == 1 else vol.UNDEFINED
+            choices = instances + ["none"] if key == "meter" or not instances else instances
+            add(key, choices, default if instances else "none")
+        phases = self._reports.read("phases").value
+        add("phase_count", ["1", "3", "none"], str(int(phases)) if phases in (1, 3) else "none")
+        add("grid_source", ["phases", "meter", "none"], "phases" if phases in (1, 3) else "none")
+        recovery = attempted.get("recovery", saved.get("recovery", False))
+        fields[vol.Required("recovery", default=recovery)] = bool
+        return vol.Schema(fields), defaults
+
+    def _review_instances(self, service: str, selected: dict):
+        """Show the selected instance first, including during an outage."""
+        instances = self._reports.instances(service)
+        pinned = selected.get(SERVICES.get(service))
+        if pinned and pinned != "none":
+            yield pinned, f"{pinned} (selected)"
+        elif not instances:
+            yield "—", "—"
+        for instance in instances:
+            if instance != pinned:
+                yield instance, instance
+
+    def _summary(self, selected: dict, power: Reading) -> str:
+        source = selected.get("grid_source")
+        if source == "meter":
+            label = f"meter {selected.get('meter', 'unselected')}"
+        elif source == "phases":
+            label = {"1": "1 phase", "3": "3 phases"}.get(selected.get("phase_count"), "unconfirmed phases")
+        else:
+            label = None
+        display = f"{power.value:g} W" if power.value is not None else power.state
+        lines = [f"Selected grid power · {label} · {display}" if label else "No grid power selected"]
+        for service in ("system", *SERVICES):
+            for instance, title in self._review_instances(service, selected):
+                values = []
+                for key, role in ROLES.items():
+                    if role.service == service:
+                        reading = self._reports.read(key, instance)
+                        display = (f"{reading.value} {role.unit}".strip()
+                                   if reading.state == "valid" else reading.state)
+                        values.append(f"{role.label} {display}")
+                lines.append(f"**{service} {title}** · " + ", ".join(values))
+        total = self._reports.status({**selected, "grid_source": "phases"}).grid_power.value
+        lines.append("Phase total unavailable" if total is None else f"Phase total {total:g} W")
+        return "\n\n".join(lines)
+
+    def _review(self, binding=None, *, changed=False) -> ConfigFlowResult:
+        schema, selected = self._review_fields(binding)
+        status = self._reports.status(selected)
+        errors = {"base": "gx_changed"} if changed else {}
+        if binding is not None:
+            if self.source == "reauth":
+                return self._finish(binding)
+            if status.blockers:
+                errors["base"] = "gx_missing"
+            if binding["recovery"] and status.readings["minimum_soc"].value is None:
+                errors["recovery"] = "gx_minimum_missing"
+            if binding["grid_source"] == "meter" and binding["meter"] == "none":
+                errors["meter"] = "gx_meter_missing"
+            if binding["grid_source"] == "phases" and binding["phase_count"] == "none":
+                errors["phase_count"] = "gx_phase_missing"
+            if not errors:
+                return self._finish(binding)
+
+        blockers = [
+            f"Choose a {key} instance" for key in SERVICES.values() if key not in selected
+        ]
+        for key in status.blockers:
+            service = ROLES[key].service
+            if service == "system" or SERVICES[service] in selected:
+                blockers.append(f"{ROLES[key].label} {status.readings[key].state}")
+        guards = []
+        for instance, title in self._review_instances("settings", selected):
+            evidence = self._reports.status({"settings": instance}).guards
+            conflicts = ", ".join(evidence.conflicts) or "No conflicts detected"
+            guards.append(f"Settings {title} · {evidence.mode} · {conflicts}")
+        return self.async_show_form(
+            step_id="review",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={
+                "capabilities": self._summary(selected, status.grid_power),
+                "blockers": ", ".join(blockers) or "None",
+                "guards": "\n\n".join(guards),
+                "installation_id": self._gx["installation_id"],
+                "firmware": self._firmware,
+                "host": self._gx["host"],
+                "port": str(self._gx["port"]),
+            },
+        )
 
     async def async_step_review(self, user_input=None) -> ConfigFlowResult:
-        """Bind the reviewed GX without changing the HA controller identity."""
+        """Recheck the bound installation before committing a preview."""
         if user_input is None:
-            return self.async_show_form(
-                step_id="review",
-                data_schema=vol.Schema({}),
-                description_placeholders={
-                    "installation_id": self._gx["installation_id"],
-                    "firmware": self._firmware,
-                    "host": self._gx["host"],
-                    "port": str(self._gx["port"]),
-                },
-            )
+            return self._review()
+        return await self._validate(user_input)
 
+    def _finish(self, user_input) -> ConfigFlowResult:
+        """Bind the reviewed GX without changing the HA controller identity."""
+        self._gx["runtime_guards"] = sorted(self._reports.known_guards)
+        if self.source == "reauth":
+            self._gx["binding"] = self._saved.get("binding", {})
+        else:
+            self._gx["binding"] = user_input
         if self._entry:
             return self.async_update_reload_and_abort(self._entry, data=self._gx)
         self._abort_if_unique_id_configured()

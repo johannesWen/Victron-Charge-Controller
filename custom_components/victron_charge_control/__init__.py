@@ -28,6 +28,7 @@ from .websocket_api import async_register_commands
 from .victron import is_gx_entry
 from .victron.client import GXClient, IdentityError, UnsupportedFirmware
 from .victron.discovery import watch_addresses
+from .victron.metrics import RUNTIME_GUARD_PATHS, Reading
 from .victron.trust import AuthenticationError, TrustError
 from .writable_entities import writable_entity_conflicts
 
@@ -155,7 +156,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Victron Charge Control from a config entry."""
     if is_gx_entry(entry):
         await watch_addresses(hass, entry)
-        client = GXClient(entry.data, on_auth_failed=lambda: entry.async_start_reauth(hass))
+        installation_id = entry.data["installation_id"]
+
+        def remember_guard(path: str, _reading: Reading) -> None:
+            """Only path support survives reload, never a previous session's value."""
+            if path not in RUNTIME_GUARD_PATHS or entry.data.get("installation_id") != installation_id:
+                return
+            known = entry.data.get("runtime_guards", ())
+            if path not in known:
+                hass.config_entries.async_update_entry(
+                    entry, data={**entry.data, "runtime_guards": sorted((*known, path))}
+                )
+
+        client = GXClient(
+            entry.data, on_report=remember_guard, on_auth_failed=lambda: entry.async_start_reauth(hass)
+        )
         entry.async_on_unload(client.stop)
         try:
             await client.start()
