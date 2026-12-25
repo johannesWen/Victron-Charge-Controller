@@ -19,7 +19,12 @@ function setup({ mode = 'auto', charge = 'on', discharge = 'off', prefix = 'gara
   };
   const context = vm.createContext({
     ...forecast, live: value => value, normalizeView, html: template, svg: template, css: template, nothing: '',
-    LitElement: class { requestUpdate() {} dispatchEvent(event) { this.lastEvent = event; } },
+    LitElement: class {
+      connectedCallback() { this.isConnected = true; }
+      disconnectedCallback() { this.isConnected = false; }
+      requestUpdate() {}
+      dispatchEvent(event) { this.lastEvent = event; }
+    },
     CustomEvent: class { constructor(type, options) { this.type = type; Object.assign(this, options); } },
     document: { addEventListener() {}, removeEventListener() {} },
     window: { removeEventListener() {} }, setTimeout, clearTimeout,
@@ -55,6 +60,31 @@ function binding(node, name) {
 }
 const modes = templates => templates.filter(node => node.strings.join('').includes('class="mode-btn '));
 const switches = templates => templates.filter(node => node.strings.join('').includes('class="toggle-pair-item"'));
+
+async function connectGx(t, status) {
+  const fixture = setup();
+  const { card } = fixture;
+  card.hass = { ...card.hass, callWS: async message => {
+    if (message.type === 'victron_charge_control/gx_control_status') return status;
+    throw new Error('Unsupported request');
+  } };
+  card.connectedCallback();
+  t.after(() => card.disconnectedCallback());
+  await new Promise(setImmediate);
+  return fixture;
+}
+
+test('All four views show live GX connection and control next to existing card content', async t => {
+  const { card, calls } = await connectGx(t, { connected: true, mode: 'auto', latched: false, blocker: null });
+  for (const view of ['Overview', 'Plan', 'History', 'Settings']) {
+    card.setConfig({ ...card.config, view });
+    const output = card.render();
+    assert.ok(output.includes(`<span>${view}</span>`));
+    assert.match(output, /GX connected/);
+    assert.match(output, /Control active/);
+  }
+  assert.deepEqual(calls, []);
+});
 
 test('Overview distinguishes recovery charging from a regular charge slot', () => {
   const { card, states, prefix } = setup();
