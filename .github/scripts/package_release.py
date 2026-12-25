@@ -113,8 +113,41 @@ def require_non_empty_file(path: Path, description: str) -> None:
         raise ReleasePackageError(f"{description} is empty: {path}")
 
 
+def release_files(integration_dir: Path) -> dict[str, Path]:
+    """Only distribute committed sources, never local credentials or bytecode."""
+    root = integration_dir.parents[1]
+    names = subprocess.check_output(
+        ["git", "ls-tree", "-rz", "--name-only", "HEAD", "--", INTEGRATION_RELATIVE_PATH, "LICENSE"],
+        cwd=root, text=True,
+    )
+    required = (MANIFEST_FILENAME, CARD_RELATIVE_PATH.as_posix(), "__init__.py",
+                "NOTICE", "LICENSE-APACHE-2.0", "LICENSE")
+    files = {}
+    for source in names.split("\0"):
+        if not source:
+            continue
+        path = root / source
+        name = "LICENSE" if source == "LICENSE" else path.relative_to(integration_dir).as_posix()
+        if name == "build.json":
+            continue  # Generated for this tag, even if stale metadata was checked in.
+        if name not in required and name not in {"services.yaml", "strings.json"} and not re.fullmatch(
+            r"(?:victron/)?(?!\w*(?:simulator|emulator))\w+\.py"
+            r"|brand/[\w@-]+\.png|translations/[\w-]+\.json",
+            name,
+        ):
+            raise ReleasePackageError(f"Unexpected release file: {name}")
+        if path.is_symlink() or name in files:
+            raise ReleasePackageError(f"Invalid release source: {source}")
+        files[name] = path
+
+    for name in required:
+        if name not in files:
+            raise ReleasePackageError(f"Missing tracked file: {name}")
+    return files
+
+
 def create_release_archive(
-    integration_dir: Path, archive_path: Path, *, build: dict[str, str] | None = None,
+    integration_dir: Path, archive_path: Path, *, build: dict[str, str],
 ) -> None:
     """Create a ZIP whose root contains the integration files.
 
@@ -130,27 +163,22 @@ def create_release_archive(
     if not integration_dir.is_dir():
         raise ReleasePackageError(f"Integration directory not found: {integration_dir}")
 
-    files = sorted(path for path in integration_dir.rglob("*") if path.is_file())
-    if not files:
-        raise ReleasePackageError(f"Integration directory is empty: {integration_dir}")
+    files = release_files(integration_dir)
 
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     archive_path.unlink(missing_ok=True)
     with ZipFile(archive_path, mode="w", compression=ZIP_DEFLATED) as archive:
-        if build:
-            archive.writestr("build.json", json.dumps(build))
-        for source_path in files:
-            if source_path == integration_dir / "build.json":
-                continue  # Never reuse metadata left over from an older package.
-            archive.write(
-                source_path, source_path.relative_to(integration_dir).as_posix()
-            )
+        archive.writestr("build.json", json.dumps(build))
+        for name, path in files.items():
+            archive.write(path, name)
 
 
 def validate_release_archive(
     archive_path: Path,
     integration_dir: Path,
     manifest_version: str,
+    *,
+    build: dict[str, str],
 ) -> None:
     """Validate the contents and embedded version of a release ZIP.
 
@@ -158,37 +186,30 @@ def validate_release_archive(
         archive_path: Archive to inspect.
         integration_dir: Source integration directory used for comparison.
         manifest_version: Expected integration and frontend version.
+        build: Tag and checkout commit expected in the archive.
 
     Raises:
         ReleasePackageError: If required files, paths, contents, or versions
             are invalid.
     """
-    source_manifest_path = integration_dir / MANIFEST_FILENAME
-    source_card_path = integration_dir / Path(CARD_RELATIVE_PATH.as_posix())
-    source_manifest = source_manifest_path.read_bytes()
-    source_card = source_card_path.read_bytes()
-
+    files = release_files(integration_dir)
     try:
-        with ZipFile(archive_path, mode="r") as archive:
+        with ZipFile(archive_path) as archive:
             names = archive.namelist()
-            for name in names:
-                member_path = PurePosixPath(name)
-                if member_path.is_absolute() or ".." in member_path.parts:
-                    raise ReleasePackageError(f"Unsafe archive path: {name}")
-
-            required_names = (MANIFEST_FILENAME, CARD_RELATIVE_PATH.as_posix())
-            for required_name in required_names:
-                if names.count(required_name) != 1:
+            for name in (*files, "build.json"):
+                if names.count(name) != 1:
                     raise ReleasePackageError(
-                        f"Archive must contain {required_name!r} exactly once at its root"
+                        f"Archive must contain {name!r} exactly once at its root"
                     )
-
-            manifest_info = archive.getinfo(MANIFEST_FILENAME)
-            card_info = archive.getinfo(CARD_RELATIVE_PATH.as_posix())
-            if manifest_info.file_size == 0:
-                raise ReleasePackageError("Archived manifest is empty")
-            if card_info.file_size == 0:
-                raise ReleasePackageError("Archived Lovelace card is empty")
+                expected = (
+                    json.dumps(build).encode() if name == "build.json"
+                    else files[name].read_bytes()
+                )
+                if archive.read(name) != expected:
+                    raise ReleasePackageError(f"Archive does not match the source {name}")
+            unexpected = set(names) - files.keys() - {"build.json"}
+            if unexpected:
+                raise ReleasePackageError(f"Unexpected archive entries: {sorted(unexpected)}")
 
             archived_manifest = archive.read(MANIFEST_FILENAME)
             archived_card = archive.read(CARD_RELATIVE_PATH.as_posix())
@@ -200,15 +221,6 @@ def validate_release_archive(
         raise ReleasePackageError(
             f"Release archive is not a valid ZIP: {archive_path}"
         ) from error
-
-    if archived_manifest != source_manifest:
-        raise ReleasePackageError(
-            "Archived manifest does not match the source manifest"
-        )
-    if archived_card != source_card:
-        raise ReleasePackageError(
-            "Archived Lovelace card does not match the built card"
-        )
 
     archived_version = load_manifest_version_from_bytes(archived_manifest)
     if archived_version != manifest_version:
@@ -266,14 +278,29 @@ def package_release(repository_root: Path, archive_path: Path, tag: str) -> None
     manifest_version = load_manifest_version(manifest_path)
     validate_release_version(tag, manifest_version)
     require_non_empty_file(card_path, "Built Lovelace card")
+    for path, markers in (
+        (repository_root / "LICENSE", ("MIT License", "Copyright", "THE SOFTWARE IS PROVIDED")),
+        (integration_dir / "LICENSE-APACHE-2.0", ("Version 2.0, January 2004", "END OF TERMS AND CONDITIONS")),
+        (integration_dir / "NOTICE", ("tomer-w/ha-victron-mqtt/tree/763a71b", "Changes by Victron Charge Control")),
+    ):
+        require_non_empty_file(path, path.name)
+        content = path.read_text(encoding="utf-8")
+        if not all(marker in content for marker in markers):
+            raise ReleasePackageError(f"Incomplete release notice: {path.name}")
+
     try:
         commit = subprocess.check_output(
             ["git", "rev-parse", "--verify", "HEAD"], cwd=repository_root, text=True,
         ).strip()
+        subprocess.run(
+            ["git", "diff", "--quiet", commit, "--", INTEGRATION_RELATIVE_PATH, "LICENSE"],
+            cwd=repository_root, check=True,
+        )
     except subprocess.CalledProcessError as error:
-        raise ReleasePackageError("Cannot identify the release checkout") from error
-    create_release_archive(integration_dir, archive_path, build={"tag": tag, "commit": commit})
-    validate_release_archive(archive_path, integration_dir, manifest_version)
+        raise ReleasePackageError("Release checkout must match HEAD") from error
+    build = {"tag": tag, "commit": commit}
+    create_release_archive(integration_dir, archive_path, build=build)
+    validate_release_archive(archive_path, integration_dir, manifest_version, build=build)
 
 
 def parse_args() -> argparse.Namespace:
@@ -309,7 +336,7 @@ def main() -> int:
             archive_path=args.archive.resolve(),
             tag=args.tag,
         )
-    except (OSError, ReleasePackageError) as error:
+    except (OSError, ReleasePackageError, subprocess.CalledProcessError) as error:
         print(f"::error::{error}", file=sys.stderr)
         return 1
 
