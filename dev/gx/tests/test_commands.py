@@ -10,7 +10,9 @@ from victron.client import GXClient
 from victron.commands import Commands
 
 from dev.gx.lab import simulator
-from dev.gx.tests.test_protocol import RAM, WRITES, connection, drop, eventually, traffic, writer_id
+from dev.gx.tests.test_protocol import (
+    CGWACS, RAM, WRITES, connection, drop, eventually, traffic, writer_id,
+)
 from dev.gx.tests.test_session import GUARDS, reader_id, settings
 
 
@@ -29,7 +31,13 @@ async def bound(lab, clock=monotonic):
 
 
 async def test_only_allowed_metrics_write_and_confirm_against_bound_readings():
-    async with simulator(reports=GUARDS) as lab, bound(lab) as (client, commands):
+    reports = {
+        **GUARDS,
+        f"{CGWACS}/BatteryLife/MinimumSocLimit": 20,
+        f"{CGWACS}/MaxDischargePower": 500,
+        "hub4/2/Overrides/Setpoint": 70,
+    }
+    async with simulator(reports=reports) as lab, bound(lab) as (client, commands):
         roles = ["permanent", "ram", "feed_in", "hold", "dc_pv"]
         for role, (_, _, path, expected) in zip(roles, WRITES, strict=True):
             command = commands.send(role, expected)
@@ -40,7 +48,7 @@ async def test_only_allowed_metrics_write_and_confirm_against_bound_readings():
             commands.tick()
             assert command.state == "confirmed"
             assert command.observation.value == expected
-        for role in ("minimum_soc", "system_ess_max_discharge_power"):
+        for role in ("minimum_soc", "system_ess_min_soc_limit", "system_ess_max_inverter_power_limit"):
             assert commands.send(role, 0).state == "blocked"
         assert [(sender, path) for sender, path in traffic(lab) if path.startswith("W/")] == [
             (writer_id(lab), f"W/aabbccddeeff/{path}") for _, _, path, _ in WRITES
@@ -98,6 +106,13 @@ async def test_superseded_delayed_echo_cannot_confirm_new_request_or_cancelled_c
         await lab.control(write_mode="delay")
         first = commands.send("ram", 80)
         await eventually(lambda: (writer_id(lab), f"W/aabbccddeeff/{RAM}") in traffic(lab))
+        # Wait until the simulator has processed the delayed request before
+        # switching fault modes. The crossed read still reports inactive RAM.
+        assert client.request_read("ram")
+        await eventually(lambda: client.status.readings["ram"].received_at > first.sent_at)
+        assert client.status.readings["ram"].state == "inactive"
+        commands.tick()
+        assert first.state == "sent"
         await lab.control(write_mode="timeout")
         second = commands.send("ram", 80)
         assert second.sequence > first.sequence
@@ -117,6 +132,8 @@ async def test_loss_invalidates_a_pending_write_even_if_a_new_session_matches(ch
     async with simulator(reports=GUARDS) as lab, bound(lab) as (client, commands):
         await lab.control(write_mode="timeout")
         command = commands.send("permanent", 50)
+        commands.tick()
+        assert command.state == "sent"  # Matching snapshot precedes dispatch.
         await eventually(lambda: any(t.startswith("W/") for _, t in traffic(lab)))
         await drop(lab, channel(lab))
         await eventually(lambda: client.generation is None)
