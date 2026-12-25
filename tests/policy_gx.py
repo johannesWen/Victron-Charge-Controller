@@ -38,6 +38,7 @@ class PolicyGX(GX):
         self.hass = hass
         self.mock = isinstance(hass, MagicMock)
         self.on_report = on_report
+        self.battery_power_configured = False
         self.binding = data.get("binding", {"settings": "0", "hub4": "0"})
         self.sources = SOURCES.copy()
         for role, key in (
@@ -63,6 +64,8 @@ class PolicyGX(GX):
     def _record(self, role, state):
         value = state.state if state else None
         stamp = self.clock()
+        if role == "battery_power":
+            self.battery_power_configured = True
         if role == "battery_power" and state:
             unit = state.attributes.get("unit_of_measurement")
             if unit not in ("W", "kW"):
@@ -97,6 +100,10 @@ class PolicyGX(GX):
                 elif role == "battery_power":
                     self._record(role, None)
         return self.reports.status(self.binding)
+
+    @property
+    def channels(self):
+        return {"hub": bool(self.generation), "observer": bool(self.generation)}
 
     def request_read(self, role, *, since=None):
         if not self.mock and role not in self.defer:
@@ -144,7 +151,7 @@ class PolicyGX(GX):
         for role, name in self.sources.items():
             if state := self.hass.states.get(name):
                 reading = self._record(role, state)
-                if self.startup_peak is not None:
+                if self.startup_peak is not None or role == "battery_power":
                     self.on_report(ROLES[role].path.format("0"), reading)
 
         @callback

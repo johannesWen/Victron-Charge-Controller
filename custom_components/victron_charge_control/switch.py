@@ -146,12 +146,13 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
 
     def _grid_source(self) -> dict[str, Any]:
         entity = self.coordinator.grid_power_entity
+        power = self.coordinator.grid_power
         return {
-            "grid_source_entity": entity,
+            **({"grid_source_entity": entity} if entity else {}),
             "grid_source_type": "ha" if entity else "gx" if self.coordinator.grid_power_configured else None,
             "grid_source_configured": self.coordinator.grid_power_configured,
-            "grid_source_available": self.coordinator.grid_power is not None,
-            "grid_power_w": self.coordinator.grid_power,
+            "grid_source_available": power is not None,
+            "grid_power_w": power,
         }
 
     @property
@@ -164,20 +165,25 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
                 "limit_status": self.coordinator.grid_import_limit_status,
             }
         if self.entity_description.key == "battery_power_control_enabled":
+            power = self.coordinator.battery_power
             return {
-                "source_entity": None,
                 "source_type": "gx",
                 "source_configured": self.coordinator.battery_power_configured,
-                "source_available": self.coordinator.battery_power is not None,
-                "power_w": self.coordinator.battery_power,
+                "source_available": power is not None,
+                "power_w": power,
                 **self._grid_source(),
                 "feedback_source": self.coordinator.feedback_source,
                 "feedback_status": self.coordinator.battery_feedback_status,
             }
         if self.entity_description.key == "grid_consumer_enabled":
+            entity = self.coordinator.grid_consumer_entity
+            power = self.coordinator.grid_consumer_power
             return {
-                "source_entity": self.coordinator.grid_consumer_entity,
-                "power_w": self.coordinator.grid_consumer_power,
+                **({"source_entity": entity} if entity else {}),
+                "source_type": "ha" if entity else None,
+                "source_configured": bool(entity),
+                "source_available": power is not None,
+                "power_w": power,
                 "offset_w": self.coordinator.grid_consumer_offset,
             }
         return None
@@ -188,7 +194,7 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
             raise ServiceValidationError("Select a grid power source first")
         if (
             self.entity_description.key == "battery_power_control_enabled"
-            and not self.coordinator.battery_power_configured
+            and self.coordinator.gx_reading("battery_power").received_at is None
         ):
             raise ServiceValidationError("GX battery power is unavailable")
         if self.entity_description.key == "grid_consumer_enabled" and not self.available:

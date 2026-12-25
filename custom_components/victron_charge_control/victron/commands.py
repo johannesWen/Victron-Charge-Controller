@@ -40,6 +40,21 @@ class Command:
     def failed(self) -> bool:
         return self.state in ("timeout", "mismatch", "failed")
 
+    def evidence(self, now: float) -> dict:
+        """Freeze only operator-visible fields, with observation age at capture."""
+        return {
+            "requested": self.requested,
+            "value": self.value,
+            "state": self.state,
+            "reason": self.reason,
+            "reads": self.reads,
+            "observation": {
+                "value": self.observation.value,
+                "state": self.observation.state,
+                "age": now - self.observation.received_at,
+            } if self.observation else None,
+        }
+
     def fail(self, reason: str) -> None:
         self.state = "failed"
         self.reason = reason
