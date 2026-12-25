@@ -28,7 +28,7 @@ window.thresholdDragResults = (async () => {
             { date: '2035-01-02', hour: 12, price: 24, action: 'idle' }],
         } },
       };
-      card.hass = { states, config: { time_zone: 'UTC' }, callService: (...args) => { calls.push(args); return Promise.resolve(); } };
+      card.hass = { states, config: { time_zone: 'UTC' }, callService: async (domain, service, data) => { calls.push([domain, service, data]); } };
       document.body.append(card);
       try {
         await card.updateComplete;

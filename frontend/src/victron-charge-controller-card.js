@@ -2,6 +2,7 @@ import { LitElement, html, svg, css, nothing } from 'lit';
 import { live } from 'lit/directives/live.js';
 import { CARD_VERSION } from 'virtual:integration-version';
 import { normalizeView } from './view.mjs';
+import { WebSocketPoller } from './websocket-poller.mjs';
 import { ForecastPoller, buildForecastCharts, forecastAreas, forecastTime, normalizePlan } from './solar-forecast.mjs';
 
 // ────────────────────────────────────────────────────────────
@@ -24,6 +25,8 @@ const MODE_META = {
 };
 
 const ACTION_META = {
+  unavailable: { icon: 'mdi:help-circle-outline', label: 'Action unavailable' },
+  blocked:     { icon: 'mdi:cancel',              label: 'Action blocked' },
   idle:      { icon: 'mdi:pause-circle-outline', label: 'Idle' },
   charge:    { icon: 'mdi:battery-charging',     label: 'Charging' },
   pv_charge: { icon: 'mdi:solar-power-variant',  label: 'PV Charging' },
@@ -38,9 +41,76 @@ const RECOVERY_PAUSE_REASONS = new Map([
 ]);
 
 const FEED_IN_META = {
+  'Price unavailable': { icon: 'mdi:currency-eur-off', label: 'Price unavailable' },
+  unavailable: { icon: 'mdi:help-circle-outline', label: 'Feed-in unavailable' },
   default: { icon: 'mdi:transmission-tower',          label: 'Default' },
   reduced: { icon: 'mdi:transmission-tower-off',      label: 'Reduced' },
 };
+
+const GX_TARGETS = {
+  ram: 'RAM grid setpoint', permanent: 'Permanent AC power', feed_in: 'Maximum feed-in',
+  hold: 'Discharge hold', dc_pv: 'DC PV feed-in',
+};
+
+const GX_CAPABILITIES = {
+  ...GX_TARGETS,
+  soc: 'Battery SOC', grid_power: 'Measured grid power', battery_power: 'Measured battery power',
+  minimum_soc: 'Minimum SOC', active_limit: 'Active SOC limit',
+  phases: 'Phase count', L1: 'Phase L1', L2: 'Phase L2', L3: 'Phase L3',
+  meter_power: 'Grid meter', import: 'Import counter', export: 'Export counter',
+  hub_mode: 'Hub4 mode', battery_life: 'BatteryLife', dess_mode: 'Dynamic ESS mode',
+  dess_active: 'Dynamic ESS active', acquired: 'Charge control', scheduled: 'Scheduled charge',
+};
+
+const gxAge = seconds => Number.isFinite(seconds) ? `${Math.max(0, Math.floor(seconds))} s` : null;
+const gxState = state => ['invalid', 'inactive', 'removed', 'missing', 'stale', 'malformed'].includes(state)
+  ? state : 'unavailable';
+
+const GX_COMMAND_STATES = ['pending', 'sent', 'confirmed', 'mismatch', 'timeout', 'failed', 'blocked'];
+
+// Only display controller-defined messages, never arbitrary diagnostics or exception text.
+const GX_MESSAGES = new Set([
+  'Uncertain GX control storage', 'Incomplete GX configuration', 'GX disconnected', 'GX connection lost',
+  'Waiting for schedule and release evidence', 'Waiting for permanent Idle', 'RAM target unavailable',
+  'Waiting for a fresh RAM ownership check', 'Waiting for the competing RAM override to become inactive',
+  'Unexpected RAM setpoint confirmed by reread', 'RAM setpoint ownership uncertain',
+  'Two consecutive RAM verification failures', 'Discharge override unavailable or already owned',
+  'Cannot verify ownership for discharge release', 'GX setting unavailable', 'Idle target unavailable',
+  'Unsupported setting', 'Unsupported target, range or device step', 'GX authority unavailable',
+  'GX target unavailable', 'Lost GX session', 'Lost GX session or target', 'GX read failed', 'GX write failed',
+  'Verification mismatch', 'Verification timeout', 'Verification failed', 'Verification blocked',
+  'External control', 'Unknown Hub4 mode', 'Keep batteries charged', 'Unknown BatteryLife state',
+  'Dynamic ESS enabled', 'Unknown Dynamic ESS mode', 'Dynamic ESS active', 'Dynamic ESS active unknown',
+  'Dynamic ESS acquired control', 'Dynamic ESS acquired control unknown', 'Scheduled charge active',
+  'Scheduled charge active unknown',
+]);
+
+function gxFirstModeBlocked(status) {
+  return !!(status.requires_manual_activation || status.resume_mode) && status.required_unavailable?.length > 0;
+}
+
+function gxUnavailable(keys) {
+  const labels = keys.filter(key => Object.hasOwn(GX_CAPABILITIES, key)).map(key => GX_CAPABILITIES[key]);
+  return labels.length ? `Unavailable GX readings — ${labels.join(', ')}` : 'GX readings unavailable';
+}
+
+function gxMessage(message) {
+  if (GX_MESSAGES.has(message)) return message;
+  if (typeof message !== 'string') return 'Details unavailable';
+  if (message.startsWith('Unavailable GX readings: ')) {
+    return gxUnavailable(message.slice('Unavailable GX readings: '.length).split(', '));
+  }
+  return message.split(', ').every(part => GX_MESSAGES.has(part) || /^Charge slot [0-4] (enabled|unknown)$/.test(part))
+    ? message : 'Details unavailable';
+}
+
+function gxTarget(key, value) {
+  if (!Number.isFinite(value)) return '—';
+  if (key === 'dc_pv') return value === 1 ? 'On' : 'Off';
+  if (key === 'feed_in' && value === -1) return 'Unlimited';
+  if (key === 'hold' && value === -1) return 'Released';
+  return `${value} W`;
+}
 
 const HELP_TEXT = {
   overview: [
@@ -166,7 +236,11 @@ const SETTINGS_HELP = {
     'Enter a number such as 25 for a fixed rate, 0 for a free rate, or clear the field to use the market price for that direction.',
   ],
   control_mode: [
-    { heading: 'Off', items: ['Uses Idle Setpoint as the grid power target. It does not turn off your Victron system or stop battery use controlled by Victron.', 'Example: with Idle Setpoint at 0 W, the controller asks for no net grid import or export. This is a target, not a guarantee.'] },
+    { heading: 'Off', items: [
+      'Stops refreshing active GX targets. Monitoring and planning continue. Victron can still use the battery.',
+      'Example: after a safety stop, resolve the fault and wait for cleanup. An administrator can then choose Clear stop to Off. Select a mode separately to restart control.',
+      'After migration, an administrator can resume the previous mode once. Resume previous Auto keeps the saved plan, including edits or an empty schedule. Selecting Auto instead rebuilds the plan. Force modes require confirmation to resume.',
+    ] },
     { heading: 'Auto', items: ['Chooses charging and discharging times from the available electricity prices. Absolute mode uses fixed price limits; Relative mode uses price differences. Both use Charge and Discharge Durations.', 'Example: set Charge Price Threshold to 10 ct/kWh and Charge Duration to 2 h. Auto chooses up to 2 hours of the cheapest available times at 10 ct/kWh or less.', 'Blocked hours are skipped. Your fixed plan or changes in the Plan card can replace the automatic choices. Charge Allowed, Discharge Allowed and battery level limits still apply.'] },
     { heading: 'Manual', items: ['Uses the times you choose in the Plan card and any active fixed plan. It does not choose times by price. Outside those times, it uses Idle Setpoint.', 'Example: choose Charge from 01:00 to 02:00 in the Plan card. Manual follows that choice if charging is allowed and the battery is below its limit.', 'Recalculation Hours clear your manual Charge and Discharge times and apply the active fixed plan again. Battery level limits and permission switches still apply.'] },
     { heading: 'Force Charge', items: ['Requests charging now at Charge Power, even with Charge Allowed off.', 'Example: use this when you want to charge before a trip, even if the current hour is blocked for automatic charging.', 'Max SOC, SOC Hysteresis and grid power limits still apply. Force Charge stays selected until you change the mode or the safety watchdog switches to Off because required battery SOC or grid setpoint data is missing or invalid.'] },
@@ -191,7 +265,7 @@ const SETTINGS_HELP = {
   grid_consumer: [
     'Adds power for a measured load, such as an EV charger, to the grid power target. Spare solar power is used first; only the part not covered by solar is added.',
     'Example: your EV uses 3000 W and there is 2000 W of spare solar power. The controller adds 1000 W to the grid target. Without spare solar, it adds all 3000 W. A 3000 W charge target would then become 6000 W, or 5000 W if Max Grid Setpoint is 5000 W.',
-    'It works in Auto, Manual, Force Charge and Force Discharge, including times when the action is Idle or PV Charge. Off uses Idle Setpoint without this extra power. Grid and reduced feed-in limits still apply. Active Battery Power Control already accounts for this load, so the extra power is not added twice.',
+    'It works in Auto, Manual, Force Charge and Force Discharge, including times when the action is Idle or PV Charge. Off stops requesting this extra power. Grid and reduced feed-in limits still apply. Active Battery Power Control already accounts for this load, so the extra power is not added twice.',
     'This does not guarantee that the load uses only grid or solar power. The battery can still discharge. For example, a −2000 W discharge target plus a 3000 W load gives a +1000 W grid target before limits.',
     'Choose Grid consumer power sensor in Settings → Devices & services → Victron Charge Control → Configure. It must measure a load already included in the consumption measured by your Victron system, in W or kW. For several loads, use one sensor that adds their power together. The switch starts off and keeps your choice after a restart.',
     'After the first change, the controller waits 5 seconds and then uses the latest readings. More changes do not restart that wait. This also applies when enabling the switch, restarting or recovering from missing data. Very small target changes can still be ignored by the normal power-change limit.',
@@ -200,8 +274,8 @@ const SETTINGS_HELP = {
   battery_power_control: [
     'Uses the measured battery power to adjust the grid target. Charge Power becomes the power you want going into the battery. Discharge Power becomes the power you want coming out of it. It also works in Force modes.',
     'Example: Charge Power is 3000 W, the grid target is 3000 W, but only 2000 W reaches the battery. The controller asks for 1000 W more from the grid, making the new target 4000 W. Grid and device limits can reduce that request.',
-    'Choose Battery power sensor during integration setup, Configure or Reconfigure. It must report W or kW: positive when charging and negative when discharging. 1000 W is 1 kW. The switch starts off and keeps your choice after a restart.',
-    'Select a Grid power sensor measuring net power across all controlled phases to use paired feedback in Force Charge and full Force Discharge. With Measured Grid Import Limit on, scheduled charging and SOC recovery also use paired feedback. Import is positive and export is negative. With this meter the grid target is measured grid power plus desired battery power minus measured battery power. The grid and battery report timestamps must be at most 12 seconds apart.',
+    'The controller reads battery power directly from the GX in watts, positive when charging and negative when discharging. You can rename or disable the Home Assistant sensor without affecting feedback. The switch starts off and keeps your choice after a restart.',
+    'Select GX grid power or an external meter measuring net power across all controlled phases to use paired feedback in Force Charge and full Force Discharge. With Measured Grid Import Limit on, scheduled charging and SOC recovery also use paired feedback. Import is positive and export is negative. With this meter the grid target is measured grid power plus desired battery power minus measured battery power. The grid and battery report timestamps must be at most 12 seconds apart.',
     'Household loads and solar power are already included in the measured result. While this control is active, it replaces the separate solar surplus and Grid Consumer adjustments. PV Charge, solar-only discharge near Min SOC, Idle and Off keep their usual behavior.',
     'Battery feedback starts when settled readings are ready. It uses each new reading once and waits 5 seconds after changing the grid target before adjusting again. If a reading is invalid, unavailable or older than 120 seconds, battery feedback falls back. With Measured Grid Import Limit on, the grid meter continues to limit charging while battery feedback is unavailable. Grid charging pauses if the meter is unavailable.',
     'Use a sensor that updates promptly. A sensor that repeatedly sends an old measurement can look fresh. Delayed readings can make the requested power rise and fall repeatedly. You can turn the switch off during a sensor outage. Battery level limits, grid limits and reduced feed-in limits still apply; the battery may not reach the requested power.',
@@ -217,11 +291,11 @@ const SETTINGS_HELP = {
     'Export during PV Charge and battery use controlled separately by Victron operate independently of this switch.',
   ],
   disable_discharge: [
-    'Stops battery discharge through the linked Maximum discharge power setting during regular Charge periods and Force Charge. The controller writes a limit of 0 W every 5 seconds. PV Charge is not included.',
+    'Uses the GX maximum discharge power override to stop battery discharge during regular Charge periods and Force Charge. The controller writes a limit of 0 W every 5 seconds. PV Charge is not included.',
     'Example: 01:00–02:00 is a Charge period. The 0 W discharge limit stays in place for that period even if the battery reaches Max SOC, Charge Power is 0 W or Charge Allowed is off.',
-    'When the charging period ends, you turn this switch off, you choose Off mode, or the watchdog safety check stops control, the controller releases the limit by writing −1 W, meaning unlimited. It does not put back the previous limit.',
-    'First select a writable Maximum discharge power number, in W, in the integration configuration. This switch starts off and keeps your choice after a restart. It cannot be enabled without that setting, but you can turn it off if the external device becomes unavailable.',
-    'Failed writes are logged and retried while the other controls continue. An unfinished release is remembered after a restart or configuration change. A normal shutdown tries to release the limit. A crash or outage can leave the 0 W limit on the device until communication returns and the release succeeds.',
+    'When the charging period ends, you turn this switch off, you choose Off mode, or the watchdog safety check stops control, the controller requests release by writing −1 W, meaning unlimited, when it can safely do so. It does not put back the previous limit.',
+    'This switch starts off and keeps your choice after a restart. The GX must support the temporary override. You can turn the switch off during an outage.',
+    'Failed writes are logged and retried when safe. If another controller may be active, check Home Assistant Repairs. An unfinished release is remembered after a restart or configuration change. A normal shutdown tries to release the limit. A crash or outage can leave the 0 W limit on the device until communication returns and the release succeeds.',
   ],
   charge_power: [
     'Sets the grid import target during Charge, in watts. With Battery Power Control active, it sets the desired battery charging power instead. 1000 W is 1 kW.',
@@ -258,26 +332,26 @@ const SETTINGS_HELP = {
     'With a buffer of 0, discharge stops at or below Min SOC and can run fully above it. Charging stops at Max SOC and can restart below Max SOC. These SOC rules apply to both scheduled and forced actions.',
   ],
   idle_setpoint: [
-    'Sets the grid power target when the controller is Idle: for example, outside planned times, at a battery level limit, or in Off mode. Positive watts mean grid import; negative watts mean export. Zero aims for no net grid flow.',
+    'Sets the permanent GX fallback and the target when an active mode is Idle, for example outside planned times or at a battery level limit. Positive watts mean grid import and negative watts mean export. Zero aims for no net grid flow.',
     'Example: 100 W asks to import 100 W from the grid while Idle. A value of −100 W asks to export 100 W. This does not disconnect the battery.',
-    'In active modes, Grid Consumer can add power for a load, and Min / Max Grid Setpoint limit the result. Off uses Idle Setpoint directly. It is also the target used at 100% PV Charging Battery Share, so changing it affects PV Charge.',
+    'In active modes, Grid Consumer can add power for a load, and Min / Max Grid Setpoint limit the result. It is also the target used at 100% PV Charging Battery Share, so changing it affects PV Charge.',
   ],
   min_grid_setpoint: [
     'Sets the lowest grid power target during active control. A negative number allows export. A more negative number allows more export.',
     'Example: −3000 W allows a target of up to 3000 W of export. A request for −4000 W is limited to −3000 W. Setting 0 W prevents this controller from requesting a negative grid target.',
-    'Reduced Max Feed-in can further limit export during reduced feed-in. Off uses Idle Setpoint directly. This is a limit on the requested target, not a guarantee of the power measured at the grid.',
+    'Reduced Max Feed-in can further limit export during reduced feed-in. This is a limit on the requested target, not a guarantee of the power measured at the grid.',
   ],
   max_grid_setpoint: [
     'Sets the highest grid power target during active control. A positive number allows import. This limit also applies during Idle and PV Charge in active modes.',
     'Example: Charge Power requests 5000 W, but Max Grid Setpoint is 3000 W. The grid target is limited to 3000 W, even if Grid Consumer asks for more.',
-    'The controller keeps active targets between Min and Max Grid Setpoint. Off uses Idle Setpoint directly. Actual grid power also depends on the Victron system, solar power and household loads.',
+    'The controller keeps active targets between Min and Max Grid Setpoint. Actual grid power also depends on the Victron system, solar power and household loads.',
   ],
   measured_grid_import_limit: [
     'The controller reads your grid meter. When your home uses more power, the controller can slow down or pause battery charging.',
-    'Choose a Grid power sensor in the integration settings. Set Max Grid Setpoint to the most power you want to take from the grid, then turn on this switch.',
+    'Choose a GX meter, the GX phase readings or an external Home Assistant sensor as the grid power source. Use Reconfigure to change this selection. Set Max Grid Setpoint to the most power you want to take from the grid, then turn on this switch.',
     'For example, if the limit is 5000 W and your home uses 4000 W from the grid, that leaves up to 1000 W for the battery.',
     'This works during scheduled charging, Force Charge and SOC recovery (when the battery level is too low).',
-    'Grid charging pauses if the meter reading is missing, invalid or more than 2 minutes old.',
+    'Grid charging pauses if the reading is missing, invalid or more than 2 minutes old. When using GX phase readings, every selected phase must report.',
     'Your home can still draw more than the limit if appliances use more power or the inverter needs time to respond.',
   ],
   cheapest_hours_auto_charge: [
@@ -301,15 +375,15 @@ const SETTINGS_HELP = {
     'Changing it in Auto rebuilds the schedule. This threshold applies when Auto chooses discharge periods by price. Scheduled discharge requires Discharge Allowed, and battery level limits apply in all modes.',
   ],
   grid_feed_in_control: [
-    'Changes the linked Victron export limit based on the current EPEX export price. Below Price Threshold it uses Reduced Max Feed-in. At the threshold or above, it uses Default Max Feed-in.',
+    'Changes the GX export limit based on the effective export price. Below Price Threshold it uses Reduced Max Feed-in. At the threshold or above, it uses Default Max Feed-in.',
     'Example: set Price Threshold to 0 ct/kWh, Default Max Feed-in to 5000 W and Reduced Max Feed-in to 0 W. A price of −1 uses the 0 W limit. A price of exactly 0 uses the 5000 W limit.',
-    'During reduced feed-in, this also limits the controller’s Discharge and PV Charge export targets, and export requested by active Battery Power Control. If you turn Feed-in Control off after a reduced limit was applied, the configured default limit is restored when the linked setting is available.',
-    'You need a writable maximum feed-in setting and current price data. If the price is unavailable, the controller does not send a new feed-in limit. A limit is not a request to export that amount.',
+    'During reduced feed-in, this also limits the controller’s Discharge and PV Charge export targets, and export requested by active Battery Power Control. Turning this switch off stops price-based adjustments. Check the observed limit on the GX.',
+    'Price unavailable means the controller keeps the last confirmed export limit. If the safe limit is unknown, the controller withholds affected export requests.',
   ],
   control_dc_coupled_feed_in: [
-    'Controls the linked Victron switch that allows DC-connected solar power to feed into the grid. It turns that switch on at normal prices and off during reduced feed-in.',
+    'Controls the GX setting that allows DC-connected solar power to feed into the grid. It turns that switch on at normal prices and off during reduced feed-in.',
     'Example: with Price Threshold at 0 ct/kWh, a price of −1 turns the linked switch off. A price of 0 or more turns it on.',
-    'Feed-in Control must be on, the linked switch must be configured and available, and the control mode must not be Off. Turning this option off stops changing the linked switch; it does not put the switch back to its previous state.',
+    'This requires Feed-in Control, an active mode and GX support. Price unavailable leaves the last confirmed setting in place. Turning this option off stops further changes.',
   ],
   grid_feed_in_price_threshold: [
     'Sets the export price at which Feed-in Control changes between the normal and reduced export limits. Prices below this value use Reduced Max Feed-in. Prices equal to or above it use Default Max Feed-in.',
@@ -454,6 +528,14 @@ class VictronChargeControllerCard extends LitElement {
     this._priceFormulaDrafts = {};
     this._warnedMissingFixedPlans = false;
     this._planChartMode = 'price';
+    this._gxStatus = null;
+    this._gxPoller = new WebSocketPoller(
+      () => this._callWS({ type: 'victron_charge_control/gx_control_status' }),
+      status => {
+        this._gxStatus = typeof status?.connected === 'boolean' ? status : null;
+        this.requestUpdate();
+      }, 5000, { expirePending: true },
+    );
     this._solarForecast = { usable: false, reason: 'Loading PV forecast' };
     this._forecastPoller = new ForecastPoller(message => this._callWS(message), state => {
       this._solarForecast = state;
@@ -461,7 +543,7 @@ class VictronChargeControllerCard extends LitElement {
       this.requestUpdate();
     });
     this._onForecastVisibilityBound = () => {
-      this._syncSolarForecast();
+      this._syncPolling();
       this._syncPlanTimers();
       if (!document.hidden) this.requestUpdate();
     };
@@ -472,6 +554,7 @@ class VictronChargeControllerCard extends LitElement {
   set hass(value) {
     const previousSnapshot = this._integrationSnapshot;
     const previousContext = this._hassContext;
+    if (this._hass?.connection !== value?.connection || value?.connected === false) this._gxStatus = null;
     this._hass = value;
     const snapshot = this._getIntegrationSnapshot();
     const context = [value?.connection, value?.connection?.connected, value?.connected,
@@ -509,21 +592,26 @@ class VictronChargeControllerCard extends LitElement {
   connectedCallback() {
     super.connectedCallback();
     document.addEventListener('visibilitychange', this._onForecastVisibilityBound);
-    this._syncSolarForecast();
+    this._syncPolling();
     this._syncPlanTimers();
     this.requestUpdate();
   }
 
   updated() {
-    this._syncSolarForecast();
+    this._syncPolling();
     this._syncPlanTimers();
     if (this.isConnected === false) this._chartPeriods = {};
     if (this._pickerBar && (this.config?.view !== 'plan' || this._planPage !== 'auto')) this._closePicker();
   }
 
-  _syncSolarForecast() {
-    const active = this.isConnected && !document.hidden && this.config?.view === 'plan' && this._planPage === 'auto' && !!this.hass;
+  _syncPolling() {
+    const visible = this.isConnected && !document.hidden && !!this.hass;
+    const active = visible && this.config?.view === 'plan' && this._planPage === 'auto';
     this._forecastPoller.setActive(active, this.hass?.connection);
+    const connection = this.hass?.connection;
+    const canRead = visible && this.hass.connected !== false && !!(this.hass.callWS || connection?.sendMessagePromise);
+    if (!canRead || connection !== this._gxPoller.connection) this._gxStatus = null;
+    this._gxPoller.setActive(canRead, connection);
   }
 
   _syncPlanTimers() {
@@ -553,6 +641,8 @@ class VictronChargeControllerCard extends LitElement {
   disconnectedCallback() {
     super.disconnectedCallback();
     this._forecastPoller.stop();
+    this._gxPoller.stop();
+    this._gxStatus = null;
     clearTimeout(this._planRefreshTimer);
     this._planRefreshTimer = null;
     clearTimeout(this._pendingExpiryTimer);
@@ -687,7 +777,7 @@ class VictronChargeControllerCard extends LitElement {
       await this._callService('text', 'set_value', {
         entity_id: this._eid('text', key),
         value: DECIMAL_COMMA.test(value) ? value.replace(',', '.') : value,
-      });
+      }, undefined, 'Could not save the price formula. Check the expression and try again.');
     }
     // A later edit may have started while the service call was pending.
     if (this._priceFormulaDrafts[key] === draft) {
@@ -712,19 +802,16 @@ class VictronChargeControllerCard extends LitElement {
       </label>`;
   }
 
-  _callService(domain, service, data, onFail) {
+  _callService(domain, service, data, onFail, message = `${domain}.${service}`) {
     let result;
     try {
-      result = this.hass.callService(domain, service, data);
+      // Suppress the raw HA error notification. The card shows a safe message below.
+      result = this.hass.callService(domain, service, data, undefined, false);
     } catch (err) {
       result = Promise.reject(err);
     }
-    return Promise.resolve(result).then(() => true).catch(err => {
-      console.error(
-        `[victron-charge-controller-card] service ${domain}.${service} failed:`,
-        err,
-      );
-      this._lastServiceError = { message: String(err?.message || err), ts: Date.now() };
+    return Promise.resolve(result).then(() => true).catch(() => {
+      this._lastServiceError = { message, ts: Date.now() };
       if (onFail) onFail();
       this.requestUpdate();
       return false;
@@ -755,12 +842,66 @@ class VictronChargeControllerCard extends LitElement {
     });
   }
 
+  _gxReady() {
+    const status = this._gxStatus;
+    return !this._modePending && status?.connected === true && !status.migration_pending && !status.blocker
+      && !status.cleanup?.length && !status.conflicts?.length;
+  }
+
+  _canSelectMode(mode) {
+    return CONTROL_MODES.includes(this._val('select', 'control_mode')) && CONTROL_MODES.includes(mode)
+      && (mode === 'off' || (this._gxReady() && this._gxStatus.latched === false && !gxFirstModeBlocked(this._gxStatus)));
+  }
+
+  _confirmPreviousForce(mode) {
+    return !mode.startsWith('force_') || window.confirm(
+      `Resume ${MODE_META[mode].label}? This can start immediately, even outside the plan.`,
+    );
+  }
+
   _selectMode(mode) {
-    if (!CONTROL_MODES.includes(this._val('select', 'control_mode')) || !CONTROL_MODES.includes(mode)) return;
-    this._callService('select', 'select_option', {
+    if (!this._canSelectMode(mode)) return;
+    if (mode === this._gxStatus?.resume_mode && !this._confirmPreviousForce(mode)) return;
+    return this._runModeAction('select', 'select_option', {
       entity_id: this._eid('select', 'control_mode'),
       option: mode,
     });
+  }
+
+  _canReleaseGxStop(stopId) {
+    return this.hass.user?.is_admin && this._gxReady() && this._gxStatus.mode === 'off'
+      && this._gxStatus.latched && !!stopId && this._gxStatus.stop_id === stopId;
+  }
+
+  _releaseGxStop(stopId) {
+    if (!this._canReleaseGxStop(stopId)) return;
+    return this._runModeAction('victron_charge_control', 'release_gx_stop', { stop_id: stopId });
+  }
+
+  _canResumeGxMode(mode) {
+    return this.hass.user?.is_admin && this._gxReady() && this._gxStatus.mode === 'off'
+      && this._gxStatus.latched === false && !gxFirstModeBlocked(this._gxStatus)
+      && this._gxStatus.resume_mode === mode;
+  }
+
+  _resumeGxMode(mode) {
+    if (!this._canResumeGxMode(mode) || !this._confirmPreviousForce(mode)) return;
+    const data = { mode };
+    if (mode.startsWith('force_')) data.confirm_force = true;
+    return this._runModeAction('victron_charge_control', 'resume_gx_mode', data);
+  }
+
+  async _runModeAction(domain, service, data) {
+    this._modePending = true;
+    this._lastServiceError = null;
+    this.requestUpdate();
+    await this._callService(domain, service, data, undefined,
+      'Check the latest GX status and your permissions before trying again.');
+    // Disable activation until this refresh or a later poll supplies fresh status.
+    this._gxStatus = null;
+    this._modePending = false;
+    this.requestUpdate();
+    return this._gxPoller.refresh();
   }
 
   _pressButton(key) {
@@ -1154,11 +1295,11 @@ class VictronChargeControllerCard extends LitElement {
       </div>`;
   }
 
-  _renderHelpLabel(label, key, className = 'control-label', unit = null) {
+  _renderHelpLabel(label, key, className = 'control-label', unit = null, source = '') {
     return html`<button type="button" class="${className} setting-help-label"
-      aria-label=${`Help for ${label}`} aria-haspopup="dialog"
+      aria-label=${`Help for ${label}`} aria-description=${source || nothing} aria-haspopup="dialog"
       @click=${(e) => this._openHelp({ key, label, unit }, e.currentTarget)}
-    >${label}</button>`;
+    >${label}${source ? html`<small class="power-source">${source}</small>` : nothing}</button>`;
   }
 
   _renderHelpIcon(label, key) {
@@ -1174,11 +1315,24 @@ class VictronChargeControllerCard extends LitElement {
     return { min, max, step };
   }
 
-  _renderToggle(label, switchKey, disabled = false, disabledReason = '') {
+  _powerSource(state, gxLabel, prefix = '') {
+    const attrs = state?.attributes ?? {};
+    const entity = attrs[`${prefix}source_entity`];
+    // Older switches identify their input only by its HA entity.
+    const configured = attrs[`${prefix}source_configured`] ?? Boolean(entity);
+    const available = attrs[`${prefix}source_available`];
+    const name = attrs[`${prefix}source_type`] === 'gx' ? gxLabel
+      : typeof entity === 'string' && /^sensor\.[a-z0-9_]+$/.test(entity) ? entity : '';
+    const status = typeof available === 'boolean' ? ` · ${available ? 'available' : 'unavailable'}` : '';
+    const source = configured && name ? name + status : '';
+    return { configured, available, source };
+  }
+
+  _renderToggle(label, switchKey, disabled = false, disabledReason = '', source = '') {
     const on = this._val('switch', switchKey) === 'on';
     return html`
       <div class="control-row toggle-row">
-        ${this._renderHelpLabel(label, switchKey)}
+        ${this._renderHelpLabel(label, switchKey, 'control-label', null, source)}
         <span class="toggle-tooltip" title=${disabledReason || nothing}
           tabindex=${disabledReason ? '0' : nothing}
           role=${disabledReason ? 'group' : nothing}
@@ -1195,17 +1349,17 @@ class VictronChargeControllerCard extends LitElement {
 
   _renderGridConsumer() {
     const state = this._state('switch', 'grid_consumer');
-    const configured = Boolean(state?.attributes?.source_entity);
+    const { configured, available, source } = this._powerSource(state);
     const disabled = !configured || !['on', 'off'].includes(state?.state);
     const message = !configured
       ? 'Configure a Grid consumer power sensor in the integration options to enable Grid Consumer.'
       : disabled
         ? 'Grid Consumer switch is unavailable.'
-        : state.state === 'on' && state.attributes.power_w == null
+        : state.state === 'on' && !(available ?? state.attributes.power_w != null)
           ? 'Consumer power is invalid or unavailable; zero offset is applied.'
           : '';
     return html`
-      ${this._renderToggle('Grid Consumer', 'grid_consumer', disabled, disabled ? message : '')}
+      ${this._renderToggle('Grid Consumer', 'grid_consumer', disabled, disabled ? message : '', source)}
       ${message && !disabled ? html`<div class="forecast-status" role="status">${message}</div>` : nothing}
     `;
   }
@@ -1223,10 +1377,10 @@ class VictronChargeControllerCard extends LitElement {
       disabled: 'The controller uses the normal grid target.',
       inactive: 'The controller uses the normal grid target.',
     }[limitStatus];
-    const configured = Boolean(state?.attributes?.source_entity);
-    const disabled = !configured || !['on', 'off'].includes(state?.state);
+    const { configured, source } = this._powerSource(state, 'GX battery');
+    const disabled = state?.state !== 'on' && (!configured || state?.state !== 'off');
     const message = !configured
-      ? 'Configure a Battery power sensor in the integration options to enable Battery Power Control.'
+      ? 'GX battery power is unavailable. Check the GX connection and battery readings.'
       : disabled
         ? 'Battery Power Control switch is unavailable.'
         : state.state === 'on' ? ({
@@ -1240,11 +1394,11 @@ class VictronChargeControllerCard extends LitElement {
             : 'Battery power is invalid, unavailable or stale; grid-only control is active with the existing offsets. Feedback resumes when ready.',
         }[state.attributes.feedback_status] || '') : '';
     return this._renderTogglePair([
-      { label: 'Battery Power Control', key: 'battery_power_control', disabled, tooltip: message },
+      { label: 'Battery Power Control', key: 'battery_power_control', disabled, tooltip: message, source },
       ...(showDisableDischarge ? [{
         label: 'Disable Discharge', key: 'disable_discharge',
         tooltip: ['on', 'off'].includes(this._val('switch', 'disable_discharge')) ? ''
-          : 'Configure a Maximum discharge power entity in the integration options to enable Disable Discharge.',
+          : 'Disable Discharge requires the GX maximum discharge power override.',
       }] : []),
     ]);
   }
@@ -1252,14 +1406,14 @@ class VictronChargeControllerCard extends LitElement {
   _renderTogglePair(items) {
     return html`
       <div class="control-row toggle-pair">
-        ${items.map(({ label, key, disabled: unavailable = false, tooltip = '' }) => {
+        ${items.map(({ label, key, disabled: unavailable = false, tooltip = '', source }) => {
           const state = this._val('switch', key);
           const on = state === 'on';
           const disabled = unavailable || (state !== 'on' && state !== 'off');
           return html`
             <div class="toggle-pair-item" title=${tooltip || nothing}
               tabindex=${disabled && tooltip ? '0' : nothing}>
-              ${this._renderHelpLabel(label, key)}
+              ${this._renderHelpLabel(label, key, 'control-label', null, source)}
               <ha-switch
                 aria-label=${label}
                 .checked=${on}
@@ -1693,7 +1847,7 @@ class VictronChargeControllerCard extends LitElement {
     const gridConsumer = this._state('switch', 'grid_consumer');
     const visibleTerms = terms.filter(([key]) => (!['battery_feedback_w', 'site_load_w', 'meter_fallback_w'].includes(key) || calculation?.[key] !== 0)
       && (key !== 'grid_consumer_w'
-        || (gridConsumer?.state === 'on' && gridConsumer.attributes?.source_entity)));
+        || (gridConsumer?.state === 'on' && this._powerSource(gridConsumer).configured)));
     const watts = value => `${Math.abs(value).toLocaleString(undefined, { maximumFractionDigits: 1 })} W`;
     const direction = value => value > 0 ? 'charge' : value < 0 ? 'discharge' : 'idle';
 
@@ -1717,23 +1871,51 @@ class VictronChargeControllerCard extends LitElement {
 
   _currentPricesLabel() {
     const sensor = this._state('sensor', 'current_price');
-    const attrs = sensor?.attributes;
-    const format = rate => Number.isFinite(rate) ? `${(rate * 100).toFixed(2)} ct/kWh` : '—';
-    if (attrs && 'import_price_eur_per_kwh' in attrs) {
+    const unavailable = 'Price unavailable';
+    if (!sensor || sensor.state === 'unavailable') return unavailable;
+    const attrs = sensor.attributes;
+    const format = rate => Number.isFinite(rate) ? `${(rate * 100).toFixed(2)} ct/kWh` : unavailable;
+    if (attrs && ('import_price_eur_per_kwh' in attrs || 'export_price_eur_per_kwh' in attrs)) {
       const buy = attrs.import_price_eur_per_kwh;
       const sell = attrs.export_price_eur_per_kwh;
       return buy === sell ? format(buy) : `Buy ${format(buy)} · Sell ${format(sell)}`;
     }
-    return format(parseFloat(sensor?.state));
+    return sensor.state?.trim() ? format(Number(sensor.state)) : unavailable;
+  }
+
+  _renderGxRecovery(status) {
+    if (!status || status.migration_pending) return nothing;
+    if (status.latched) {
+      return html`
+        <div class="gx-recovery">
+          ${this.hass.user?.is_admin && status.stop_id ? html`
+            <button class="mode-btn" ?disabled=${!this._canReleaseGxStop(status.stop_id)}
+              @click=${() => this._releaseGxStop(status.stop_id)}>Clear stop to Off</button>
+            Choose a mode separately after clearing the stop.
+          ` : 'Ask a Home Assistant administrator to clear the safety stop.'}
+        </div>`;
+    }
+    const resume = status.resume_mode;
+    if (!CONTROL_MODES.includes(resume) || resume === 'off' || status.mode !== 'off') return nothing;
+    return html`
+      <div class="gx-recovery">
+        <button class="mode-btn" ?disabled=${!this._canResumeGxMode(resume)}
+          @click=${() => this._resumeGxMode(resume)}>Resume previous ${MODE_META[resume].label}</button>
+        ${this.hass.user?.is_admin
+          ? 'Choosing an active mode ends this one-time offer.'
+          : 'Ask a Home Assistant administrator to resume.'}
+        ${resume === 'auto' ? 'Resume keeps your saved plan, including edits. Selecting Auto recalculates it.' : nothing}
+      </div>`;
   }
 
   _renderModeSection(showStatus = false) {
-    const mode     = this._val('select', 'control_mode');
-    const disabled = !CONTROL_MODES.includes(mode);
+    const mode = this._val('select', 'control_mode');
+    const status = this._gxStatus;
 
     return html`
       <!-- Mode & Status -->
       ${this._renderSection('Mode', 'mdi:cog', html`
+        ${this._renderGxRecovery(status)}
         <div class="mode-group">
           ${CONTROL_MODES.map(m => {
             const meta = MODE_META[m];
@@ -1741,7 +1923,7 @@ class VictronChargeControllerCard extends LitElement {
               <button
                 class="mode-btn ${mode === m ? 'active' : ''}"
                 data-mode=${m}
-                ?disabled=${disabled}
+                ?disabled=${!this._canSelectMode(m)}
                 aria-pressed=${mode === m}
                 @click=${() => this._selectMode(m)}
                 title=${meta.label}
@@ -1761,9 +1943,101 @@ class VictronChargeControllerCard extends LitElement {
       `, 'control_mode')}`;
   }
 
+  _renderGxStatus() {
+    const status = this._gxStatus;
+    if (!status) return html`<div class="gx-status">GX status unavailable · Control unavailable</div>`;
+    const cleanup = status.cleanup?.filter(key => Object.hasOwn(GX_TARGETS, key)).map(key => GX_TARGETS[key]) || [];
+    const stopReason = status.latched ? gxMessage(status.reason) : null;
+    const blocker = status.blocker ? gxMessage(status.blocker)
+      : gxFirstModeBlocked(status) ? gxUnavailable(status.required_unavailable) : null;
+    const blocked = !status.connected || blocker || status.latched || status.conflict
+      || status.migration_pending || status.cleanup?.length;
+    const repair = status.migration_pending ? 'Complete GX setup in Repairs'
+      : status.conflict ? 'Review GX control conflict in Repairs'
+      : CONTROL_MODES.includes(status.resume_mode) && status.resume_mode !== 'off' ? 'Review previous mode in Repairs' : null;
+    const control = blocked ? 'blocked' : status.mode === 'off' ? 'off'
+      : CONTROL_MODES.includes(status.mode) ? 'active' : 'unavailable';
+    return html`
+      <div class="gx-status" role="status" data-control=${control}>
+        GX ${status.connected ? 'connected' : 'offline'} · Control ${control}
+        ${stopReason ? html`<div>Safety stop — ${stopReason}</div>` : nothing}
+        ${cleanup.length ? html`<div>Pending cleanup — ${cleanup.join(', ')}</div>` : nothing}
+        ${blocker && blocker !== stopReason && !status.migration_pending ? html`<div>${blocker}</div>` : nothing}
+        ${repair ? html`<a href="/config/repairs">${repair}</a>` : nothing}
+      </div>`;
+  }
+
+  _renderGxTargets(status) {
+    return html`
+      <div class="gx-targets">
+        <table aria-label="GX targets and latest commands">
+          <thead>
+            <tr><th>Command</th><th>Requested</th><th>Effective</th><th>Observed</th></tr>
+          </thead>
+          <tbody>
+            ${Object.entries(GX_TARGETS).map(([key, label]) => {
+              const command = status.commands?.[key];
+              const state = GX_COMMAND_STATES.includes(command?.state) ? command.state : '—';
+              const observed = status.observed?.[key];
+              const time = gxAge(status.ages?.[key]);
+              return html`
+                <tr>
+                  <th scope="row">${label}<span>${state}</span></th>
+                  <td>${gxTarget(key, command?.requested)}</td>
+                  <td>${gxTarget(key, command?.value)}</td>
+                  <td>
+                    ${Number.isFinite(observed) ? gxTarget(key, observed) : gxState(status.capabilities?.[key])}
+                    ${time ? html`<span>· ${time}</span>` : nothing}
+                  </td>
+                </tr>`;
+            })}
+          </tbody>
+        </table>
+      </div>
+      <small>Confirmed means the GX reported a matching value. Actual power can differ.</small>`;
+  }
+
+  _renderGxEvidence() {
+    const status = this._gxStatus;
+    if (!status) return nothing;
+    const failed = status.latched && status.last_watchdog?.command;
+    const age = gxAge((Date.now() - Date.parse(status.last_communication)) / 1000);
+    const measured = ['soc', 'grid_power', 'battery_power'];
+    const unavailable = Object.keys(GX_CAPABILITIES).filter(key => !measured.includes(key)
+      && status.capabilities?.[key] && !['valid', 'inactive'].includes(status.capabilities[key]));
+    const reading = key => {
+      const value = status.measured?.[key];
+      const time = gxAge(status.ages?.[key]);
+      return html`<div>
+        <dt>${GX_CAPABILITIES[key]}</dt>
+        <dd>${Number.isFinite(value) ? `${value}${key === 'soc' ? '%' : ' W'}` : gxState(status.capabilities?.[key])}${time ? ` · ${time}` : ''}</dd>
+      </div>`;
+    };
+    return this._renderSection('GX status', 'mdi:access-point', html`
+      ${failed?.role === 'ram' && GX_COMMAND_STATES.includes(failed.state) ? html`
+        <div>At stop · RAM ${failed.state} · Requested ${gxTarget('ram', failed.requested)}
+          · Effective ${gxTarget('ram', failed.value)} · Observed ${gxTarget('ram', failed.observation?.value)}</div>
+      ` : nothing}
+      ${Object.entries(GX_TARGETS).map(([key, label]) => status.warnings?.[key]
+        ? html`<div>Warning · ${label} — ${gxMessage(status.warnings[key])}</div>` : nothing)}
+      ${this._renderGxTargets(status)}
+      <dl class="gx-readings">
+        <div><dt>Last communication</dt><dd>${age ? `${age} ago` : 'unavailable'}</dd></div>
+        ${measured.map(reading)}
+      </dl>
+      ${unavailable.length ? html`
+        <details>
+          <summary>Unavailable capabilities (${unavailable.length})</summary>
+          <dl class="gx-readings">${unavailable.map(reading)}</dl>
+        </details>` : nothing}
+    `);
+  }
+
   _renderOverviewView() {
     return html`
+      ${this._renderServiceErrorBanner()}
       ${this._renderModeSection(true)}
+      ${this._renderGxEvidence()}
       ${this._renderSection('Grid Setpoint', 'mdi:transmission-tower', this._renderSetpointCalculation())}
       ${this._renderSection('Settings', 'mdi:cog', html`
         ${this._renderTogglePair([
@@ -1779,8 +2053,9 @@ class VictronChargeControllerCard extends LitElement {
 
   _renderControlsView() {
     const importLimit = this._state('switch', 'measured_grid_import_limit');
+    const grid = this._powerSource(importLimit, 'GX grid', 'grid_');
     const importLimitUnavailable = importLimit?.state !== 'on'
-      && (importLimit?.state !== 'off' || !importLimit.attributes?.grid_source_entity);
+      && (importLimit?.state !== 'off' || !grid.configured);
     const feedIn = this._val('switch', 'grid_feed_in_control') === 'on';
     const relative = this._relativeAutoMode();
     const relativeUnavailable = !['on', 'off'].includes(this._val('switch', 'relative_auto_mode'));
@@ -1813,7 +2088,7 @@ class VictronChargeControllerCard extends LitElement {
         ${this._renderSlider('Min Grid Setpoint', 'min_grid_setpoint', ' W')}
         ${this._renderSlider('Max Grid Setpoint', 'max_grid_setpoint', ' W')}
         ${this._renderToggle('Measured Grid Import Limit', 'measured_grid_import_limit', importLimitUnavailable,
-          importLimitUnavailable ? 'Switch unavailable. Check that you selected a Grid power sensor in the integration settings.' : '')}
+          importLimitUnavailable ? 'Switch unavailable. Check the grid power source in the integration settings.' : '', grid.source)}
       `)}
 
       <!-- Keep automatic scheduling settings available in every control mode. -->
@@ -2650,13 +2925,13 @@ class VictronChargeControllerCard extends LitElement {
         };
         this.requestUpdate();
       })
-      .catch((err) => {
+      .catch(() => {
         if (this._costStatsState.key !== key) return;
         this._costStatsState = {
           status: 'error',
           key,
           points: [],
-          error: err?.message || 'Unable to load cost statistics',
+          error: 'Unable to load cost statistics.',
         };
         this.requestUpdate();
       });
@@ -3052,7 +3327,7 @@ class VictronChargeControllerCard extends LitElement {
     this._planNameEditing = false;
     this._planNameDraft = '';
     if (typeof page === 'number') this._fixedPlanNumber = page;
-    this._syncSolarForecast();
+    this._syncPolling();
     this.requestUpdate();
   }
 
@@ -3384,12 +3659,10 @@ class VictronChargeControllerCard extends LitElement {
       <div class="plan-chart-container">
         <div class="plan-toolbar">
           <div class="plan-toolbar-left">
-            ${currentPrice !== '—' ? html`
-              <div class="plan-current-price">
-                <ha-icon icon="mdi:currency-eur"></ha-icon>
-                <span><strong>${currentPrice}</strong></span>
-              </div>
-            ` : nothing}
+            <div class="plan-current-price">
+              <ha-icon icon="mdi:currency-eur"></ha-icon>
+              <span><strong>${currentPrice}</strong></span>
+            </div>
           </div>
           <div class="plan-toolbar-right">
             ${(() => {
@@ -3457,6 +3730,7 @@ class VictronChargeControllerCard extends LitElement {
       return html`
         <ha-card>
           <div class="card-content">
+            ${this._renderGxStatus()}
             <div class="warning">
               <ha-icon icon="mdi:alert-outline"></ha-icon>
               <span>
@@ -3469,13 +3743,13 @@ class VictronChargeControllerCard extends LitElement {
     }
 
     const actionSensor = this._state('sensor', 'desired_action');
-    const action = actionSensor?.state || 'idle';
+    const action = Object.hasOwn(ACTION_META, actionSensor?.state) ? actionSensor.state : 'unavailable';
     const recovery = ['auto', 'manual'].includes(modeEntity.state) ? actionSensor?.attributes : undefined;
     const recoveryTarget = recovery?.soc_recovery_target;
     const recoveryPauseReason = RECOVERY_PAUSE_REASONS.get(recovery?.soc_recovery_pause_reason);
-    const actMeta = ACTION_META[action] || ACTION_META.idle;
+    const actMeta = ACTION_META[action];
     let actionLabel = actMeta.label;
-    if (!recoveryPauseReason && Number.isFinite(recoveryTarget)) {
+    if (!recoveryPauseReason && Number.isFinite(recoveryTarget) && ['charge', 'idle'].includes(action)) {
       if (action === 'charge') {
         actionLabel = `SOC recovery charging to ${recoveryTarget}%`;
       } else {
@@ -3484,8 +3758,9 @@ class VictronChargeControllerCard extends LitElement {
         actionLabel = `SOC recovery to ${recoveryTarget}% ${status}`;
       }
     }
-    const feedInStatus = this._val('sensor', 'grid_feed_in_status') || 'default';
-    const feedInMeta = FEED_IN_META[feedInStatus] || FEED_IN_META.default;
+    const feedIn = this._val('sensor', 'grid_feed_in_status');
+    const feedInStatus = Object.hasOwn(FEED_IN_META, feedIn) ? feedIn : 'unavailable';
+    const feedInMeta = FEED_IN_META[feedInStatus];
     const view = normalizeView(this.config.view);
     const viewTitle = view === 'overview' ? 'Overview' : (view === 'plan' ? 'Plan' : (view === 'history' ? 'History' : 'Settings'));
     const viewIcon = view === 'plan'
@@ -3531,6 +3806,7 @@ class VictronChargeControllerCard extends LitElement {
           </div>
         </div>
         <div class="card-content">
+          ${this._renderGxStatus()}
           ${view === 'overview' ? this._renderOverviewView() : view === 'plan'
             ? this._renderPlanView()
             : (view === 'history' ? this._renderHistoryView() : this._renderControlsView())}
@@ -3656,6 +3932,8 @@ class VictronChargeControllerCard extends LitElement {
       .header-badge[data-action="pv_charge"] { background: rgba(255,183,77,0.12); color: var(--vcc-pv-charge); }
       .header-badge[data-action="discharge"] { background: rgba(255,152,0,0.12);  color: var(--vcc-warning); }
       .header-badge[data-feed-in="default"]  { background: rgba(76,175,80,0.12);  color: var(--vcc-success); }
+      .header-badge[data-action="blocked"],
+      .header-badge[data-feed-in="Price unavailable"],
       .header-badge[data-recovery="paused"],
       .header-badge[data-feed-in="reduced"]  { background: rgba(255,152,0,0.12);  color: var(--vcc-warning); }
       .header-badge ha-icon { --mdc-icon-size: 11px; }
@@ -3753,6 +4031,24 @@ class VictronChargeControllerCard extends LitElement {
       /* ── Content ───────────────────────────────── */
       .card-content { padding: 12px 16px 16px; }
 
+      .gx-status {
+        font-size: 0.85em; font-weight: 500; line-height: 1.5;
+        margin-bottom: 10px; color: var(--vcc-text);
+      }
+      .gx-status[data-control="blocked"] { color: var(--vcc-warning); }
+      .gx-status a { display: block; color: var(--vcc-accent); }
+      .gx-targets { overflow-x: auto; margin: 6px 0; }
+      .gx-targets table { width: 100%; border-collapse: collapse; font-size: 0.8em; }
+      .gx-targets th, .gx-targets td {
+        padding: 5px 3px; border-bottom: 1px solid var(--vcc-border);
+        text-align: right; font-variant-numeric: tabular-nums;
+      }
+      .gx-targets th:first-child { text-align: left; }
+      .gx-targets span { display: block; font-weight: normal; color: var(--secondary-text-color); }
+      .gx-readings { margin: 4px 0; font-size: 0.9em; }
+      .gx-readings div { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; }
+      .gx-readings dd { margin: 0; font-variant-numeric: tabular-nums; text-align: right; }
+
       /* ── Warning ───────────────────────────────── */
       .warning {
         display: flex; align-items: center; gap: 8px;
@@ -3814,6 +4110,9 @@ class VictronChargeControllerCard extends LitElement {
       .toggle-pair-item > .control-label {
         flex: 1; width: auto; text-align: right;
       }
+      .power-source {
+        display: block; color: var(--vcc-text2); overflow-wrap: anywhere;
+      }
       .auto-mode-toggles {
         display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0 16px;
       }
@@ -3822,6 +4121,11 @@ class VictronChargeControllerCard extends LitElement {
       .control-row.relative-mode-toggle > .control-label { flex: 0; }
 
       /* ── Mode selector ─────────────────────────── */
+      .gx-recovery {
+        display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+        margin-bottom: 12px; font-size: 0.9em; color: var(--vcc-text2);
+      }
+      .gx-recovery .mode-btn { font-size: inherit; color: var(--vcc-accent); }
       .mode-group {
         display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 8px;
       }

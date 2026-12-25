@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
 def gx_status(runtime: GXRuntime, *, admin: bool = False) -> dict:
     """Share the same filtered evidence across HA actions, WebSocket and diagnostics."""
+    from ..migration import requires_manual_activation
+
     control = runtime.control
     now = control.now()
     status = runtime.status
@@ -43,6 +45,7 @@ def gx_status(runtime: GXRuntime, *, admin: bool = False) -> dict:
         "last_communication": runtime.last_communication.isoformat() if runtime.last_communication else None,
         "mode": control.mode,
         "migration_pending": runtime.migration_pending,
+        "requires_manual_activation": requires_manual_activation(runtime.entry),
         "resume_mode": resume if resume in CONTROL_MODES and resume != MODE_OFF else None,
         "latched": control.latched,
         "stop_id": control.stop_id if admin and control.latched else None,

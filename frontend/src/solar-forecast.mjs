@@ -1,3 +1,5 @@
+import { WebSocketPoller } from './websocket-poller.mjs';
+
 const HOUR = 3600000;
 const numeric = value => typeof value === 'number' && Number.isFinite(value);
 const timestamp = value => typeof value === 'string' && /(?:Z|[+-]\d\d:\d\d)$/.test(value) ? Date.parse(value) : NaN;
@@ -117,60 +119,17 @@ export function forecastAreas(intervals, key, x, y, baseline) {
   });
 }
 
-export class ForecastPoller {
+export class ForecastPoller extends WebSocketPoller {
   constructor(callWS, onState) {
-    this.callWS = callWS;
-    this.onState = onState;
-    this.generation = 0;
-    this.onReady = () => this.start();
-    this.onDisconnected = () => this.pause('Home Assistant disconnected');
-  }
-
-  setActive(active, connection) {
-    if (this.active === active && this.connection === connection) return;
-    this.stop();
-    this.active = active;
-    this.connection = connection;
-    if (!active) return;
-    connection?.addEventListener?.('ready', this.onReady);
-    connection?.addEventListener?.('disconnected', this.onDisconnected);
-    if (connection?.connected !== false) this.start();
-    else this.onState({ usable: false, reason: 'Home Assistant disconnected' });
-  }
-
-  start() {
-    if (!this.active) return;
-    clearInterval(this.timer);
-    this.refresh();
-    this.timer = setInterval(() => this.refresh(), 60000);
-  }
-
-  pause(reason) {
-    clearInterval(this.timer);
-    this.timer = null;
-    this.generation++;
-    this.onState({ usable: false, reason });
-  }
-
-  async refresh() {
-    const generation = ++this.generation;
-    try {
-      const data = await this.callWS({ type: 'victron_charge_control/solar_forecast' });
-      if (this.active && generation === this.generation) this.onState(normalizeForecast(data));
-    } catch (error) {
-      const reason = error?.code === 'unknown_command'
-        ? 'Restart Home Assistant to load PV forecast support, then refresh the dashboard'
-        : 'PV forecast unavailable (check integration support and connection)';
-      if (this.active && generation === this.generation) this.onState({ usable: false, reason });
-    }
-  }
-
-  stop() {
-    clearInterval(this.timer);
-    this.timer = null;
-    this.generation++;
-    this.connection?.removeEventListener?.('ready', this.onReady);
-    this.connection?.removeEventListener?.('disconnected', this.onDisconnected);
-    this.active = false;
+    super(async () => {
+      try {
+        return normalizeForecast(await callWS({ type: 'victron_charge_control/solar_forecast' }));
+      } catch (error) {
+        const reason = error?.code === 'unknown_command'
+          ? 'Restart Home Assistant to load PV forecast support, then refresh the dashboard'
+          : 'PV forecast unavailable (check integration support and connection)';
+        return { usable: false, reason };
+      }
+    }, onState, 60000, { offline: { usable: false, reason: 'Home Assistant disconnected' } });
   }
 }
