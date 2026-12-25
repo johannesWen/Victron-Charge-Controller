@@ -2,6 +2,7 @@
   "name": "Victron Charge Control",
   "content_in_root": false,
   "filename": "victron_charge_control.zip",
+  "homeassistant": "2026.12.0",
   "render_readme": true,
   "zip_release": true
 }

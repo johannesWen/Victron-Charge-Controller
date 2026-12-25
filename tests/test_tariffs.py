@@ -87,6 +87,7 @@ def start_hass(tmp_path, monkeypatch, unused_tcp_port):
             if pricing is not None:
                 flow = hass.config_entries.flow
                 form = await flow.async_init(DOMAIN, context={"source": "user"})
+                form = await flow.async_configure(form["flow_id"], {"next_step_id": "entities"})
                 result = await flow.async_configure(form["flow_id"], {
                     **MOCK_CONFIG_DATA_WITH_COST, **pricing,
                 })

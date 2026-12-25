@@ -63,14 +63,16 @@ class Lab:
     _process: asyncio.subprocess.Process = field(init=False, repr=False)
     host: str = ""
     ssdp_port: int = 0
+    anonymous_port: int = 0
     pairing_requests: int = 0
+    pairing_open: bool = True
     username: str = "simulator"
     password: str = field(default_factory=secrets.token_urlsafe, repr=False)
     trace: list[str] = field(default_factory=list, repr=False)
 
     async def rotate_mqtt_certificate(self) -> ssl.SSLContext:
         """Reload Mosquitto in place. Existing clients retain their original trust."""
-        new_tls = await asyncio.to_thread(_certificate, self._root, "mqtt")
+        new_tls = await asyncio.to_thread(generate_certificate, self._root, "mqtt")
         start = len(self.trace)
         self._process.send_signal(signal.SIGHUP)
         async with asyncio.timeout(3):
@@ -86,7 +88,14 @@ class Lab:
                 return await response.json()
 
 
-def _certificate(root, name):
+def fingerprint(context: ssl.SSLContext) -> str:
+    """Return the SHA-256 pin for the lab's single self-signed certificate."""
+    [cert] = context.get_ca_certs(binary_form=True)
+    return hashlib.sha256(cert).hexdigest()
+
+
+def generate_certificate(root: Path, name: str) -> ssl.SSLContext:
+    """Write a disposable server key and certificate and return client trust."""
     key, cert = root / f"{name}.key", root / f"{name}.pem"
     subprocess.run(
         [
@@ -107,6 +116,7 @@ def _broker_config(root, lab, bind):
     subprocess.run(["mosquitto_passwd", "-U", users], check=True)
     config = root / "mosquitto.conf"
     config.write_text(
+        "per_listener_settings true\n"
         f"listener {lab.port} {bind}\n"
         "allow_anonymous false\n"
         f"password_file {users}\n"
@@ -114,6 +124,9 @@ def _broker_config(root, lab, bind):
         f"keyfile {root}/mqtt.key\n"
         "log_type all\nlog_dest stderr\nlog_timestamp false\n"
     )
+    if lab.anonymous_port:
+        with config.open("a") as stream:
+            stream.write(f"listener {lab.anonymous_port} {LOCAL}\nallow_anonymous true\n")
     return config
 
 
@@ -151,21 +164,27 @@ async def _mqtt(root, lab, bind, gx):
 
 
 @asynccontextmanager
-async def simulator(*, compose=False):
+async def simulator(*, compose=False, anonymous=False):
     """Use ephemeral loopback ports except behind Docker's loopback mappings."""
     if compose and not Path("/.dockerenv").is_file():
         raise RuntimeError("The fixed Compose listeners require Docker")
     bind = "0.0.0.0" if compose else LOCAL
     with TemporaryDirectory() as directory:
         root = Path(directory)
-        mqtt_tls = await asyncio.to_thread(_certificate, root, "mqtt")
-        https_tls = await asyncio.to_thread(_certificate, root, "https")
+        mqtt_tls = await asyncio.to_thread(generate_certificate, root, "mqtt")
+        https_tls = await asyncio.to_thread(generate_certificate, root, "https")
         with socket.socket() as sock:
             sock.bind((LOCAL, 8883 if compose else 0))
             lab = Lab(sock.getsockname()[1], mqtt_tls, https_tls, root)
+            if anonymous:
+                with socket.socket() as plain:
+                    plain.bind((LOCAL, 0))
+                    lab.anonymous_port = plain.getsockname()[1]
 
         async def pair(request):
             lab.pairing_requests += 1
+            if not lab.pairing_open:
+                raise web.HTTPForbidden()
             form = await request.post()
             if form.get("role") != "homeassistant" or not form.get("device_id", "").isalnum():
                 raise web.HTTPForbidden()
@@ -215,8 +234,7 @@ async def _dashboard():
         print(f"Simulated GX dashboard https://{lab.host}/")
         print(f"MQTT {LOCAL}:{lab.port}, directed SSDP {LOCAL}:{lab.ssdp_port}")
         for name, context in [("HTTPS", lab.https_tls), ("MQTT", lab.mqtt_tls)]:
-            [cert] = context.get_ca_certs(binary_form=True)
-            print(f"{name} SHA-256 {hashlib.sha256(cert).hexdigest()}")
+            print(f"{name} SHA-256 {fingerprint(context)}")
         await stop.wait()
 
 

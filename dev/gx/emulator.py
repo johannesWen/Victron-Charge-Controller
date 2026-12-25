@@ -33,6 +33,8 @@ def is_number(value):
 
 
 def valid_control(key, value):
+    if key == "firmware":
+        return isinstance(value, str)
     if key in ("soc", "grid", "battery", "pv"):
         return is_number(value) and (key != "soc" or 0 <= value <= 100)
     if key in ("dess", "online", "mqtt_outage", "lost_soc", "phase_loss", "restart"):
@@ -63,6 +65,8 @@ class Emulator:
     def telemetry(self, keys):
         state = self.state
         values = {}
+        if "firmware" in keys:
+            values["platform/0/Firmware/Installed/Version"] = state["firmware"]
         if "soc" in keys or "lost_soc" in keys:
             values[SOC] = state["soc"]
         if "battery" in keys:

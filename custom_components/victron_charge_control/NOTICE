@@ -1,0 +1,15 @@
+Victron Charge Control retains its MIT license. This package includes work
+adapted from the Victron MQTT Integration by Tomer (tomer-w) and contributors,
+copyright its respective authors, under the Apache License, Version 2.0.
+See LICENSE-APACHE-2.0 for the full text.
+
+https://github.com/tomer-w/ha-victron-mqtt/tree/763a71b3e6260b3c0da63de2c004ea3f50402271/custom_components/victron_mqtt
+
+Changes by Victron Charge Control contributors
+* manifest.json retains the two Victron Energy SSDP matches for this domain.
+* config_flow.py adapts discovery, connection, pairing and reauthentication
+  for one controller with independent HTTPS and MQTT certificate checks.
+* hub.py supplies the lifecycle and callback patterns adapted for read-only
+  sessions with installation identity checks and disconnect cleanup.
+
+The standalone victron-mqtt and paho-mqtt libraries are installed separately.

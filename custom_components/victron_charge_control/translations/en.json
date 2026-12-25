@@ -3,6 +3,51 @@
     "step": {
       "user": {
         "title": "Victron Charge Control",
+        "menu_options": {
+          "connect": "Connect directly to a local GX (read-only)",
+          "entities": "Control through existing Home Assistant entities"
+        }
+      },
+      "connect": {
+        "title": "Connect to a local GX",
+        "description": "Confirm the GX address and choose how to connect. Use token pairing if supported on Venus OS 3.80 or later. Plaintext sends all readings over the network without authentication or encryption.",
+        "data": {
+          "host": "GX hostname or IP address",
+          "port": "MQTT port",
+          "security": "Connection security"
+        },
+        "data_description": {
+          "port": "Leave blank to use 8883 for TLS or 1883 for plaintext."
+        }
+      },
+      "pairing": {
+        "title": "Pair Victron Charge Control",
+        "description": "Open the MQTT pairing window on the GX at {host}, then continue while the window is open. Pairing creates a token for this controller. If MQTT is disabled, the GX may enable it in paired devices only mode.",
+        "data": {
+          "https_port": "HTTPS pairing port"
+        }
+      },
+      "trust": {
+        "title": "Verify the {protocol} certificate",
+        "description": "On a trusted local network, verify the SHA-256 fingerprint for {host} independently. Continue only if it matches. If the certificate changed unexpectedly, cancel setup.\n\n**Current fingerprint**\n\n`{fingerprint}`\n\n**Previous fingerprint**\n\n`{previous}`"
+      },
+      "credentials": {
+        "title": "Sign in to the GX over MQTT with TLS",
+        "data": {
+          "username": "MQTT username",
+          "password": "MQTT password"
+        }
+      },
+      "review": {
+        "title": "Review GX installation",
+        "description": "Confirm installation **{installation_id}** running Venus OS **{firmware}** at **{host}** on MQTT port **{port}**. This connection is read-only. Control remains off."
+      },
+      "reauth_confirm": {
+        "title": "Reconnect to the GX",
+        "description": "Check the credentials and certificate for {host}. Continue to verify this GX and renew access."
+      },
+      "entities": {
+        "title": "Victron Charge Control",
         "description": "Select your Victron and EPEX Spot entities. Fields marked required must be configured. Optional fields can be left empty. The expected units are shown in each label.",
         "data": {
           "battery_soc_entity": "Battery SOC sensor (required, %)",
@@ -95,6 +140,12 @@
       }
     },
     "error": {
+      "unsupported_firmware": "Cannot verify a compatible Venus OS version. Use 3.50 or later, or 3.80 or later for pairing.",
+      "wrong_installation": "The broker must identify exactly one installation matching the selected GX. Check the address and installation ID.",
+      "untrusted": "The GX certificate changed or could not be verified. Check the device before reconnecting.",
+      "pairing_failed": "The GX rejected pairing. Open the pairing window on the GX and try again.",
+      "cannot_connect": "Cannot connect to the GX. Check the address, ports and MQTT settings.",
+      "invalid_auth": "The GX rejected access. Check the selected security method and credentials.",
       "entity_not_found": "Entity not found. Make sure it exists.",
       "invalid_soc_recovery_offset": "Enter a whole number from 1 to 4.",
       "invalid_soc_recovery_target_offset": "Enter a whole number from 0 to 4.",
@@ -108,10 +159,18 @@
       "grid_power_required": "Select a grid power sensor in W or kW, positive for import and negative for export.",
       "distinct_power_sources": "Select separate sensors for grid power and battery power.",
       "invalid_price_formula": "Use price, finite numbers, +, -, *, / and parentheses (up to 128 characters). Check for division by zero.",
-      "tariff_changed": "This rate changed while the form was open. Submit again to apply your edit, or reopen the form to see the saved rate."
+      "tariff_changed": "This rate changed while the form was open. Submit again to apply your edit, or reopen the form to see the saved rate.",
+      "invalid_host": "Enter a hostname or IP address without a port, path or credentials."
     },
     "abort": {
-      "already_configured": "Already configured. Only one instance is supported."
+      "already_configured": "Already configured. Only one instance is supported.",
+      "invalid_discovery": "This device does not advertise a supported Victron MQTT service.",
+      "untrusted": "The GX certificate changed or could not be verified. Check the device before reconnecting.",
+      "cannot_connect": "Cannot connect to the GX. Check the address, ports and MQTT settings.",
+      "invalid_auth": "The GX rejected access. Check the selected security method and credentials.",
+      "pairing_failed": "The GX rejected pairing. Open the pairing window on the GX and try again.",
+      "wrong_installation": "The broker must identify exactly one installation matching the selected GX. Check the address and installation ID.",
+      "unsupported_firmware": "Cannot verify a compatible Venus OS version. Use 3.50 or later, or 3.80 or later for pairing."
     }
   },
   "options": {
@@ -406,6 +465,16 @@
           "name": "Action",
           "description": "Action for this interval: charge, pv_charge, discharge or idle."
         }
+      }
+    }
+  },
+  "selector": {
+    "security": {
+      "options": {
+        "pair": "GX token pairing over TLS",
+        "password": "Username and password over TLS",
+        "plaintext": "Plaintext without credentials (insecure)",
+        "reuse": "Keep the saved TLS credentials"
       }
     }
   }

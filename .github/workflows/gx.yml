@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - "dev/gx/**"
+      - "custom_components/victron_charge_control/victron/**"
       - "!dev/gx/**/*.md"
       - ".github/workflows/gx.yml"
 

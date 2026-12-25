@@ -114,7 +114,11 @@ def configure_integration(client: Client) -> bool:
     flow = client.request("/api/config/config_entries/flow", {
         "handler": DOMAIN, "show_advanced_options": False,
     })
-    if flow.get("type") != "form" or flow.get("step_id") != "user":
+    if flow.get("type") == "menu":
+        flow = client.request(f"/api/config/config_entries/flow/{flow['flow_id']}", {
+            "next_step_id": "entities",
+        })
+    if flow.get("type") != "form" or flow.get("step_id") not in ("entities", "user"):
         raise RuntimeError(f"Unexpected integration setup response: {flow.get('type')}")
     result = client.request(f"/api/config/config_entries/flow/{flow['flow_id']}", ENTITIES)
     if result.get("type") != "create_entry":
