@@ -543,3 +543,19 @@ async def test_recovery_actions_explain_their_inputs_in_ha(gx, controller_hass):
                 assert translations[f"{key}.fields.{field}.description"]
         assert "Off" in translations[f"component.{DOMAIN}.services.release_gx_stop.description"]
         assert "Force" in translations[f"component.{DOMAIN}.services.resume_gx_mode.fields.confirm_force.name"]
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_guard_conflict_stop_preserves_reason_on_reload(gx, controller_hass):
+    hass = controller_hass
+    async with bound_entry(hass, gx) as entry:
+        await set_mode(hass, "manual")
+        async with connection(gx, "test-guard") as publisher:
+            publisher.publish("N/aabbccddeeff/system/0/DynamicEss/ChargeControlAcquired", '{"value":1}')
+            await eventually(lambda: hass.states.is_state(MODE, "off"))
+        stopped = await status(hass)
+        assert stopped["reason"] == "Dynamic ESS acquired control"
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        restored = await status(hass)
+        assert restored["reason"] == stopped["reason"]
+        assert restored["last_watchdog"] == stopped["last_watchdog"]

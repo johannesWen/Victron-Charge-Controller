@@ -13,6 +13,7 @@ from ..const import (
     DEFAULT_MIN_GRID_SETPOINT, DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
     MODE_OFF, RAM_REFRESH_SECONDS,
 )
+from .availability import GUARD_CONFLICTS
 from .client import GXClient
 from .commands import Command, Commands
 from .metrics import ROLES, Reading, Status
@@ -35,13 +36,7 @@ _RAM_FAILURE = "Two consecutive RAM verification failures"
 _STOP_REASONS = {
     _STORAGE_ERROR, "GX connection lost", "GX disconnected", "Incomplete GX configuration",
     _RAM_FAILURE, "Unexpected RAM setpoint confirmed by reread",
-    "RAM setpoint ownership uncertain", "External control", "Unknown Hub4 mode",
-    "Keep batteries charged", "Unknown BatteryLife state", "Dynamic ESS enabled",
-    "Unknown Dynamic ESS mode",
-    *(f"Charge slot {slot} {state}" for slot in range(5) for state in ("enabled", "unknown")),
-    *(f"{guard}{suffix}" for guard in (
-        "Dynamic ESS active", "Dynamic ESS acquired control", "Scheduled charge active",
-    ) for suffix in ("", " unknown")),
+    "RAM setpoint ownership uncertain", *GUARD_CONFLICTS,
 }
 
 
