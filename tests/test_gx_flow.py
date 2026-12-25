@@ -1,21 +1,51 @@
 """Read-only GX connection coverage through Home Assistant."""
 
 import asyncio
+from pathlib import Path
 from shutil import which
 from types import MappingProxyType
 from unittest.mock import patch
 
 import pytest
+from homeassistant import auth, loader
+from homeassistant.bootstrap import async_load_base_functionality
 from homeassistant.components import ssdp
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntries, ConfigEntry, ConfigEntryState
+from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import InvalidData
 from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
+from homeassistant.setup import async_setup_component
 
 from custom_components.victron_charge_control.const import DOMAIN
 from dev.gx.lab import fingerprint, simulator
 from dev.gx.tests.test_protocol import connection, eventually, traffic
 
 from .test_config_flow import flow_hass as flow_hass  # noqa: PLC0414
+
+
+@pytest.fixture
+async def controller_hass(tmp_path, unused_tcp_port):
+    """Load real HA services and platforms with no Victron entities or devices."""
+    (tmp_path / "custom_components").symlink_to(
+        Path(__file__).resolve().parents[1] / "custom_components", target_is_directory=True
+    )
+    hass = HomeAssistant(str(tmp_path))
+    hass.config.skip_pip = True
+    loader.async_setup(hass)
+    hass.config_entries = ConfigEntries(hass, {})
+    await loader.async_get_custom_components(hass)
+    assert await async_load_base_functionality(hass)
+    hass.auth = await auth.auth_manager_from_config(hass, [], [])
+    assert await async_setup_component(hass, "http", {
+        "http": {"server_host": "127.0.0.1", "server_port": unused_tcp_port},
+    })
+    try:
+        yield hass
+    finally:
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            if entry.state is ConfigEntryState.LOADED:
+                assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_stop(force=True)
 
 
 @pytest.fixture
