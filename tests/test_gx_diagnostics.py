@@ -59,3 +59,35 @@ async def test_status_distinguishes_settings_commands_observations_and_measureme
     assert result["capabilities"]["active_limit"] == "missing"
     assert "active_limit" in result["missing"]
     assert_redacted(result, installation)
+
+
+def websocket_status(hass, *, active=True, read=True, **extra):
+    from unittest.mock import MagicMock
+    from homeassistant.components.websocket_api import ActiveConnection
+
+    messages = []
+    user = MagicMock(is_admin=False, is_active=active)
+    user.permissions.access_all_entities.return_value = read
+    connection = ActiveConnection(MagicMock(), hass, messages.append, user, None, None)
+    connection.async_handle({"id": 1, "type": "victron_charge_control/gx_control_status", **extra})
+    response = messages[-1]
+    return json.loads(response) if isinstance(response, (str, bytes)) else response
+
+
+async def test_read_only_ws_obeys_permissions_returns_safe_status_and_stays_registered(
+    installation, controller_hass, gx,
+):
+    from dev.gx.tests.test_protocol import traffic
+
+    hass = controller_hass
+    assert websocket_status(hass, active=False)["error"]["code"] == "unauthorized"
+    assert websocket_status(hass, read=False)["error"]["code"] == "unauthorized"
+    assert websocket_status(hass, mode="manual")["error"]["code"] == "invalid_format"
+    payload = websocket_status(hass)["result"]
+    action = await status(hass)
+    for key in ("measured", "observed", "commands", "capabilities", "cleanup", "reason"):
+        assert payload[key] == action[key]
+    assert_redacted(payload, installation)
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
+    assert await hass.config_entries.async_unload(installation.entry_id)
+    assert websocket_status(hass)["error"]["code"] == "not_found"
