@@ -263,13 +263,16 @@ def load_manifest_version_from_bytes(manifest_data: bytes) -> str:
     return version.strip()
 
 
-def package_release(repository_root: Path, archive_path: Path, tag: str) -> None:
-    """Build and validate a release archive from a repository checkout.
+def package_release(
+    repository_root: Path, archive_path: Path, tag: str, *, verify_only: bool = False,
+) -> None:
+    """Validate a release archive against a checkout, building it by default.
 
     Args:
         repository_root: Root of the checked-out repository.
-        archive_path: ZIP file to create.
+        archive_path: ZIP file to create or inspect.
         tag: Release tag whose version must match the manifest.
+        verify_only: Validate an existing ZIP without replacing it.
     """
     integration_dir = repository_root / INTEGRATION_RELATIVE_PATH
     manifest_path = integration_dir / MANIFEST_FILENAME
@@ -299,7 +302,8 @@ def package_release(repository_root: Path, archive_path: Path, tag: str) -> None
     except subprocess.CalledProcessError as error:
         raise ReleasePackageError("Release checkout must match HEAD") from error
     build = {"tag": tag, "commit": commit}
-    create_release_archive(integration_dir, archive_path, build=build)
+    if not verify_only:
+        create_release_archive(integration_dir, archive_path, build=build)
     validate_release_archive(archive_path, integration_dir, manifest_version, build=build)
 
 
@@ -322,7 +326,10 @@ def parse_args() -> argparse.Namespace:
         "--archive",
         type=Path,
         default=repository_root / DEFAULT_ARCHIVE_FILENAME,
-        help="Output ZIP path",
+        help="ZIP path",
+    )
+    parser.add_argument(
+        "--verify-only", action="store_true", help="Check an existing ZIP without writing it",
     )
     return parser.parse_args()
 
@@ -335,6 +342,7 @@ def main() -> int:
             repository_root=args.repository_root.resolve(),
             archive_path=args.archive.resolve(),
             tag=args.tag,
+            verify_only=args.verify_only,
         )
     except (OSError, ReleasePackageError, subprocess.CalledProcessError) as error:
         print(f"::error::{error}", file=sys.stderr)
