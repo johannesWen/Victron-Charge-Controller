@@ -486,7 +486,7 @@ for (const commit of [true, false]) test(`threshold drag preserves Lit label nod
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const instance = card(), calls = [];
   instance.setConfig({ entity_prefix: 'garage' });
-  instance.hass.callService = (...args) => { calls.push(args); return Promise.resolve(); };
+  instance.hass.callService = async (domain, service, data) => { calls.push([domain, service, data]); };
   instance.classList = { add() {}, remove() {} };
   instance._addThresholdDragListeners = () => {};
   instance._removeThresholdDragListeners = () => {};

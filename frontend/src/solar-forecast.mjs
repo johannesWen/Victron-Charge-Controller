@@ -130,6 +130,6 @@ export class ForecastPoller extends WebSocketPoller {
           : 'PV forecast unavailable (check integration support and connection)';
         return { usable: false, reason };
       }
-    }, onState, 60000, { usable: false, reason: 'Home Assistant disconnected' });
+    }, onState, 60000, { offline: { usable: false, reason: 'Home Assistant disconnected' } });
   }
 }

@@ -20,6 +20,7 @@ from dev.gx.tests.test_protocol import eventually, traffic
 
 from .conftest import MOCK_CONFIG_DATA
 from .test_gx_actions import MODE, OPTIMIZED, reject_operator_script, set_mode, status
+from .test_gx_diagnostics import websocket_status
 from .test_gx_flow import controller_hass as controller_hass, gx as gx, gx_entry, connect_gx, finish_review
 from .test_gx_replay import HOLD, writes as writes
 from .test_tariffs import BUY, priced_actions, publish_intervals, set_tariff
@@ -283,7 +284,9 @@ async def test_stay_off_rejects_automations_until_user_selects_auto(controller_h
     assert result["type"] == "create_entry"
     assert await hass.config_entries.async_reload(entry.entry_id)
     assert not ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
-    assert (await status(hass))["resume_mode"] is None
+    payload = websocket_status(hass)["result"]
+    assert payload["resume_mode"] is None
+    assert payload["requires_manual_activation"] is True
     await set_mode(hass, "off")
     with pytest.raises(ServiceValidationError):
         await set_mode(hass, "force_discharge")
@@ -301,7 +304,9 @@ async def test_stay_off_rejects_automations_until_user_selects_auto(controller_h
     await eventually(lambda: priced_actions(hass) == ["charge", "idle"])
     assert (await status(hass))["mode"] == "auto"
     await set_mode(hass, "off")
-    assert (await status(hass))["mode"] == "off"
+    payload = websocket_status(hass)["result"]
+    assert payload["mode"] == "off"
+    assert payload["requires_manual_activation"] is False
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
