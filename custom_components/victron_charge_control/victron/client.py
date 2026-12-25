@@ -96,6 +96,15 @@ class GXClient:
             return self._session.generation
         return None
 
+    @property
+    def channels(self) -> dict[str, bool]:
+        """Report transport health separately from synchronization and freshness."""
+        session = self._session
+        return {
+            "hub": bool(session and session.hub and session.hub.connected),
+            "observer": bool(session and session._reader.is_connected()),
+        }
+
     def instance(self, role: str) -> str | None:
         """Return the selected service instance for a target."""
         if role not in _WRITABLE:
