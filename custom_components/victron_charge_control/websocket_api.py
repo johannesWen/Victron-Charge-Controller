@@ -48,7 +48,7 @@ def websocket_gx_status(
     if not coordinator:
         connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, "Controller is not loaded")
         return
-    connection.send_result(msg["id"], gx_status(coordinator.config_entry.runtime_data))
+    connection.send_result(msg["id"], gx_status(coordinator.config_entry.runtime_data, admin=user.is_admin))
 
 
 @callback

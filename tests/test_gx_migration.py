@@ -341,3 +341,40 @@ async def test_missing_recovery_minimum_reopens_setup_before_resolving_override(
         assert result["next_flow"][0] == "config_flow"
         hass.config_entries.flow.async_abort(result["next_flow"][1])
         assert not any(path.startswith("W/") for _, path in traffic(gx))
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_resume_action_is_direct_one_time_and_confirms_force(controller_hass, gx, writes):
+    hass = controller_hass
+    entry = await upgrade(hass, gx, mode="force_charge")
+    user = await hass.auth.async_create_user("Operator")
+    operator = Context(user_id=user.id)
+
+    async def resume(context, mode="force_charge", confirm=True):
+        await hass.services.async_call(
+            DOMAIN, "resume_gx_mode", {"mode": mode, "confirm_force": confirm},
+            blocking=True, context=context,
+        )
+
+    with pytest.raises(ServiceValidationError):
+        await resume(operator)
+    await bind(hass, gx, entry)
+    for context in (None, Context(user_id=user.id, parent_id="automation")):
+        with pytest.raises(ServiceValidationError):
+            await resume(context)
+    with pytest.raises(ServiceValidationError):
+        await resume(operator, mode="auto")
+    with pytest.raises(ServiceValidationError):
+        await resume(operator, confirm=False)
+    assert hass.states.is_state(MODE, "off")
+    assert writes == []
+    await resume(operator)
+    await eventually(lambda: entry.runtime_data.status.readings["ram"].value == 3000)
+    assert hass.states.is_state(MODE, "force_charge")
+    assert not ir.async_get(hass).async_get_issue(DOMAIN, f"gx_resume_{entry.entry_id}")
+    await set_mode(hass, "off")
+    with pytest.raises(ServiceValidationError):
+        await resume(operator)
+    assert hass.states.is_state(MODE, "off")
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert not hass.services.has_service(DOMAIN, "resume_gx_mode")

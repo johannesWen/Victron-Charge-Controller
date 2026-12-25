@@ -439,6 +439,21 @@
     }
   },
   "exceptions": {
+    "direct_operator": {
+      "message": "Use a direct administrator action to release a safety stop or resume the previous mode."
+    },
+    "release_blocked": {
+      "message": "Resolve the GX fault and wait for cleanup to finish before releasing the safety stop."
+    },
+    "stop_changed": {
+      "message": "The safety stop has changed. Check the current GX control status before trying again."
+    },
+    "resume_blocked": {
+      "message": "Complete setup and check the previous mode, GX readings, safety stops and pending cleanup before resuming."
+    },
+    "confirm_force": {
+      "message": "Confirm forced operation before resuming Force Charge or Force Discharge."
+    },
     "writable_entity_conflict": {
       "message": "Select separate entities for the grid setpoints, feed-in and discharge limits, and the GX minimum SOC reference."
     },
@@ -518,6 +533,30 @@
         "mode": {
           "name": "Mode",
           "description": "Choose Off, Auto, Manual, Force Charge or Force Discharge."
+        }
+      }
+    },
+    "release_gx_stop": {
+      "name": "Release GX safety stop to Off",
+      "description": "After resolving the fault and verifying cleanup, release this stop and stay Off. Select a mode separately. Requires a direct administrator action.",
+      "fields": {
+        "stop_id": {
+          "name": "Safety stop ID",
+          "description": "Copy stop_id from Get GX control status after reviewing the current stop."
+        }
+      }
+    },
+    "resume_gx_mode": {
+      "name": "Resume previous GX mode",
+      "description": "Resume the mode offered after migration once. Auto keeps the saved plan. Requires a direct administrator action.",
+      "fields": {
+        "mode": {
+          "name": "Previous mode",
+          "description": "Choose the resume_mode shown by Get GX control status."
+        },
+        "confirm_force": {
+          "name": "Confirm Force Charge or Force Discharge",
+          "description": "Confirm that forced operation may start immediately, regardless of planned intervals."
         }
       }
     },

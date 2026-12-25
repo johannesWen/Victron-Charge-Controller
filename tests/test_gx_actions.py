@@ -8,10 +8,12 @@ import json
 import pytest
 import voluptuous as vol
 from homeassistant.components import persistent_notification
-from homeassistant.core import callback
+from homeassistant.core import Context, callback
 from homeassistant.data_entry_flow import InvalidData
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.service import async_get_all_descriptions
+from homeassistant.helpers.translation import async_get_translations
 from homeassistant.helpers.storage import Store
 
 from custom_components.victron_charge_control.const import DOMAIN
@@ -469,3 +471,61 @@ async def test_restored_stop_never_echoes_arbitrary_storage_text(gx, controller_
     assert stopped["last_watchdog"]["timestamp"] is None
     assert secret not in str(stopped)
     assert secret not in str(notifications)
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_release_action_requires_direct_operator_and_current_healthy_stop(gx, controller_hass):
+    hass = controller_hass
+    user = await hass.auth.async_create_user("Operator")
+    operator = Context(user_id=user.id)
+
+    async def release(stop, context):
+        await hass.services.async_call(
+            DOMAIN, "release_gx_stop", {"stop_id": stop}, blocking=True, context=context,
+        )
+
+    async with bound_entry(hass, gx) as entry:
+        await set_mode(hass, "manual")
+        await eventually(lambda: entry.runtime_data.status.readings["ram"].value == 0)
+        await gx.control(lost_soc=True)
+        await eventually(lambda: hass.states.is_state(MODE, "off"))
+        stopped = await status(hass)
+        stop_id = stopped["stop_id"]
+        assert stop_id and stopped["latched"]
+        with pytest.raises(ServiceValidationError):
+            await release(stop_id, operator)
+        await gx.control(lost_soc=False)
+        await eventually(lambda: not entry.runtime_data.control.blocker and not entry.runtime_data.control.cleanup)
+        before = [path for _, path in traffic(gx) if path.startswith("W/")]
+        for context in (None, Context(user_id=user.id, parent_id="automation")):
+            with pytest.raises(ServiceValidationError):
+                await release(stop_id, context)
+        with pytest.raises(ServiceValidationError):
+            await release("invalid", operator)
+        assert (await status(hass))["latched"]
+        await release(stop_id, operator)
+        released = await status(hass)
+        assert not released["latched"] and released["stop_id"] is None
+        assert released["mode"] == "off" and hass.states.is_state(MODE, "off")
+        assert released["last_watchdog"] == stopped["last_watchdog"]
+        assert [path for _, path in traffic(gx) if path.startswith("W/")] == before
+    assert not hass.services.has_service(DOMAIN, "release_gx_stop")
+
+
+async def test_recovery_actions_explain_their_inputs_in_ha(gx, controller_hass):
+    hass = controller_hass
+    async with bound_entry(hass, gx):
+        services = (await async_get_all_descriptions(hass))[DOMAIN]
+        translations = await async_get_translations(hass, "en", "services", [DOMAIN])
+        for action, fields in (
+            ("release_gx_stop", {"stop_id"}),
+            ("resume_gx_mode", {"mode", "confirm_force"}),
+        ):
+            assert set(services[action]["fields"]) == fields
+            key = f"component.{DOMAIN}.services.{action}"
+            assert translations[f"{key}.name"]
+            assert translations[f"{key}.description"]
+            for field in fields:
+                assert translations[f"{key}.fields.{field}.description"]
+        assert "Off" in translations[f"component.{DOMAIN}.services.release_gx_stop.description"]
+        assert "Force" in translations[f"component.{DOMAIN}.services.resume_gx_mode.fields.confirm_force.name"]

@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import monotonic
+from uuid import uuid4
 
 from ..const import (
     CONTROL_MODES, DEFAULT_IDLE_SETPOINT, DEFAULT_MAX_GRID_SETPOINT,
@@ -161,7 +162,7 @@ class Control:
         self._saved = state
         self._last_notice = None
         self.mode = MODE_OFF
-        self.stop_id = object()
+        self.stop_id = uuid4().hex
         self.last_watchdog: dict | None = None
         self.reason: str | None = None
         self.previous_mode: str | None = None
@@ -288,7 +289,7 @@ class Control:
         self._failed_ram = 0
         self.warnings.clear()
         if reason:
-            self.stop_id = object()
+            self.stop_id = uuid4().hex
             self.reason = reason
             self.previous_mode = self.mode
             self.last_watchdog = dict(
