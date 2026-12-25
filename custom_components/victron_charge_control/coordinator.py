@@ -135,6 +135,7 @@ from .decision import (
     resolve_published_action as decision_resolve_published_action,
     update_soc_hysteresis as decision_update_soc_hysteresis,
 )
+from .victron import is_direct_operator
 from .victron.control import Targets
 from .victron.metrics import MISSING, ROLES, Reading
 
@@ -720,11 +721,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     @property
     def battery_power_configured(self) -> bool:
-        return self._reading("battery_power").received_at is not None
+        return self._gx.battery_power_configured
 
     @property
     def hold_configured(self) -> bool:
-        return self._reading("hold").received_at is not None
+        return self.gx_reading("hold").received_at is not None
 
     @property
     def import_configured(self) -> bool:
@@ -734,7 +735,16 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def export_configured(self) -> bool:
         return bool(self._grid_feed_in_energy_entity or self._binding.get("meter") not in (None, "none"))
 
-    def _reading(self, role: str) -> Reading:
+    @property
+    def gx_connected(self) -> bool:
+        return self._gx.status is not None
+
+    @property
+    def last_gx_communication(self) -> datetime | None:
+        return self._gx.last_communication
+
+    def gx_reading(self, role: str) -> Reading:
+        """Return only native observations from the current synchronized session."""
         status = self._gx.status
         if status is None:
             return MISSING
@@ -784,7 +794,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def _power_report(self, role: str) -> PowerReport | None:
         """Read signed watts and the timestamp of this report, including repeats."""
         if role == "battery_power" or not self._grid_power_entity:
-            reading = self._reading(role)
+            reading = self.gx_reading(role)
             if reading.value is None:
                 return None
             return PowerReport(reading.value, self._report_time(reading.received_at))
@@ -825,14 +835,14 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     def _meter_ram_command(self) -> float | None:
         """Track an issued request until superseded by a fresh report."""
-        reading = self._reading("ram")
+        reading = self.gx_reading("ram")
         command = self._control.commands.latest.get("ram")
         if command and command.sent_at is not None and (
             reading.received_at is None or reading.received_at <= command.sent_at
         ):
             return None if command.failed else command.value
         if reading.state == "inactive" and self._last_ram_action == ACTION_IDLE:
-            return self._reading("permanent").value
+            return self.gx_reading("permanent").value
         return reading.value
 
     def _idle_site_baseline(self, command: float | None, report: PowerReport) -> bool:
@@ -2369,7 +2379,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     def _get_battery_soc(self) -> float | None:
         """Get current battery SOC, or None if unavailable."""
-        return self._reading("soc").value
+        return self.gx_reading("soc").value
 
     @staticmethod
     def _normalize_price_eur_per_kwh(
@@ -2398,7 +2408,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         """Return a positive meter delta and update the stored baseline."""
         last_kwh = getattr(self, last_attr)
         role = "import" if last_attr == "_last_grid_consumption_kwh" else "export"
-        value = get_entity_float(self.hass, entity_id, unit="kWh") if entity_id else self._reading(role).value
+        value = get_entity_float(self.hass, entity_id, unit="kWh") if entity_id else self.gx_reading(role).value
         new_last, delta = read_meter_delta(value, last_kwh)
         if new_last is not None:
             setattr(self, last_attr, new_last)
@@ -2516,7 +2526,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._last_action_demand = self._action_demand(*self._recovery_status(soc, gx_minimum))
 
     def _soc_readings(self) -> tuple[float | None, float | None]:
-        minimum = self._reading("minimum_soc").value if self._recovery_enabled else None
+        minimum = self.gx_reading("minimum_soc").value if self._recovery_enabled else None
         return self._get_battery_soc(), minimum
 
     def _recovery_target(self, gx_minimum: float) -> float:
@@ -2827,13 +2837,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 raise ServiceValidationError("Complete the GX migration in Repairs before selecting a mode")
             return
         if mode != MODE_OFF and requires_manual_activation(self.config_entry):
-            if not resume:
-                user = (
-                    await self.hass.auth.async_get_user(context.user_id)
-                    if context and context.user_id and not context.parent_id else None
-                )
-                if not user or not user.is_active or user.system_generated:
-                    raise ServiceValidationError("Select the first mode directly after GX setup")
+            if not resume and not await is_direct_operator(self.hass, context):
+                raise ServiceValidationError("Select the first mode directly after GX setup")
             status = self._gx.status
             if not status or not status.guards.clear or status.blockers:
                 raise ServiceValidationError("GX is not ready to resume")
@@ -2917,7 +2922,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self.data = replace(
                 self.data,
                 **self._control_fields(
-                    action, setpoint, calculation, reduced, price is None, self._reading("feed_in").value,
+                    action, setpoint, calculation, reduced, price is None, self.gx_reading("feed_in").value,
                 ),
             )
             self.async_update_listeners()
@@ -3030,7 +3035,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._update_cost_tracking(price_view.eur_per_kwh, price_view.export_eur_per_kwh)
         return self._build_snapshot(
             action=action, setpoint=setpoint, price_view=price_view, feed_in_active=reduced,
-            applied_feed_in=self._reading("feed_in").value, calculation=calculation,
+            applied_feed_in=self.gx_reading("feed_in").value, calculation=calculation,
         )
 
     def _step_decide(

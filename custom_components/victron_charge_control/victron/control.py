@@ -4,16 +4,19 @@ import asyncio
 import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from time import monotonic
+from uuid import uuid4
 
 from ..const import (
     CONTROL_MODES, DEFAULT_IDLE_SETPOINT, DEFAULT_MAX_GRID_SETPOINT,
     DEFAULT_MIN_GRID_SETPOINT, DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
     MODE_OFF, RAM_REFRESH_SECONDS,
 )
+from .availability import GUARD_CONFLICTS
 from .client import GXClient
-from .commands import Commands
-from .metrics import Reading, Status
+from .commands import Command, Commands
+from .metrics import ROLES, Reading, Status
 
 
 @dataclass(frozen=True)
@@ -29,6 +32,67 @@ class Targets:
 
 
 _STORAGE_ERROR = "Uncertain GX control storage"
+_RAM_FAILURE = "Two consecutive RAM verification failures"
+_STOP_REASONS = {
+    _STORAGE_ERROR, "GX connection lost", "GX disconnected", "Incomplete GX configuration",
+    _RAM_FAILURE, "Unexpected RAM setpoint confirmed by reread",
+    "RAM setpoint ownership uncertain", *GUARD_CONFLICTS,
+}
+
+
+def _stop_reason(reason: str) -> str:
+    """Only restore controller-generated messages from a saved stop."""
+    if reason.startswith("Unavailable GX readings: "):
+        if all(key in ROLES for key in reason.removeprefix("Unavailable GX readings: ").split(", ")):
+            return reason
+    elif all(part in _STOP_REASONS for part in reason.split(", ")):
+        return reason
+    return "Unknown GX safety stop"
+
+
+def _valid_ram_failure(command) -> bool:
+    """Never re-publish arbitrary fields from stored command or observation data."""
+    def number(value) -> bool:
+        return type(value) in (float, int) and -math.inf < value < math.inf
+
+    if not (
+        isinstance(command, dict)
+        and command.keys() == {"role", "state", "requested", "value", "reads", "reason", "observation"}
+        and command["role"] == "ram" and command["state"] in ("failed", "timeout", "mismatch")
+        and command["reason"] in (
+            None, "Lost GX session", "Lost GX session or target", "GX read failed", "GX write failed",
+        )
+        and number(command["requested"])
+        and (command["value"] is None or type(command["value"]) is int)
+        and type(command["reads"]) is int and 0 <= command["reads"] <= 2
+    ):
+        return False
+    seen = command["observation"]
+    return seen is None or (
+        isinstance(seen, dict) and seen.keys() == {"value", "state", "age"}
+        and (seen["value"] is None or number(seen["value"]))
+        and seen["state"] in ("valid", "inactive", "malformed", "removed", "invalid", "stale")
+        and number(seen["age"]) and seen["age"] >= 0
+    )
+
+
+def _watchdog_event(event) -> dict | None:
+    """Keep only recognized fields and canonical UTC times in published history."""
+    if (
+        not isinstance(event, dict) or not isinstance(event.get("reason"), str)
+        or event.get("previous_mode") not in CONTROL_MODES
+    ):
+        return None
+    timestamp = event.get("timestamp")
+    if timestamp is not None:
+        try:
+            timestamp = datetime.fromisoformat(timestamp).astimezone(UTC).isoformat()
+        except (ValueError, TypeError, OverflowError):
+            timestamp = None
+    restored = dict(reason=_stop_reason(event["reason"]), previous_mode=event["previous_mode"], timestamp=timestamp)
+    if restored["reason"] == _RAM_FAILURE and _valid_ram_failure(event.get("command")):
+        restored["command"] = event["command"]
+    return restored
 
 
 def _cap_export(target: int | float, limit: int | float | None) -> int | float:
@@ -41,11 +105,11 @@ def _validated_state(state: dict | None) -> dict | None:
     # Records predating price control contain only safety obligations.
     if not isinstance(state, dict) or not state:
         return state if state == {} else None
-    state = {"confirmed_limit": None, **state}
+    state = {"confirmed_limit": None, "last_watchdog": None, **state}
     if (
         state.keys() == {
             "reason", "previous_mode", "permanent", "conflict", "ram", "hold",
-            "feed_unverified", "confirmed_limit", "recheck_ram",
+            "feed_unverified", "confirmed_limit", "recheck_ram", "last_watchdog",
         }
         and (
             state["confirmed_limit"] is None
@@ -65,8 +129,40 @@ def _validated_state(state: dict | None) -> dict | None:
         and (not state["recheck_ram"] or state["ram"] is not None and not state["conflict"])
         and type(state["conflict"]) is bool and type(state["hold"]) is bool
     ):
+        state["last_watchdog"] = _watchdog_event(state["last_watchdog"])
+        if state["reason"]:
+            state["reason"] = _stop_reason(state["reason"])
+            if not state["last_watchdog"]:
+                state["last_watchdog"] = dict(
+                    reason=state["reason"], previous_mode=state["previous_mode"], timestamp=None,
+                )
         return state
     return None
+
+
+def _cleanup_targets(reset_ram: bool, permanent: bool, hold: bool) -> tuple[str, ...]:
+    pending = []
+    if reset_ram or permanent:
+        pending.append("permanent")
+    if reset_ram:
+        pending.append("ram")
+    if hold:
+        pending.append("hold")
+    return tuple(pending)
+
+
+def saved_safety_status(state: dict | None) -> dict | None:
+    """Expose saved evidence without constructing a controller or scheduling work."""
+    if not (state := _validated_state(state)):
+        return None
+    return {
+        "reason": state["reason"],
+        "previous_mode": state["previous_mode"],
+        "latched": state["reason"] is not None,
+        "conflict": state["conflict"],
+        "last_watchdog": state["last_watchdog"],
+        "cleanup": list(_cleanup_targets(state["ram"] is not None, state["permanent"], state["hold"])),
+    }
 
 
 def can_retire_state(state: dict | None, resolved: bool) -> bool:
@@ -123,7 +219,8 @@ class Control:
         self._saved = state
         self._last_notice = None
         self.mode = MODE_OFF
-        self.stop_id = object()
+        self.stop_id = uuid4().hex
+        self.last_watchdog: dict | None = None
         self.reason: str | None = None
         self.previous_mode: str | None = None
         self.conflict = False
@@ -133,6 +230,7 @@ class Control:
             if (state := _validated_state(state)) is not None:
                 self.reason = state["reason"]
                 self.previous_mode = state["previous_mode"]
+                self.last_watchdog = state["last_watchdog"]
                 self.conflict = state["conflict"]
                 self._ram = self._issued_ram = state["ram"]
                 self._hold = self._issued_hold = self._releasing = self._restored_hold = state["hold"]
@@ -198,19 +296,15 @@ class Control:
         if self.mode != MODE_OFF:
             return ()
         saved = self._saved or {}
-        pending = []
-        reset = self._ram is not None or saved.get("ram") is not None
-        if reset or self._permanent or saved.get("permanent"):
-            pending.append("permanent")
-        if reset:
-            pending.append("ram")
-        if self._hold or saved.get("hold"):
-            pending.append("hold")
-        return tuple(pending)
+        return _cleanup_targets(
+            self._ram is not None or saved.get("ram") is not None,
+            self._permanent or saved.get("permanent"),
+            self._hold or saved.get("hold"),
+        )
 
     def _record(self) -> dict:
         return dict(
-            reason=self.reason, previous_mode=self.previous_mode,
+            reason=self.reason, previous_mode=self.previous_mode, last_watchdog=self.last_watchdog,
             permanent=self._permanent, conflict=self.conflict, ram=self._ram, hold=self._hold,
             feed_unverified=self._feed_unverified, confirmed_limit=self._confirmed_limit,
             recheck_ram=self._deviation is not None and not self.conflict,
@@ -237,7 +331,7 @@ class Control:
         while self._saving:
             await asyncio.shield(self._saving)
 
-    def _stop(self, reason: str | None = None) -> None:
+    def _stop(self, reason: str | None = None, *, failure: Command | None = None) -> None:
         # A safety event can interrupt the store before publication.
         if self._saved is not None:
             self._hold = self._issued_hold
@@ -246,9 +340,14 @@ class Control:
         self._failed_ram = 0
         self.warnings.clear()
         if reason:
-            self.stop_id = object()
+            self.stop_id = uuid4().hex
             self.reason = reason
             self.previous_mode = self.mode
+            self.last_watchdog = dict(
+                reason=reason, previous_mode=self.mode, timestamp=datetime.now(UTC).isoformat(),
+            )
+            if failure:
+                self.last_watchdog["command"] = {"role": failure.role, **failure.evidence(self._clock())}
         self.mode = MODE_OFF
 
     def _verified_setting(self, role: str, reading: Reading) -> bool:
@@ -308,7 +407,7 @@ class Control:
             self._last_failure = ram.sequence
             self._failed_ram += 1
             if self._failed_ram >= 2:
-                self._stop("Two consecutive RAM verification failures")
+                self._stop(_RAM_FAILURE, failure=ram)
 
     def _ownership(self, status: Status) -> bool:
         """A single out-of-order report suspends dispatch until a fresh read."""
@@ -533,7 +632,7 @@ class Control:
                 elif not self.blocker:
                     self._active(status)
         outstanding = self.latched or self._hold or self._ram is not None or self._permanent
-        record = self._record() if outstanding or self._confirmed_limit is not None else {}
+        record = self._record() if outstanding or self._confirmed_limit is not None or self.last_watchdog else {}
         if self._saved is not None and not self._saving and record != self._saved:
             self._saving = asyncio.create_task(self._store(record))
         notice = (self.mode, self.reason, self.conflict, self.cleanup, self.blocker, self.warnings.copy())

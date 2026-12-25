@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
@@ -112,12 +113,15 @@ def require_non_empty_file(path: Path, description: str) -> None:
         raise ReleasePackageError(f"{description} is empty: {path}")
 
 
-def create_release_archive(integration_dir: Path, archive_path: Path) -> None:
+def create_release_archive(
+    integration_dir: Path, archive_path: Path, *, build: dict[str, str] | None = None,
+) -> None:
     """Create a ZIP whose root contains the integration files.
 
     Args:
         integration_dir: Directory containing the integration manifest.
         archive_path: ZIP file to create or replace.
+        build: Tag and checkout commit for diagnostics in a packaged release.
 
     Raises:
         ReleasePackageError: If the integration directory is missing or has no
@@ -133,7 +137,11 @@ def create_release_archive(integration_dir: Path, archive_path: Path) -> None:
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     archive_path.unlink(missing_ok=True)
     with ZipFile(archive_path, mode="w", compression=ZIP_DEFLATED) as archive:
+        if build:
+            archive.writestr("build.json", json.dumps(build))
         for source_path in files:
+            if source_path == integration_dir / "build.json":
+                continue  # Never reuse metadata left over from an older package.
             archive.write(
                 source_path, source_path.relative_to(integration_dir).as_posix()
             )
@@ -258,7 +266,13 @@ def package_release(repository_root: Path, archive_path: Path, tag: str) -> None
     manifest_version = load_manifest_version(manifest_path)
     validate_release_version(tag, manifest_version)
     require_non_empty_file(card_path, "Built Lovelace card")
-    create_release_archive(integration_dir, archive_path)
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "HEAD"], cwd=repository_root, text=True,
+        ).strip()
+    except subprocess.CalledProcessError as error:
+        raise ReleasePackageError("Cannot identify the release checkout") from error
+    create_release_archive(integration_dir, archive_path, build={"tag": tag, "commit": commit})
     validate_release_archive(archive_path, integration_dir, manifest_version)
 
 

@@ -8,6 +8,7 @@ with verified TLS and a second observation-only connection for raw reports.
 
 import asyncio
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 import json
 import logging
@@ -88,6 +89,9 @@ class GXClient:
         self._expected = data.get("installation_id")
         self._session: _Session | None = None
         self._monitor: asyncio.Task | None = None
+        self.identity: GXIdentity | None = None
+        self.counters = {"connections": 0, "disconnects": 0, "failed_connections": 0}
+        self.last_error: str | None = None
 
     @property
     def generation(self) -> str | None:
@@ -95,6 +99,15 @@ class GXClient:
         if self._session and self._session.ready:
             return self._session.generation
         return None
+
+    @property
+    def channels(self) -> dict[str, bool]:
+        """Report transport health separately from synchronization and freshness."""
+        session = self._session
+        return {
+            "hub": bool(session and session.hub and session.hub.connected),
+            "observer": bool(session and session._reader.is_connected()),
+        }
 
     def instance(self, role: str) -> str | None:
         """Return the selected service instance for a target."""
@@ -151,6 +164,8 @@ class GXClient:
             self._data, self._expected, self._clock, self._known_guards.copy(), self._on_report
         )
         identity = await self._session.start()
+        self.identity = identity
+        self.counters["connections"] += 1
         self._known_guards = self._session.reports.known_guards
         self._next_refresh = self._clock() + 5
         return identity
@@ -164,16 +179,27 @@ class GXClient:
                 if self._clock() >= self._next_refresh:
                     self._next_refresh = self._session.refresh()
                 await asyncio.sleep(0.1)
+            if self.counters["connections"] > self.counters["disconnects"]:
+                self.counters["disconnects"] += 1
+                channels = self.channels
+                self.last_error = next(
+                    (f"{key}_disconnected" for key, up in channels.items() if not up),
+                    "lost_synchronization",
+                )
             await self._session.stop()
             await asyncio.sleep(delay)
             try:
                 await self._open()
             except (AuthenticationError, TrustError):
+                self.counters["failed_connections"] += 1
+                self.last_error = "authentication_or_trust"
                 await self._session.stop()
                 if self._on_auth_failed:
                     self._on_auth_failed()
                 return
             except (ConnectionError, IdentityError, UnsupportedFirmware):
+                self.counters["failed_connections"] += 1
+                self.last_error = "reconnect_failed"
                 delay = min(delay * 2, 60)
             else:
                 delay = 1
@@ -187,6 +213,9 @@ class GXClient:
         if self._session:
             await self._session.stop()
             self._session = None
+
+
+_gx_logging = ContextVar("gx_logging", default=False)
 
 
 class _Session:
@@ -218,6 +247,20 @@ class _Session:
         self.values: dict[str, Any] = {}
         self.hub: Hub | None = None
         self._ready = False
+        self._filtered: set[logging.Logger] = set()
+        self._hub_thread: str | None = None
+
+    def _safe_record(self, record: logging.LogRecord) -> bool:
+        """Hub logs raw payloads and credentials, including exception chains."""
+        if _gx_logging.get() or (self._hub_thread and record.threadName == self._hub_thread):
+            return False
+        message = record.getMessage()
+        if self._expected and self._expected in message:
+            return False
+        return not any(
+            secret and secret in message
+            for secret in (self._data.get(key) for key in ("host", "username", "password"))
+        )
 
     @property
     def ready(self) -> bool:
@@ -302,16 +345,11 @@ class _Session:
         for path in RUNTIME_GUARD_PATHS:
             reader.publish(f"R/{installation}/{path}", b"")
 
-        # Hub logs the username during construction and connect. Suppress
-        # records containing our credentials only while it sets up auth.
-        def safe_record(record: logging.LogRecord) -> bool:
-            return not any(
-                secret and secret in record.getMessage()
-                for secret in (data.get("username"), data.get("password"))
-            )
-
-        logger = logging.getLogger("victron_mqtt.hub")
-        logger.addFilter(safe_record)
+        # Child logger records bypass filters on the package logger.
+        self._filtered = logging.getLogger("victron_mqtt").getChildren()
+        for logger in self._filtered:
+            logger.addFilter(self._safe_record)
+        token = _gx_logging.set(True)
         try:
             self.hub = Hub(
                 host=data["host"],
@@ -323,10 +361,21 @@ class _Session:
                 installation_id=installation,
                 update_frequency_seconds=0,
             )
+            # Hub's public keepalive echo is <client ID>-<counter>. Identify
+            # this Paho worker before its first (possibly payload-only) log.
+            try:
+                options = json.loads(self.hub.generate_keepalive_options(force=True))
+                echo = options["keepalive-options"][0]["full-publish-completed-echo"]
+                client = re.fullmatch(r"(victron_mqtt-[a-zA-Z0-9]+-\d+)-\d+", echo)
+            except (ValueError, KeyError, TypeError, IndexError):
+                client = None
+            if not client:
+                raise ConnectionError("Cannot identify GX logging thread")
+            self._hub_thread = f"paho-mqtt-client-{client[1]}"
             await self.hub.connect()
+            await self.hub.wait_for_first_refresh()
         finally:
-            logger.removeFilter(safe_record)
-        await self.hub.wait_for_first_refresh()
+            _gx_logging.reset(token)
         await self._full.wait()
         if self._failure:
             raise self._failure
@@ -434,5 +483,10 @@ class _Session:
         self._reader.on_disconnect = None
         self._reader.disconnect()
         await asyncio.to_thread(self._reader.loop_stop)
-        if self.hub:
-            await self.hub.disconnect()
+        try:
+            if self.hub:
+                await self.hub.disconnect()
+        finally:
+            for logger in self._filtered:
+                logger.removeFilter(self._safe_record)
+            self._filtered.clear()
