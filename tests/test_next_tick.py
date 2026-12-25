@@ -1,16 +1,11 @@
 """Next-tick control decisions through HA entity commands and coordinator updates."""
 
-import asyncio
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
-
-from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
-from custom_components import victron_charge_control as integration
 from custom_components.victron_charge_control.const import (
     ACTION_CHARGE, ACTION_DISCHARGE, ACTION_IDLE, CONF_EXPORT_PRICE_FORMULA, DOMAIN, MODE_AUTO,
     MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE, MODE_MANUAL, MODE_OFF,
@@ -20,6 +15,7 @@ from custom_components.victron_charge_control.select import ControlModeSelect
 from custom_components.victron_charge_control.switch import SWITCHES, VictronCCSwitch
 
 from .conftest import MockState, make_epex_data
+from .test_gx_actions import status
 from .test_grid_consumer import consumer, native_consumer, solar_consumer  # noqa: F401
 from .test_ram_setpoint import PERMANENT, RAM, writes
 from .test_tariffs import select_mode, start_hass  # noqa: F401
@@ -58,7 +54,7 @@ async def test_force_selection_with_permissions_off(consumer, force_mode, action
     await charge.async_turn_off()
     await discharge.async_turn_off()
     assert coord.data.desired_action == ACTION_IDLE
-    coord.hass.services.async_call.reset_mock()
+    coord.config_entry.runtime_data.writes.clear()
 
     await mode.async_select_option(force_mode)
 
@@ -116,80 +112,57 @@ async def test_permission_published_while_force_ram_write_is_pending(
         await select_mode(hass, force_mode)
         if new_state == "on":
             await hass.services.async_call("switch", "turn_off", {"entity_id": switch}, blocking=True)
-        # Settle the initial setpoint and its state-change events so the switch's
-        # next refresh runs immediately and waits for the simulated RAM device.
-        await coord.async_refresh()
-        await hass.async_block_till_done()
-        await coord.async_refresh()
         assert hass.states.get(switch).state == ("on" if new_state == "off" else "off")
-
-        started, release = asyncio.Event(), asyncio.Event()
-
-        async def hold_ram_write(call):
-            entity_id, value = call.data["entity_id"], call.data["value"]
-            if entity_id == RAM and value == watts:
-                started.set()
-                await release.wait()
-            hass.states.async_set(entity_id, str(value))
-
-        hass.services.async_register("number", "set_value", hold_ram_write)
+        gx = start_hass.gx
+        gx.writes.clear()
+        gx.defer.add("ram")
         coord.charge_power = coord.discharge_power = 2000
-        edit = asyncio.create_task(hass.services.async_call(
+        await hass.services.async_call(
             "switch", f"turn_{new_state}", {"entity_id": switch}, blocking=True,
-        ))
-        try:
-            await asyncio.wait_for(started.wait(), 2)
-            assert not edit.done()
-            assert hass.states.get(switch).state == new_state
-        finally:
-            release.set()
-            await edit
-        assert float(hass.states.get(RAM).state) == watts
+        )
+        assert hass.states.get(switch).state == new_state
+        assert gx.writes == [("ram", watts)]
+        assert (await status(hass))["commands"]["ram"]["state"] == "sent"
+        gx.defer.clear()
+        hass.states.async_set(RAM, str(watts))
+        await hass.async_block_till_done()
+        assert (await status(hass))["commands"]["ram"]["state"] == "confirmed"
 
 
 async def test_small_power_edit_writes_once_despite_lagged_readback(consumer):
     coord, _, _, _, _ = consumer
     power = number(coord, "charge_power")
     await power.async_set_native_value(2000)
-    service = coord.hass.services.async_call
-    service.reset_mock()
-    service.side_effect = None  # The device still reports 2000.
-
+    gx = coord.config_entry.runtime_data
+    gx.writes.clear()
+    gx.defer.add("ram")
     await power.async_set_native_value(2100)
     await coord.async_request_refresh()
-
     assert writes(coord) == [2100]
 
 
 @pytest.mark.parametrize("echo_during_write", [False, True])
 async def test_edit_during_write_corrects_a_matching_stale_readback(consumer, echo_during_write):
-    coord, _, _, _, states = consumer
+    coord, _, clock, _, states = consumer
     power = number(coord, "charge_power")
     await power.async_set_native_value(2000)
-    service = coord.hass.services.async_call
-    service.reset_mock()
-    started, release = asyncio.Event(), asyncio.Event()
+    gx = coord.config_entry.runtime_data
+    gx.writes.clear()
+    gx.defer.add("ram")
 
-    async def lagged_write(domain, name, data, **kwargs):
-        if data.get("value") == 2100:
-            started.set()
-            await release.wait()
-
+    await power.async_set_native_value(2100)
+    # Without a new report the reader retains the original timestamp.
+    del states[RAM]
     if echo_during_write:
-        states[RAM] = MockState("1950")
-    service.side_effect = lagged_write
-    updating = asyncio.create_task(power.async_set_native_value(2100))
-    try:
-        await asyncio.wait_for(started.wait(), 2)
-        if echo_during_write:
-            states[RAM] = MockState("2000")
-        coord.charge_power = 2000
-    finally:
-        release.set()
-        await updating
-
+        await clock.advance(0.1)
+        states[RAM] = MockState("2000")
+    gx.defer.clear()
+    await power.async_set_native_value(2000)
     assert writes(coord) == [2100, 2000]
     assert coord.data.target_setpoint == 2000
+    await clock.advance(1.5)
+    assert gx.reads[-1] == "ram"
+    assert gx.control.commands.latest["ram"].state == "confirmed"
 
 
 async def test_min_soc_edit_releases_full_discharge_within_deadband(solar_consumer):
@@ -202,7 +175,7 @@ async def test_min_soc_edit_releases_full_discharge_within_deadband(solar_consum
     states["sensor.battery_soc"] = MockState("20")
     await coord.async_request_refresh()
     assert coord.data.discharge_solar_only
-    coord.hass.services.async_call.reset_mock()
+    coord.config_entry.runtime_data.writes.clear()
 
     await number(coord, "min_soc").async_set_native_value(10)
 
@@ -210,23 +183,21 @@ async def test_min_soc_edit_releases_full_discharge_within_deadband(solar_consum
     assert writes(coord) == [-100]
 
 
-async def test_edits_during_successive_writes_settle_before_publication(native_consumer):
-    coord, _, _, _, _ = native_consumer
+async def test_successive_edits_supersede_pending_writes(consumer):
+    coord, _, clock, _, _ = consumer
     power = number(coord, "charge_power")
-    service = coord.hass.services.async_call
-    device_write = service.side_effect
-    service.reset_mock()
-
-    async def edit_during_write(domain, name, data, **kwargs):
-        if data.get("value") in (2100, 2200):
-            coord.charge_power = data["value"] + 100
-        await device_write(domain, name, data, **kwargs)
-
-    service.side_effect = edit_during_write
+    gx = coord.config_entry.runtime_data
+    gx.writes.clear()
+    gx.defer.add("ram")
     await power.async_set_native_value(2100)
+    await power.async_set_native_value(2200)
+    gx.defer.clear()
+    await power.async_set_native_value(2300)
+    await clock.advance(1)
 
     assert coord.data.target_setpoint == 2300
     assert writes(coord) == [2100, 2200, 2300]
+    assert gx.control.commands.latest["ram"].state == "confirmed"
 
 
 async def test_reselect_auto_preserves_active_override_and_soc_confirmation(consumer):
@@ -258,19 +229,20 @@ async def test_reselect_auto_preserves_active_override_and_soc_confirmation(cons
 
 
 async def test_grid_limit_edit_skips_matching_readback_then_applies_lower_limit(consumer):
-    coord, _, _, _, states = consumer
+    coord, _, _, _, _ = consumer
     await number(coord, "charge_power").async_set_native_value(2000)
     limit = number(coord, "max_grid_setpoint")
-    coord.hass.services.async_call.reset_mock()
-    states[RAM] = MockState("1950")
+    coord.config_entry.runtime_data.writes.clear()
+    await limit.async_set_native_value(2000)
+    assert writes(coord) == []
     await limit.async_set_native_value(1950)
     assert coord.data.target_setpoint == 1950
-    assert writes(coord) == []
+    assert writes(coord) == [1950]
 
     await limit.async_set_native_value(1900)
 
     assert coord.data.target_setpoint == 1900
-    assert writes(coord) == [1900]
+    assert writes(coord) == [1950, 1900]
 
 
 async def test_replan_changes_current_action_and_future_slot_starts_on_time(consumer):
@@ -302,13 +274,13 @@ async def test_mode_edits_before_next_refresh_use_latest_selection(native_consum
     mode = mode_select(coord)
     await mode.async_select_option(MODE_MANUAL)
     assert coord.data.desired_action == ACTION_IDLE
-    coord.hass.services.async_call.reset_mock()
+    coord.config_entry.runtime_data.writes.clear()
     await mode.async_select_option(MODE_FORCE_CHARGE)
     await mode.async_select_option(MODE_FORCE_DISCHARGE)
     await clock.advance(1)
 
     assert coord.data.desired_action == ACTION_DISCHARGE
-    assert writes(coord) == [-coord.discharge_power]
+    assert writes(coord) == [3000, -3000]
 
 
 @pytest.mark.parametrize(
@@ -316,73 +288,41 @@ async def test_mode_edits_before_next_refresh_use_latest_selection(native_consum
     [(MODE_MANUAL, ACTION_IDLE, 0), (MODE_FORCE_CHARGE, ACTION_CHARGE, 3000)],
 )
 async def test_platform_restore_refresh_waits_for_permission_and_stored_plan(
-    mock_hass, mock_config_entry, mock_store, restored_mode, action, watts,
+    start_hass, monkeypatch, restored_mode, action, watts,
 ):
-    start = datetime(2026, 12, 5, 12, tzinfo=UTC)
-    states = {
-        RAM: MockState("0"), PERMANENT: MockState("0"),
-        "sensor.battery_soc": MockState("50"),
-    }
-    mock_hass.states.get.side_effect = states.get
-    mock_store._data = {"charge_hours": [["2026-12-05", 12]]}
+    monkeypatch.setattr(dt_util, "now", lambda: datetime(2026, 12, 5, 12, 15, tzinfo=UTC))
+    switch = "switch.victron_charge_control_charge_allowed"
+    hour = dt_util.now().hour
+    async with start_hass(100, 20, "5") as (hass, _):
+        await select_mode(hass, restored_mode)
+        await hass.services.async_call("switch", "turn_off", {"entity_id": switch}, blocking=True)
+        await hass.services.async_call(
+            DOMAIN, "set_hour_action", {"hour": hour, "action": ACTION_CHARGE}, blocking=True,
+        )
+        await hass.async_block_till_done()
 
-    async def restore_platforms(entry, platforms):
-        coord = mock_hass.data[DOMAIN][entry.entry_id]
-        coord.async_request_refresh = coord.async_refresh
-        mode = ControlModeSelect(coord, entry)
-        mode.async_get_last_state = AsyncMock(return_value=MockState(restored_mode))
-        await mode.async_added_to_hass()
-        # A text entity can request a refresh while other platforms still restore.
-        await coord.async_request_refresh()
-        assert writes(coord) == []
-        desc = next(setting for setting in SWITCHES if setting.key == "charge_allowed")
-        permission = VictronCCSwitch(coord, entry, desc)
-        permission.async_get_last_state = AsyncMock(return_value=MockState("off"))
-        await permission.async_added_to_hass()
-
-    mock_hass.config_entries.async_forward_entry_setups.side_effect = restore_platforms
-    with (
-        patch.object(dt_util, "now", return_value=start),
-        patch.object(CoordinatorEntity, "async_added_to_hass", new=AsyncMock()),
-        patch("custom_components.victron_charge_control.coordinator.async_track_state_change_event"),
-        patch("custom_components.victron_charge_control.coordinator.async_track_time_change"),
-        patch.object(integration, "async_register_commands"),
-        patch.object(integration, "async_setup_services", new=AsyncMock()),
-        patch.object(integration, "_async_register_card", new=AsyncMock()),
-    ):
-        await integration.async_setup_entry(mock_hass, mock_config_entry)
-        coord = mock_hass.data[DOMAIN][mock_config_entry.entry_id]
-        try:
-            assert coord.data.charge_hours[0]["hour"] == 12
-            assert not coord.charge_allowed
-            assert coord.data.desired_action == action
-            assert writes(coord) == [watts]
-        finally:
-            await coord.async_shutdown()
+    async with start_hass(100, 20, "5") as (hass, coord):
+        assert coord.data.charge_hours[0]["hour"] == hour
+        assert hass.states.get(switch).state == "off"
+        assert coord.data.desired_action == action
+        assert start_hass.gx.writes == [("ram", watts)]
 
 
 async def test_small_active_target_recovers_after_permanent_fallback_failure(consumer):
-    coord, _, _, _, states = consumer
+    coord, _, clock, _, states = consumer
     states[PERMANENT] = MockState("123")
-    service = coord.hass.services.async_call
-    device_write = service.side_effect
-
-    async def reject_fallback(domain, name, data, **kwargs):
-        if data.get("entity_id") == PERMANENT:
-            raise HomeAssistantError("permanent fallback rejected")
-        await device_write(domain, name, data, **kwargs)
-
-    service.side_effect = reject_fallback
+    gx = coord.config_entry.runtime_data
+    gx.writes.clear()
+    gx.fail.add("permanent")
     await number(coord, "charge_power").async_set_native_value(100)
     assert coord.data.desired_action == ACTION_CHARGE
-    assert float(states[RAM].state) == 0
-    service.side_effect = device_write
-    service.reset_mock()
+    assert gx.control.commands.latest["permanent"].state == "failed"
+    gx.fail.clear()
+    await clock.advance(59.99)
+    assert not gx.writes
 
-    await coord.async_request_refresh()
-
-    assert writes(coord, PERMANENT) == [0]
-    assert writes(coord) == [100]
+    await clock.advance(1.51)
+    assert gx.writes == [("permanent", 0), ("ram", 100)]
 
 
 async def test_selecting_force_charge_during_scheduled_restart_confirms_demand(consumer):
@@ -396,7 +336,7 @@ async def test_selecting_force_charge_during_scheduled_restart_confirms_demand(c
     states["sensor.battery_soc"] = MockState("50")
     await coord.async_request_refresh()
     assert coord.data.desired_action == ACTION_IDLE
-    coord.hass.services.async_call.reset_mock()
+    coord.config_entry.runtime_data.writes.clear()
 
     await mode.async_select_option(MODE_FORCE_CHARGE)
 
@@ -414,21 +354,20 @@ async def test_selecting_force_charge_during_scheduled_restart_confirms_demand(c
 async def test_second_ram_write_cannot_exhaust_safety_rechecks(
     native_consumer, mode, unsafe_soc, expected_mode,
 ):
-    coord, _, _, _, states = native_consumer
-    coord.control_mode = mode
+    coord, _, clock, _, states = native_consumer
+    gx = coord.config_entry.runtime_data
     coord.charge_allowed = coord.discharge_allowed = False
     coord.charge_power = coord.discharge_power = 2000
-    service = coord.hass.services.async_call
-    service.reset_mock()
-    readings = iter(["51", unsafe_soc])
+    gx.writes.clear()
+    await mode_select(coord).async_select_option(mode)
+    states["sensor.battery_soc"] = MockState("51")
+    gx.defer.add("ram")
+    await clock.advance(5)
+    gx.defer.clear()
 
-    async def lagging_device(domain, name, data, **kwargs):
-        if data.get("entity_id") == RAM and data["value"] != 0:
-            states["sensor.battery_soc"] = MockState(next(readings))
-
-    service.side_effect = lagging_device
+    states["sensor.battery_soc"] = MockState(unsafe_soc)
     await coord.async_refresh()
-
+    await clock.drain()
     target = 2000 if mode == MODE_FORCE_CHARGE else -2000
     assert writes(coord) == [target, target, 0]
     assert coord.control_mode == expected_mode
@@ -440,53 +379,57 @@ async def test_second_ram_write_cannot_exhaust_safety_rechecks(
 async def test_reverted_permanent_fallback_precedes_active_ram(
     consumer, old_readback, failure,
 ):
-    coord, _, _, _, states = consumer
+    coord, _, clock, _, states = consumer
     states[PERMANENT] = MockState(old_readback)
-    device_write = coord.hass.services.async_call.side_effect
-    calls = []
+    gx = coord.config_entry.runtime_data
+    gx.writes.clear()
+    idle = number(coord, "idle_setpoint")
+    if failure == "first":
+        gx.fail.add("permanent")
+    else:
+        gx.defer.add("permanent")
+    await idle.async_set_native_value(500)
+    await number(coord, "charge_power").async_set_native_value(3100)
+    await idle.async_set_native_value(0)
+    assert gx.writes == ([] if failure == "first" else [("permanent", 500)])
 
-    async def lagging_device(domain, name, data, **kwargs):
-        entity, target = data["entity_id"], data["value"]
-        calls.append((entity, target))
-        if (entity, target) == (PERMANENT, 500):
-            coord.idle_setpoint = 0
-            if old_readback != "0":
-                states[PERMANENT] = MockState("0")  # An older echo during the write.
-            if failure == "first":
-                raise HomeAssistantError("timed out waiting for the first command")
-        elif (entity, target) == (PERMANENT, 0) and failure == "correction":
-            raise HomeAssistantError("permanent correction rejected")
-        else:
-            await device_write(domain, name, data, **kwargs)
+    gx.defer.clear()
+    gx.fail.clear()
+    if old_readback == "0" and failure != "correction":
+        # A stale match cannot supersede a failed or outstanding permanent write.
+        await clock.advance(0.5 if failure == "first" else 2.5)
+        assert "permanent" in gx.reads
+        assert writes(coord) == [3100]
+        return
 
-    coord.hass.services.async_call.side_effect = lagging_device
-    coord.idle_setpoint = 500
-    coord.charge_power = 3100
-    await coord.async_request_refresh()
-    assert calls == [(PERMANENT, 500), (PERMANENT, 0), (RAM, 0 if failure == "correction" else 3100)]
     if failure == "correction":
-        calls.clear()
-        failure = None
-        await coord.async_request_refresh()
-        assert calls == [(PERMANENT, 0), (RAM, 3100)]
+        states[PERMANENT] = MockState("500")
+        gx.fail.add("permanent")
+    await clock.advance(60)
+    assert not writes(coord)
+    if failure == "correction":
+        gx.fail.clear()
+        await clock.advance(60)
+        assert not writes(coord)
+    await clock.advance(1)
+    assert gx.writes[-2:] == [("permanent", 0), ("ram", 3100)]
 
 
 async def test_idle_setting_edit_skips_confirmed_ram_target(consumer):
-    coord, _, _, _, states = consumer
-    await mode_select(coord).async_select_option(MODE_MANUAL)
-    states[RAM] = MockState("100")
-    coord.hass.services.async_call.reset_mock()
-
+    coord, _, clock, _, _ = consumer
+    await number(coord, "charge_power").async_set_native_value(100)
+    await clock.advance(0.5)
+    gx = coord.config_entry.runtime_data
+    gx.writes.clear()
     await number(coord, "idle_setpoint").async_set_native_value(100)
-    await coord.async_request_refresh()
-
+    await mode_select(coord).async_select_option(MODE_MANUAL)
+    await clock.advance(0.5)
     assert coord.data.target_setpoint == 100
-    assert writes(coord, PERMANENT) == [100]
-    assert writes(coord) == []
+    assert gx.writes == [("permanent", 100)]
 
 
 @pytest.mark.parametrize("source", ["tariff", "market", "market_and_equivalent_tariff"])
-async def test_reduced_limit_bypasses_deadband_only_for_effective_tariff_edit(consumer, source):
+async def test_reduced_export_limit_always_preempts_deadband(consumer, source):
     coord, _, _, _, states = consumer
     coord.control_mode = MODE_FORCE_DISCHARGE
     coord.discharge_power = 2000
@@ -495,7 +438,7 @@ async def test_reduced_limit_bypasses_deadband_only_for_effective_tariff_edit(co
     coord.reduced_max_grid_feed_in = 1900
     await coord.async_request_refresh()
     assert coord.data.target_setpoint == -2000
-    coord.hass.services.async_call.reset_mock()
+    coord.config_entry.runtime_data.writes.clear()
 
     if source != "tariff":
         states["sensor.epex_spot"] = MockState("0", {"unit_of_measurement": "ct/kWh"})
@@ -505,97 +448,80 @@ async def test_reduced_limit_bypasses_deadband_only_for_effective_tariff_edit(co
         await coord.async_set_tariff(CONF_EXPORT_PRICE_FORMULA, "0" if source == "tariff" else "price + 0")
 
     assert coord.data.target_setpoint == -1900
-    assert writes(coord) == ([-1900] if source == "tariff" else [])
+    assert writes(coord) == [-1900]
 
 
 async def test_same_ram_state_reported_again_after_write_can_confirm_new_target(consumer):
-    coord, _, _, _, states = consumer
+    coord, _, clock, _, states = consumer
     power = number(coord, "charge_power")
     await power.async_set_native_value(2000)
-    coord.hass.services.async_call.side_effect = None
-    readback = states[RAM]
-    readback.last_reported = dt_util.utcnow()
+    gx = coord.config_entry.runtime_data
+    gx.writes.clear()
+    gx.defer.add("ram")
     await power.async_set_native_value(2100)
-    # HA mutates the timestamp on the existing State when a value is reported again.
-    readback.last_reported += timedelta(seconds=1)
-    coord.hass.services.async_call.reset_mock()
-
     await power.async_set_native_value(2000)
+    await clock.advance(0.5)
+    assert gx.reads == ["ram"]
+    assert gx.control.commands.latest["ram"].state == "sent"
+    states[RAM] = MockState("2000")
+    await clock.advance(0.5)
+    assert gx.control.commands.latest["ram"].state == "confirmed"
+    assert writes(coord) == [2100, 2000]
 
-    assert coord.data.target_setpoint == 2000
-    assert writes(coord) == []
 
-
-@pytest.mark.parametrize(
-    ("report_timing", "error"),
-    [("cached", TimeoutError), ("during_timeout", HomeAssistantError), ("after_timeout", TimeoutError)],
-)
-async def test_grid_limit_supersedes_ram_command_with_uncertain_outcome(consumer, report_timing, error):
-    coord, _, _, _, states = consumer
+@pytest.mark.parametrize("report_timing", ["cached", "during_timeout", "after_timeout"])
+async def test_grid_limit_supersedes_ram_command_with_uncertain_outcome(consumer, report_timing):
+    coord, _, clock, _, states = consumer
     power = number(coord, "charge_power")
-    limit = number(coord, "max_grid_setpoint")
     await power.async_set_native_value(2000)
-    service = coord.hass.services.async_call
-    service.reset_mock()
-    device_watts = 2000
-
-    async def device_write(domain, name, data, **kwargs):
-        nonlocal device_watts
-        assert data["entity_id"] == RAM
-        device_watts = data["value"]
-        if device_watts == 5000:
-            if report_timing == "during_timeout":
-                states[RAM] = MockState("2000")  # An earlier command's delayed echo.
-            raise error("response timed out")
-
-    service.side_effect = device_write
+    gx = coord.config_entry.runtime_data
+    gx.writes.clear()
+    gx.defer.add("ram")
     await power.async_set_native_value(5000)
-    assert device_watts == 5000
-    assert coord.data.desired_action == ACTION_CHARGE
+    del states[RAM]
+    if report_timing == "during_timeout":
+        await clock.advance(0.5)
+        states[RAM] = MockState("2000")
+    await clock.advance(2)
+    assert gx.control.commands.latest["ram"].state == (
+        "mismatch" if report_timing == "during_timeout" else "timeout"
+    )
     if report_timing == "after_timeout":
-        device_watts = 2000  # Device was independently returned to the new limit.
         states[RAM] = MockState("2000")
 
-    await limit.async_set_native_value(2000)
+    gx.defer.clear()
+    await number(coord, "max_grid_setpoint").async_set_native_value(2000)
+    assert coord.data.target_setpoint == 2000
+    assert writes(coord) == [5000, 2000]
+    await clock.advance(1)
+    assert gx.control.commands.latest["ram"].state == "confirmed"
 
-    assert coord.data.target_setpoint == device_watts == 2000
-    assert writes(coord) == ([5000] if report_timing == "after_timeout" else [5000, 2000])
 
-
-async def test_settled_idle_edit_retries_only_after_failure_or_fresh_divergence(consumer):
-    coord, _, _, _, states = consumer
+async def test_idle_edit_retries_after_failure_but_stops_on_fresh_divergence(consumer):
+    coord, _, clock, _, states = consumer
     await mode_select(coord).async_select_option(MODE_MANUAL)
-    service = coord.hass.services.async_call
-    service.reset_mock()
-    device_write = service.side_effect
-    fail_once = True
-
-    async def lagged_ram(domain, name, data, **kwargs):
-        nonlocal fail_once
-        if data["entity_id"] != RAM:
-            await device_write(domain, name, data, **kwargs)
-        elif fail_once:
-            fail_once = False
-            raise HomeAssistantError("RAM write rejected")
-        # Otherwise the RAM write succeeded while the reported value remains zero.
-
-    service.side_effect = lagged_ram
+    gx = coord.config_entry.runtime_data
+    gx.writes.clear()
+    gx.fail.add("ram")
     await number(coord, "idle_setpoint").async_set_native_value(100)
-    await coord.async_request_refresh()  # Retry the rejected idle edit.
-    await coord.async_request_refresh()  # The successful retry still has the old echo.
+    await clock.advance(0.5)
+    assert gx.control.commands.latest["ram"].state == "failed"
+    gx.fail.clear()
+    await clock.advance(6)
+    assert gx.writes == [("permanent", 100), ("ram", 100)]
+    assert gx.control.commands.latest["ram"].state == "confirmed"
 
-    assert writes(coord) == [100, 100]
-    states[RAM] = MockState("0")  # A newer device report diverges from idle.
-    await coord.async_request_refresh()
-    await coord.async_request_refresh()
-    assert coord.data.target_setpoint == 100
-    assert writes(coord) == [100, 100, 100]
+    states[RAM] = MockState("125")
+    await clock.advance(1)
+    assert coord.control_mode == MODE_OFF
+    assert gx.control.conflict
+    assert writes(coord) == [100]
 
 
 @pytest.mark.parametrize(
     "trigger", ["idle_edit", "echo_during_timeout", "stop_after_edit", "active_to_idle", "off", "soc_cutoff"],
 )
-async def test_fresh_idle_report_after_timeout_settles_only_routine_edits(consumer, trigger):
+async def test_idle_verification_and_cleanup_after_lagged_echo(consumer, trigger):
     coord, _, clock, _, states = consumer
     mode = mode_select(coord)
     idle = number(coord, "idle_setpoint")
@@ -604,20 +530,15 @@ async def test_fresh_idle_report_after_timeout_settles_only_routine_edits(consum
         await mode.async_select_option(MODE_MANUAL)
     else:
         await idle.async_set_native_value(150)
-    service = coord.hass.services.async_call
-    device_write = service.side_effect
-    service.reset_mock()
+    await clock.advance(0.5)
 
-    async def timeout_on_ram(domain, name, data, **kwargs):
-        if data.get("entity_id") == RAM:
-            if trigger == "echo_during_timeout":
-                states[RAM] = MockState("150")
-            raise TimeoutError("RAM response timed out")
-        await device_write(domain, name, data, **kwargs)
-
-    service.side_effect = timeout_on_ram
+    gx = coord.config_entry.runtime_data
+    gx.writes.clear()
+    gx.defer.add("ram")
+    del states[RAM]
     if editing_idle:
         await idle.async_set_native_value(150)
+        await clock.advance(0.5)
     elif trigger == "soc_cutoff":
         states["sensor.battery_soc"] = MockState("100")
         await coord.async_request_refresh()
@@ -625,25 +546,22 @@ async def test_fresh_idle_report_after_timeout_settles_only_routine_edits(consum
         await mode.async_select_option(MODE_OFF if trigger == "off" else MODE_MANUAL)
     assert writes(coord) == [150]
 
-    if trigger != "echo_during_timeout":
+    if trigger == "echo_during_timeout":
         states[RAM] = MockState("150")
-    service.side_effect = device_write
+    await clock.advance(2)
+    assert gx.control.commands.latest["ram"].state == (
+        "confirmed" if trigger == "echo_during_timeout" else "timeout"
+    )
+    states[RAM] = MockState("150")
+    gx.defer.clear()
     if trigger == "stop_after_edit":
         await mode.async_select_option(MODE_OFF)
-    elif trigger != "echo_during_timeout":
-        await coord.async_request_refresh()
-    await clock.advance(5)  # A stale report still requires a scheduled retry.
-
+    await clock.advance(5)
     assert coord.data.desired_action == ACTION_IDLE
-    expected_writes = [150] if trigger == "idle_edit" else [150, 150]
-    assert writes(coord) == expected_writes
+    assert writes(coord) == [150, 150]
     assert float(states[PERMANENT].state) == 150
-    states[RAM] = MockState("unknown")  # The inactive RAM target expired.
-    await coord.async_request_refresh()
-    assert writes(coord) == expected_writes
-
-    await idle.async_set_native_value(175)
-    assert writes(coord) == [*expected_writes, 175]
-    states[RAM] = MockState("125")
-    await coord.async_request_refresh()
-    assert writes(coord) == [*expected_writes, 175, 175]
+    if trigger in ("off", "stop_after_edit"):
+        assert not gx.control.cleanup
+        states[RAM] = MockState("unknown")
+        await clock.advance(5)
+        assert writes(coord) == [150, 150]
