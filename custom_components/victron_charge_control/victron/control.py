@@ -4,6 +4,7 @@ import asyncio
 import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from time import monotonic
 
 from ..const import (
@@ -13,7 +14,7 @@ from ..const import (
 )
 from .client import GXClient
 from .commands import Commands
-from .metrics import Reading, Status
+from .metrics import ROLES, Reading, Status
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,43 @@ class Targets:
 
 
 _STORAGE_ERROR = "Uncertain GX control storage"
+_STOP_REASONS = {
+    _STORAGE_ERROR, "GX connection lost", "GX disconnected", "Incomplete GX configuration",
+    "Two consecutive RAM verification failures", "Unexpected RAM setpoint confirmed by reread",
+    "RAM setpoint ownership uncertain", "External control", "Unknown Hub4 mode",
+    "Keep batteries charged", "Unknown BatteryLife state", "Dynamic ESS enabled",
+    "Unknown Dynamic ESS mode",
+    *(f"Charge slot {slot} {state}" for slot in range(5) for state in ("enabled", "unknown")),
+    *(f"{guard}{suffix}" for guard in (
+        "Dynamic ESS active", "Dynamic ESS acquired control", "Scheduled charge active",
+    ) for suffix in ("", " unknown")),
+}
+
+
+def _stop_reason(reason: str) -> str:
+    """Only restore controller-generated messages from a saved stop."""
+    if reason.startswith("Unavailable GX readings: "):
+        if all(key in ROLES for key in reason.removeprefix("Unavailable GX readings: ").split(", ")):
+            return reason
+    elif all(part in _STOP_REASONS for part in reason.split(", ")):
+        return reason
+    return "Unknown GX safety stop"
+
+
+def _watchdog_event(event) -> dict | None:
+    """Keep only recognized fields and canonical UTC times in published history."""
+    if (
+        not isinstance(event, dict) or not isinstance(event.get("reason"), str)
+        or event.get("previous_mode") not in CONTROL_MODES
+    ):
+        return None
+    timestamp = event.get("timestamp")
+    if timestamp is not None:
+        try:
+            timestamp = datetime.fromisoformat(timestamp).astimezone(UTC).isoformat()
+        except (ValueError, TypeError, OverflowError):
+            timestamp = None
+    return dict(reason=_stop_reason(event["reason"]), previous_mode=event["previous_mode"], timestamp=timestamp)
 
 
 def _cap_export(target: int | float, limit: int | float | None) -> int | float:
@@ -41,11 +79,11 @@ def _validated_state(state: dict | None) -> dict | None:
     # Records predating price control contain only safety obligations.
     if not isinstance(state, dict) or not state:
         return state if state == {} else None
-    state = {"confirmed_limit": None, **state}
+    state = {"confirmed_limit": None, "last_watchdog": None, **state}
     if (
         state.keys() == {
             "reason", "previous_mode", "permanent", "conflict", "ram", "hold",
-            "feed_unverified", "confirmed_limit", "recheck_ram",
+            "feed_unverified", "confirmed_limit", "recheck_ram", "last_watchdog",
         }
         and (
             state["confirmed_limit"] is None
@@ -124,6 +162,7 @@ class Control:
         self._last_notice = None
         self.mode = MODE_OFF
         self.stop_id = object()
+        self.last_watchdog: dict | None = None
         self.reason: str | None = None
         self.previous_mode: str | None = None
         self.conflict = False
@@ -131,8 +170,11 @@ class Control:
         self.blocker: str | None = None
         if state != {}:
             if (state := _validated_state(state)) is not None:
-                self.reason = state["reason"]
+                self.reason = _stop_reason(state["reason"]) if state["reason"] else None
                 self.previous_mode = state["previous_mode"]
+                self.last_watchdog = _watchdog_event(state["last_watchdog"])
+                if self.reason and not self.last_watchdog:
+                    self.last_watchdog = dict(reason=self.reason, previous_mode=self.previous_mode, timestamp=None)
                 self.conflict = state["conflict"]
                 self._ram = self._issued_ram = state["ram"]
                 self._hold = self._issued_hold = self._releasing = self._restored_hold = state["hold"]
@@ -210,7 +252,7 @@ class Control:
 
     def _record(self) -> dict:
         return dict(
-            reason=self.reason, previous_mode=self.previous_mode,
+            reason=self.reason, previous_mode=self.previous_mode, last_watchdog=self.last_watchdog,
             permanent=self._permanent, conflict=self.conflict, ram=self._ram, hold=self._hold,
             feed_unverified=self._feed_unverified, confirmed_limit=self._confirmed_limit,
             recheck_ram=self._deviation is not None and not self.conflict,
@@ -249,6 +291,9 @@ class Control:
             self.stop_id = object()
             self.reason = reason
             self.previous_mode = self.mode
+            self.last_watchdog = dict(
+                reason=reason, previous_mode=self.mode, timestamp=datetime.now(UTC).isoformat(),
+            )
         self.mode = MODE_OFF
 
     def _verified_setting(self, role: str, reading: Reading) -> bool:
@@ -533,7 +578,7 @@ class Control:
                 elif not self.blocker:
                     self._active(status)
         outstanding = self.latched or self._hold or self._ram is not None or self._permanent
-        record = self._record() if outstanding or self._confirmed_limit is not None else {}
+        record = self._record() if outstanding or self._confirmed_limit is not None or self.last_watchdog else {}
         if self._saved is not None and not self._saving and record != self._saved:
             self._saving = asyncio.create_task(self._store(record))
         notice = (self.mode, self.reason, self.conflict, self.cleanup, self.blocker, self.warnings.copy())

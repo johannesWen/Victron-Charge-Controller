@@ -44,6 +44,7 @@ def gx_status(runtime: GXRuntime) -> dict:
         "latched": control.latched,
         "conflict": control.conflict,
         "reason": control.reason,
+        "last_watchdog": control.last_watchdog.copy() if control.last_watchdog else None,
         "previous_mode": control.previous_mode,
         "cleanup": list(control.cleanup),
         "blocker": "Complete GX setup in Repairs" if runtime.migration_pending else control.blocker,
