@@ -450,6 +450,63 @@
     }
   },
   "issues": {
+    "gx_migration": {
+      "title": "Connect this controller to your local GX",
+      "description": "Control is Off. Previous mode was {mode}. The old discharge override was `{entity}`. Finish setup and review any pending discharge release before resuming.",
+      "fix_flow": {
+        "step": {
+          "connect": {
+            "title": "Keep your controller and connect a GX",
+            "description": "Back up Home Assistant and disable competing writers. The previous mode was **{mode}**. Setup keeps control Off and retains your plans and history.\n\nOld discharge override: `{entity}`. If an entity is shown, return here after setup to review the override. An entity name alone cannot identify its installation or prove that this controller owes a release."
+          },
+          "review": {
+            "title": "Review the previous discharge override",
+            "description": "The old controller recorded `{entity}`. Check the original installation and the **RAM** override `hub4/{hub4}/Overrides/MaxDischargePower` on GX `{installation}`. A replacement GX cannot release an old hold.\n\nSelect the first option if you have already resolved it. Otherwise confirm all three remaining statements to request a verified release after migration. If unsure, cancel and check the original system.",
+            "data": {
+              "resolved": "I checked the original target and resolved any outstanding hold myself",
+              "installation": "I verified that the old entity belonged to this GX",
+              "ram": "I verified that the old entity addressed this exact RAM override",
+              "owed": "I verified that this controller applied the hold and still owes a release"
+            }
+          }
+        },
+        "error": {
+          "choose_resolution": "Confirm either independent resolution or all three checks for a controller release.",
+          "verification_failed": "Could not verify the saved mapping, GX connection or release. Check that the original RAM hold still reads 0 W before requesting a release. To correct the mapping, reconfigure the integration."
+        },
+        "abort": {
+          "already_configured": "This controller has completed setup.",
+          "setup_in_progress": "Finish the open setup wizard, then return to Repairs.",
+          "continue_setup": "Continue with the GX setup wizard.",
+          "unavailable": "The saved plan could not be loaded. Check storage and reload this integration before retrying."
+        }
+      }
+    },
+    "gx_resume": {
+      "title": "Resume previous mode or keep control Off",
+      "description": "GX setup finished in Off. Review current conditions and decide whether to resume **{mode}**.",
+      "fix_flow": {
+        "step": {
+          "resume": {
+            "title": "Resume previous mode",
+            "description": "GX `{installation}` is Off. Battery SOC is {soc}%. Current blockers or pending cleanup: {blocker}.\n\nResume **{mode}** now or leave this unchecked to stay Off. Resuming Auto keeps your edits until recalculation, a tariff change or the next scheduled replan. Selecting Auto normally recalculates the plan.",
+            "data": {
+              "resume": "Resume the previous mode"
+            }
+          },
+          "confirm_force": {
+            "title": "Confirm forced operation",
+            "description": "The previous mode **{mode}** can start charging or discharging immediately, regardless of planned intervals. Check battery and grid limits before confirming.",
+            "data": {
+              "confirm": "I confirm forced operation now"
+            }
+          }
+        },
+        "abort": {
+          "unavailable": "The previous mode could not be resumed. Check the current mode, GX readings, safety stops and pending cleanup before trying again."
+        }
+      }
+    },
     "gx_conflict": {
       "title": "Another controller may be changing the GX grid setpoint",
       "description": "Repeated readings for GX {installation} differ from the confirmed RAM target. Victron Charge Control stopped. Check for other writers, disable competing control and verify the RAM override is inactive. After cleanup finishes, open the integration options to release the safety stop."

@@ -50,6 +50,8 @@ def offer_resume(hass: HomeAssistant, entry: ConfigEntry) -> None:
             is_fixable=True, severity=ir.IssueSeverity.WARNING,
             translation_key="gx_resume", translation_placeholders={"mode": mode},
         )
+    else:
+        ir.async_delete_issue(hass, DOMAIN, f"gx_resume_{entry.entry_id}")
 
 
 def consume_resume(hass: HomeAssistant, entry: ConfigEntry) -> None:

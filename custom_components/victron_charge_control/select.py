@@ -54,7 +54,7 @@ class ControlModeSelect(CoordinatorEntity[VictronChargeControlCoordinator], Sele
         """Set the control mode."""
         if option not in CONTROL_MODES:
             return
-        await self.coordinator.async_set_mode(option)
+        await self.coordinator.async_set_mode(option, context=self._context)
         self.async_write_ha_state()
 
     async def async_added_to_hass(self) -> None:

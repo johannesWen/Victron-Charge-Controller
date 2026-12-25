@@ -214,11 +214,11 @@ class GXRuntime:
         elif self.control.cleanup:
             self._notify()
         self._cancel_timer = async_track_time_interval(hass, self._tick, timedelta(milliseconds=100))
-        self.entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self.stop))
         self._register_services()
 
     def _register_services(self) -> None:
         hass = self.hass
+        self.entry.async_on_unload(hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self.stop))
         async_register_admin_service(
             hass, DOMAIN, "set_gx_mode", self._set_mode,
             vol.Schema({vol.Required("mode"): vol.In(CONTROL_MODES)}),
@@ -233,6 +233,8 @@ class GXRuntime:
             coordinator.idle_setpoint, coordinator.min_grid_setpoint, coordinator.max_grid_setpoint,
         )
         self.coordinator = coordinator
+        if self.migration_pending:
+            return
         generation = self._client.generation
         for session, path, reading in self._startup_soc:
             if session == generation:
@@ -299,7 +301,7 @@ class GXRuntime:
             if mode != MODE_OFF:
                 raise ServiceValidationError("Complete GX setup before selecting an active mode")
             return
-        await self.coordinator.async_set_mode(mode)
+        await self.coordinator.async_set_mode(mode, context=call.context)
 
     async def _status(self, _call: ServiceCall) -> dict:
         control = self.control
@@ -312,7 +314,7 @@ class GXRuntime:
             "reason": control.reason,
             "previous_mode": control.previous_mode,
             "cleanup": list(control.cleanup),
-            "blocker": control.blocker,
+            "blocker": "Complete GX setup in Repairs" if self.migration_pending else control.blocker,
             "warnings": control.warnings.copy(),
             "commands": {key: asdict(value) for key, value in control.commands.latest.items()},
         }
