@@ -25,6 +25,8 @@ from .const import (
     CONF_GRID_FEED_IN_ENERGY_ENTITY,
     CONF_GRID_POWER_ENTITY,
     CONF_IDLE_SETPOINT_LIMIT,
+    CONF_IMPORT_PRICE_FORMULA,
+    CONF_EXPORT_PRICE_FORMULA,
     CONF_POWER_LIMIT,
     CONF_SAFETY_STARTUP_GRACE_SECONDS,
     CONF_SOLAR_SURPLUS_ENTITY,
@@ -265,6 +267,8 @@ class VictronChargeControlConfigFlow(_ControllerSettings, GXConfigFlow, domain=D
             }
             if not await async_bind_entry(self.hass, self._entry, data, options):
                 return self.async_abort(reason="migration_failed")
+            if self._entry.data.get("pending_gx"):
+                return self.async_abort(reason="review_override")
             return self.async_abort(reason="reconfigure_successful")
         if self._entry:
             if self._new_target:
@@ -290,6 +294,23 @@ class VictronChargeControlConfigFlow(_ControllerSettings, GXConfigFlow, domain=D
             self._resolved = user_input.get("resolved", False)
             return await self._validate(self._binding, final=True)
         status = self._reports.status(self._binding)
+        buy = self._prices[CONF_EPEX_SPOT_ENTITY]
+        sell = self._prices.get(CONF_EPEX_EXPORT_ENTITY, buy)
+        prices = (
+            f"Import · {buy} · {self._prices.get(CONF_IMPORT_PRICE_FORMULA, 'price')}\n\n"
+            f"Export · {sell} · {self._prices.get(CONF_EXPORT_PRICE_FORMULA, 'price')}"
+        )
+        external = [
+            f"{label} · {self._inputs[key]}" for key, label in (
+                (CONF_GRID_POWER_ENTITY, "External grid power"),
+                (CONF_GRID_CONSUMPTION_ENTITY, "Import counter"),
+                (CONF_GRID_FEED_IN_ENERGY_ENTITY, "Export counter"),
+                (CONF_GRID_CONSUMER_ENTITY, "Grid Consumer"),
+                (CONF_SOLAR_SURPLUS_ENTITY, "Solar surplus"),
+            ) if key in self._inputs
+        ]
+        if self._inputs[CONF_USE_SOLCAST_FORECAST]:
+            external.append("Solcast forecast")
         return self.async_show_form(
             step_id="confirm",
             errors={"base": error} if error else {},
@@ -301,8 +322,9 @@ class VictronChargeControlConfigFlow(_ControllerSettings, GXConfigFlow, domain=D
                 "power": str(self._inputs[CONF_POWER_LIMIT]),
                 "idle": str(self._inputs[CONF_IDLE_SETPOINT_LIMIT]),
                 "previous": self._saved.get("previous_mode") or "off",
-                "prices": " · ".join(self._prices.values()),
-                "inputs": " · ".join(self._inputs[k] for k in EXTERNAL_SENSORS if k in self._inputs) or "None",
+                "prices": prices,
+                "inputs": "\n\n".join(external) or "None",
+                "recovery": "Enabled" if self._binding["recovery"] else "Disabled",
                 "capabilities": self._summary(self._binding, status.grid_power),
                 "guards": ", ".join(status.guards.conflicts) or status.guards.mode,
             },

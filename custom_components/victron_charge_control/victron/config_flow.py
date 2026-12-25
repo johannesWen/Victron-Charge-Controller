@@ -332,14 +332,14 @@ class GXConfigFlow(ConfigFlow):
         source = selected.get("grid_source")
         if source == "meter":
             label = f"meter {selected.get('meter', 'unselected')}"
-        elif source == "external":
-            label = "external HA sensor"
         elif source == "phases":
             label = {"1": "1 phase", "3": "3 phases"}.get(selected.get("phase_count"), "unconfirmed phases")
         else:
             label = None
         display = f"{power.value:g} W" if power.value is not None else power.state
         lines = [f"Selected grid power · {label} · {display}" if label else "No grid power selected"]
+        if source == "external":
+            lines = ["Selected grid power · external HA sensor"]
         for service in ("system", *SERVICES):
             for instance, title in self._review_instances(service, selected):
                 values = []
