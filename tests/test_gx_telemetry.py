@@ -186,10 +186,12 @@ async def test_real_external_references_survive_source_outage(gx, controller_has
     assert not any(path.startswith("W/") for _, path in traffic(gx))
 
 
-async def test_enabled_feedback_distinguishes_configuration_from_transport_loss(gx, controller_hass):
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_feedback_distinguishes_configuration_from_transport_loss(gx, controller_hass, enabled):
     hass = controller_hass
     await load_controller(hass, gx)
-    await hass.services.async_call("switch", "turn_on", {"entity_id": FEEDBACK}, blocking=True)
+    if enabled:
+        await hass.services.async_call("switch", "turn_on", {"entity_id": FEEDBACK}, blocking=True)
     await gx.control(mqtt_outage=True)
     await eventually(lambda: hass.states.is_state(SENSOR + "battery_power", "unavailable"))
     attrs = hass.states.get(FEEDBACK).attributes

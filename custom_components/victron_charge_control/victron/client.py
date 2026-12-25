@@ -248,17 +248,14 @@ class _Session:
         self.hub: Hub | None = None
         self._ready = False
         self._filtered: set[logging.Logger] = set()
+        self._hub_thread: str | None = None
 
     def _safe_record(self, record: logging.LogRecord) -> bool:
         """Hub logs raw payloads and credentials, including exception chains."""
-        if _gx_logging.get():
+        if _gx_logging.get() or (self._hub_thread and record.threadName == self._hub_thread):
             return False
         message = record.getMessage()
         if self._expected and self._expected in message:
-            # Mark this Hub's network thread when it first logs the installation.
-            # Later callbacks can log the payload alone, without a topic.
-            if record.threadName and record.threadName.startswith("paho-mqtt-client-"):
-                _gx_logging.set(True)
             return False
         return not any(
             secret and secret in message
@@ -364,6 +361,17 @@ class _Session:
                 installation_id=installation,
                 update_frequency_seconds=0,
             )
+            # Hub's public keepalive echo is <client ID>-<counter>. Identify
+            # this Paho worker before its first (possibly payload-only) log.
+            try:
+                options = json.loads(self.hub.generate_keepalive_options(force=True))
+                echo = options["keepalive-options"][0]["full-publish-completed-echo"]
+                client = re.fullmatch(r"(victron_mqtt-[a-zA-Z0-9]+-\d+)-\d+", echo)
+            except (ValueError, KeyError, TypeError, IndexError):
+                client = None
+            if not client:
+                raise ConnectionError("Cannot identify GX logging thread")
+            self._hub_thread = f"paho-mqtt-client-{client[1]}"
             await self.hub.connect()
             await self.hub.wait_for_first_refresh()
         finally:

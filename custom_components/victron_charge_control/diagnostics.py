@@ -9,6 +9,8 @@ import re
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
 
+from .victron import AUTH_FAILURE, CONNECTION_FAILURE, IDENTITY_FAILURE
+from .victron.runtime import offline_status
 from .victron.status import gx_status
 
 
@@ -53,15 +55,15 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigE
     firmware = re.match(r"v?\d{1,3}\.\d{2}(?:\.\d{1,3})?(?:~\d{1,3})?", identity.firmware) if identity else None
     # HA can retain an arbitrary exception string in entry.reason.
     setup_error = {
-        "Check GX credentials and TLS trust": "authentication_or_trust",
-        "Check the bound GX installation and Venus OS version": "identity_or_firmware",
-        "Cannot connect to GX": "connection_failed",
+        AUTH_FAILURE: "authentication_or_trust",
+        IDENTITY_FAILURE: "identity_or_firmware",
+        CONNECTION_FAILURE: "connection_failed",
     }.get(entry.reason, entry.state.value)
     return {
         **report,
         "model": identity.model if identity and identity.model in _MODELS else "Unknown",
         "firmware": firmware[0] if firmware else None,
-        "status": gx_status(runtime) if runtime else None,
+        "status": gx_status(runtime) if runtime else await offline_status(hass, entry),
         "counters": runtime.counters if runtime else {},
         "last_error": runtime.last_error if runtime else setup_error,
     }

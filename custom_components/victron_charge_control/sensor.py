@@ -26,7 +26,7 @@ from .coordinator import ChargeControlData, VictronChargeControlCoordinator
 from .forecast import SolcastForecastCoordinator
 from .epex import normalize_price_eur_per_kwh, parse_epex_start_time
 from .schedule import active_slot
-from .victron.metrics import MISSING, Reading
+from .victron.metrics import Reading
 
 _GX_SENSORS = {
     "soc": "battery_soc",
@@ -121,8 +121,7 @@ class GXObservationSensor(VictronCCBaseSensor):
 
     @property
     def _reading(self) -> Reading:
-        status = self.coordinator.config_entry.runtime_data.status
-        return status.readings[self._role] if status else MISSING
+        return self.coordinator.gx_reading(self._role)
 
     @property
     def available(self) -> bool:
@@ -160,7 +159,7 @@ class LastGXCommunicationSensor(VictronCCBaseSensor):
 
     @property
     def native_value(self) -> datetime | None:
-        return self.coordinator.config_entry.runtime_data.last_communication
+        return self.coordinator.last_gx_communication
 
 
 class SolarForecastBaseSensor(CoordinatorEntity[SolcastForecastCoordinator], SensorEntity):

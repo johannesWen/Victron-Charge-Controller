@@ -15,6 +15,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.service import async_get_all_descriptions
 from homeassistant.helpers.translation import async_get_translations
 from homeassistant.helpers.storage import Store
+from homeassistant.setup import async_setup_component
 
 from custom_components.victron_charge_control.const import DOMAIN
 from dev.gx.tests.test_protocol import RAM, connection, drop, eventually, traffic
@@ -473,6 +474,15 @@ async def test_restored_stop_never_echoes_arbitrary_storage_text(gx, controller_
     assert secret not in str(notifications)
 
 
+async def reject_operator_script(hass, operator, sequence):
+    """Run a real HA script with the same user context as a direct action."""
+    assert await async_setup_component(hass, "script", {
+        "script": {"operator_script": {"sequence": sequence}},
+    })
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call("script", "operator_script", blocking=True, context=operator)
+
+
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
 async def test_release_action_requires_direct_operator_and_current_healthy_stop(gx, controller_hass):
     hass = controller_hass
@@ -502,6 +512,10 @@ async def test_release_action_requires_direct_operator_and_current_healthy_stop(
                 await release(stop_id, context)
         with pytest.raises(ServiceValidationError):
             await release("invalid", operator)
+        await reject_operator_script(hass, operator, [
+            {"action": f"{DOMAIN}.gx_control_status", "response_variable": "stop"},
+            {"action": f"{DOMAIN}.release_gx_stop", "data": {"stop_id": "{{ stop.stop_id }}"}},
+        ])
         assert (await status(hass))["latched"]
         await release(stop_id, operator)
         released = await status(hass)
@@ -529,3 +543,19 @@ async def test_recovery_actions_explain_their_inputs_in_ha(gx, controller_hass):
                 assert translations[f"{key}.fields.{field}.description"]
         assert "Off" in translations[f"component.{DOMAIN}.services.release_gx_stop.description"]
         assert "Force" in translations[f"component.{DOMAIN}.services.resume_gx_mode.fields.confirm_force.name"]
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_guard_conflict_stop_preserves_reason_on_reload(gx, controller_hass):
+    hass = controller_hass
+    async with bound_entry(hass, gx) as entry:
+        await set_mode(hass, "manual")
+        async with connection(gx, "test-guard") as publisher:
+            publisher.publish("N/aabbccddeeff/system/0/DynamicEss/ChargeControlAcquired", '{"value":1}')
+            await eventually(lambda: hass.states.is_state(MODE, "off"))
+        stopped = await status(hass)
+        assert stopped["reason"] == "Dynamic ESS acquired control"
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        restored = await status(hass)
+        assert restored["reason"] == stopped["reason"]
+        assert restored["last_watchdog"] == stopped["last_watchdog"]

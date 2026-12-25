@@ -1,7 +1,9 @@
 """Operator status and downloadable evidence through HA and the simulated GX."""
 
 from datetime import datetime
+import asyncio
 import json
+import logging
 
 import pytest
 
@@ -128,8 +130,6 @@ async def test_download_build_capabilities_and_disconnect_evidence(installation,
 
 @pytest.mark.parametrize("gx", [{"reports": {"platform/0/ProductName": "sensor.private_tariff_27b"}}], indirect=True)
 async def test_device_strings_and_log_records_are_private(gx, controller_hass, caplog):
-    import logging
-
     from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
 
     hass = controller_hass
@@ -148,8 +148,6 @@ async def test_device_strings_and_log_records_are_private(gx, controller_hass, c
 async def test_auth_failure_and_nested_hub_errors_do_not_surface_secrets(
     controller_hass, gx, nested, caplog, monkeypatch,
 ):
-    import logging
-
     from victron_mqtt import AuthenticationError, Hub
     from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
 
@@ -257,3 +255,104 @@ async def test_release_identity_is_limited_to_tag_and_commit(
         assert build["commit"] == "f" * 40
     else:
         assert "tag" not in build and "commit" not in build
+
+
+@pytest.mark.parametrize("level", [logging.WARNING, logging.DEBUG])
+async def test_malformed_hub_payload_stays_private_at_any_log_level(gx, controller_hass, caplog, level):
+    from dev.gx.tests.test_protocol import connection
+
+    caplog.set_level(level, logger="victron_mqtt")
+    entry = gx_entry(gx)
+    await controller_hass.config_entries.async_add(entry)
+    secret = "sensor.private_tariff_27b"
+    async with connection(gx, "test-malformed-payload") as publisher:
+        publisher.publish("N/aabbccddeeff/full_publish_completed", secret)
+        await asyncio.sleep(0.2)
+    logging.getLogger("victron_mqtt.hub").warning("Unrelated Hub warning")
+    assert "Unrelated Hub warning" in caplog.text
+    assert secret not in caplog.text
+
+
+async def test_unknown_hub_echo_format_cannot_leak_or_start_a_writer(gx, controller_hass, monkeypatch, caplog):
+    from victron_mqtt import Hub
+    from dev.gx.tests.test_protocol import traffic
+    from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
+
+    monkeypatch.setattr(Hub, "generate_keepalive_options", lambda self, force: "private_echo_845")
+    entry = gx_entry(gx)
+    await controller_hass.config_entries.async_add(entry)
+    report = await async_get_config_entry_diagnostics(controller_hass, entry)
+    assert report["last_error"] == "connection_failed"
+    assert "private_echo_845" not in caplog.text
+    assert not any(sender.startswith("victron_mqtt-") for sender, _ in traffic(gx))
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_offline_reload_retains_target_matched_watchdog_and_cleanup(installation, controller_hass, gx):
+    from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
+
+    hass = controller_hass
+    await set_mode(hass, "manual")
+    await eventually(lambda: websocket_status(hass)["result"]["observed"]["ram"] == 0)
+    await gx.control(mqtt_outage=True)
+    await eventually(lambda: websocket_status(hass)["result"]["latched"])
+    before = await status(hass)
+    assert before["cleanup"] == ["permanent", "ram"]
+    await hass.config_entries.async_reload(installation.entry_id)
+    report = await async_get_config_entry_diagnostics(hass, installation)
+    assert report["last_error"] == "connection_failed"
+    assert report["status"]["last_watchdog"] == before["last_watchdog"]
+    assert report["status"]["cleanup"] == before["cleanup"]
+    assert not report["status"]["connected"]
+    assert report["status"]["measured"]["soc"] is None
+    assert_redacted(report, installation)
+    hass.config_entries.async_update_entry(installation, data={
+        **installation.data, "binding": {**installation.data["binding"], "hub4": "3"},
+    })
+    replaced = await async_get_config_entry_diagnostics(hass, installation)
+    assert not replaced["status"] or not replaced["status"]["last_watchdog"]
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_failed_ram_command_survives_cleanup_and_reload(installation, controller_hass, gx):
+    from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
+
+    hass = controller_hass
+    await set_mode(hass, "manual")
+    await eventually(lambda: websocket_status(hass)["result"]["observed"]["ram"] == 0)
+    await gx.control(write_mode="reject")
+    await set_mode(hass, "force_charge")
+    async with asyncio.timeout(12):
+        while not (await status(hass))["latched"]:
+            await asyncio.sleep(0.1)
+    stopped = await status(hass)
+    assert stopped["commands"]["ram"]["value"] == 0
+    event = stopped["last_watchdog"]
+    failed = event["command"]
+    assert failed["role"] == "ram"
+    assert failed["state"] == "mismatch"
+    assert failed["requested"] == failed["value"] == 3000
+    assert failed["observation"]["value"] == 0
+    assert failed["observation"]["state"] == "valid"
+    assert 0 <= failed["observation"]["age"] < 3
+    assert websocket_status(hass)["result"]["last_watchdog"] == event
+    await gx.control(write_mode="normal")
+    assert await hass.config_entries.async_reload(installation.entry_id)
+    report = await async_get_config_entry_diagnostics(hass, installation)
+    assert report["status"]["last_watchdog"] == event
+    assert_redacted(report, installation)
+
+    # A hand-edited history must never turn into raw diagnostic output.
+    from homeassistant.helpers.storage import Store
+    from custom_components.victron_charge_control.const import DOMAIN
+
+    assert await hass.config_entries.async_unload(installation.entry_id)
+    store = Store(hass, 1, f"{DOMAIN}.gx_control.{installation.entry_id}")
+    record = await store.async_load()
+    record["state"]["last_watchdog"]["command"]["observation"]["value"] = "sensor.private_tariff_27b"
+    await store.async_save(record)
+    assert await hass.config_entries.async_setup(installation.entry_id)
+    sanitized = websocket_status(hass)["result"]
+    assert sanitized["last_watchdog"]["reason"] == event["reason"]
+    assert "command" not in sanitized["last_watchdog"]
+    assert_redacted(sanitized, installation)

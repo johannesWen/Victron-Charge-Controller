@@ -26,7 +26,7 @@ from ..const import (
 from ..persistence import ScheduleStore
 from . import is_direct_operator, is_gx_entry
 from .client import GXClient
-from .control import Control, can_retire_state
+from .control import Control, can_retire_state, saved_safety_status
 from .status import gx_status
 from .metrics import ROLES, RUNTIME_GUARD_PATHS, Reading, valid_instance
 
@@ -49,6 +49,34 @@ def control_target(data) -> dict:
         "installation_id": data.get("installation_id"),
         "settings": binding.get("settings"),
         "hub4": binding.get("hub4"),
+    }
+
+
+async def _read_control_state(store: Store, target: dict) -> dict | None:
+    record = await store.async_load()
+    if isinstance(record, dict) and record.keys() == {"target", "state"}:
+        if record["state"] == {} or record["target"] == target:
+            return record["state"]
+    return None
+
+
+async def offline_status(hass: HomeAssistant, entry: ConfigEntry) -> dict | None:
+    """Read only the safety record for this binding and storage epoch."""
+    data = entry.data
+    if not is_gx_entry(entry) or data.get("migration_pending"):
+        return None
+    try:
+        state = await _read_control_state(_control_store(hass, entry), control_target(data))
+    except Exception:
+        return None
+    if entry.data is not data or not (safety := saved_safety_status(state)):
+        return None
+    return {
+        **safety,
+        "connected": False,
+        "channels": {"hub": False, "observer": False},
+        "mode": MODE_OFF,
+        "measured": dict.fromkeys(("soc", "grid_power", "battery_power")),
     }
 
 
@@ -134,6 +162,7 @@ class GXRuntime:
             entry.data, on_report=self._report, on_auth_failed=lambda: entry.async_start_reauth(hass)
         )
         self.last_communication: datetime | None = None
+        self.battery_power_configured = False
         self._reports = self._invalid_reports = 0
         self._store = _control_store(hass, entry)
         binding = entry.data.get("binding", {})
@@ -198,10 +227,7 @@ class GXRuntime:
                 self.hass.config_entries.async_update_entry(
                     self.entry, data={**self.entry.data, "gx_control_initialized": True},
                 )
-            record = await self._store.async_load()
-            if isinstance(record, dict) and record.keys() == {"target", "state"}:
-                if record["state"] == {} or record["target"] == self._target:
-                    return record["state"]
+            return await _read_control_state(self._store, self._target)
         except Exception:
             _LOGGER.error("Cannot restore GX control state")
         return None
@@ -212,6 +238,9 @@ class GXRuntime:
 
     def _report(self, path: str, reading: Reading) -> None:
         self._reports += 1
+        if path == ROLES["battery_power"].path:
+            # Remember source support across reconnects, never the reading.
+            self.battery_power_configured = True
         if reading.state in ("valid", "inactive"):
             self.last_communication = datetime.now(UTC) - timedelta(seconds=monotonic() - reading.received_at)
         else:
