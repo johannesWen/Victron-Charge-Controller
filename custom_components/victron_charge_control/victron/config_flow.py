@@ -16,11 +16,17 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import selector
 from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
 
-from ..const import CONF_EPEX_SPOT_ENTITY, DOMAIN
+from ..const import CONF_GRID_POWER_ENTITY, CONF_GX_MINIMUM_SOC_ENTITY, DOMAIN
 from .client import IdentityError, UnsupportedFirmware, inspect_gx
 from .discovery import discovered_host, valid_host
 from .metrics import ROLES, SERVICES, Reading, Reports
 from .trust import AuthenticationError, TrustError, pair, probe
+
+
+CONNECTION_FIELDS = {
+    "host", "port", "security", "username", "password", "mqtt_pin", "https_pin",
+    "https_port", "pairing_id", "installation_id",
+}
 
 
 class GXConfigFlow(ConfigFlow):
@@ -33,6 +39,7 @@ class GXConfigFlow(ConfigFlow):
     _host: str = ""
     _security: str = "pair"
     _expected: str | None = None
+    _replace = False
     _firmware: str
     _reports: Reports
 
@@ -52,9 +59,15 @@ class GXConfigFlow(ConfigFlow):
     def _saved(self):
         return self._entry.data if self._entry else {}
 
+    @property
+    def _transport(self):
+        """A new GX must establish its own pins, credentials and installation ID."""
+        return {} if self._replace else self._saved
+
     async def async_step_reauth(self, entry_data) -> ConfigFlowResult:
         """Only reauthenticate the affected GX entry, with its current transport."""
         self._entry = self._get_reauth_entry()
+        self._original = self._entry.data
         return await self.async_step_reauth_confirm()
 
     async def async_step_reauth_confirm(self, user_input=None, *, error=None) -> ConfigFlowResult:
@@ -90,24 +103,32 @@ class GXConfigFlow(ConfigFlow):
         errors = {}
         if user_input is not None:
             host = user_input["host"].strip()
-            if valid_host(host):
+            self._replace = user_input.pop("replace_gx", False)
+            if self._replace and user_input["security"] == "reuse":
+                errors["security"] = "new_credentials"
+            elif valid_host(host):
                 if not self._entry:
                     await self.async_set_unique_id(DOMAIN)
                     self._abort_if_unique_id_configured()
                 self._gx = dict(user_input, host=host)
                 if user_input["security"] == "reuse":
-                    self._gx = {**self._saved, "host": host, "port": user_input.get("port", 8883)}
+                    self._gx = {k: v for k, v in self._saved.items() if k in CONNECTION_FIELDS}
+                    self._gx.update(host=host, port=user_input.get("port", 8883))
                     return await self._probe("mqtt")
                 self._gx.setdefault("port", 1883 if user_input["security"] == "plaintext" else 8883)
-                if expected := self._saved.get("installation_id", self._expected):
+                if expected := self._transport.get("installation_id", self._expected):
                     self._gx["installation_id"] = expected
                 if self._gx["security"] == "plaintext":
                     return await self._validate()
                 if self._gx["security"] == "pair":
                     return await self.async_step_pairing()
                 return await self._probe("mqtt")
-            errors["host"] = "invalid_host"
+            else:
+                errors["host"] = "invalid_host"
 
+        extra = {}
+        if self.source == "reconfigure" and "installation_id" in self._saved:
+            extra[vol.Optional("replace_gx", default=self._replace)] = bool
         modes = ["pair", "password"]
         port = vol.UNDEFINED
         if self.source != "reauth":
@@ -121,6 +142,7 @@ class GXConfigFlow(ConfigFlow):
                 {
                     vol.Required("host", default=self._saved.get("host", self._host)): str,
                     vol.Optional("port", default=port): cv.port,
+                    **extra,
                     vol.Required(
                         "security", default=modes[0] if self._entry else self._security
                     ): selector.SelectSelector(
@@ -145,7 +167,7 @@ class GXConfigFlow(ConfigFlow):
             description_placeholders={"host": self._gx["host"]},
             data_schema=vol.Schema(
                 {
-                    vol.Required("https_port", default=self._saved.get("https_port", 443)): cv.port,
+                    vol.Required("https_port", default=self._transport.get("https_port", 443)): cv.port,
                 }
             ),
         )
@@ -160,7 +182,7 @@ class GXConfigFlow(ConfigFlow):
         except ConnectionError:
             return await self._connection_error("cannot_connect")
 
-        previous = self._saved.get(f"{protocol}_pin")
+        previous = self._transport.get(f"{protocol}_pin")
         self._pending_pin = (protocol, fingerprint)
         if previous == fingerprint or (previous is None and verified):
             return await self.async_step_trust({})
@@ -169,7 +191,7 @@ class GXConfigFlow(ConfigFlow):
     async def async_step_trust(self, user_input=None) -> ConfigFlowResult:
         """Use the precise fingerprint displayed to the installer."""
         protocol, fingerprint = self._pending_pin
-        previous = self._saved.get(f"{protocol}_pin")
+        previous = self._transport.get(f"{protocol}_pin")
         if user_input is None:
             return self.async_show_form(
                 step_id="trust",
@@ -184,7 +206,7 @@ class GXConfigFlow(ConfigFlow):
 
         self._gx[f"{protocol}_pin"] = fingerprint
         if protocol == "https":
-            self._gx["pairing_id"] = self._saved.get("pairing_id", f"vcc{self.flow_id}")
+            self._gx["pairing_id"] = self._transport.get("pairing_id", f"vcc{self.flow_id}")
             try:
                 self._gx["username"], self._gx["password"] = await pair(
                     self._gx["host"],
@@ -221,7 +243,7 @@ class GXConfigFlow(ConfigFlow):
             ),
         )
 
-    async def _validate(self, binding=None) -> ConfigFlowResult:
+    async def _validate(self, binding=None, *, final=False) -> ConfigFlowResult:
         """Read the identity and release the validation session before review."""
         try:
             identity, reports = await inspect_gx(self._gx)
@@ -236,22 +258,29 @@ class GXConfigFlow(ConfigFlow):
         except ConnectionError:
             return await self._connection_error("cannot_connect")
 
+        if self._entry and any(
+            self._original.get(key) != self._saved.get(key) for key in CONNECTION_FIELDS | {"binding"}
+        ):
+            return self.async_abort(reason="entry_changed")
+        if self._replace and self._saved["installation_id"] == identity.installation_id:
+            return self.async_abort(reason="same_installation")
         self._gx["installation_id"] = identity.installation_id
         self._firmware = identity.firmware
+        self._model = identity.model
         changed = binding is not None and self.source != "reauth" and any(
             reports.instances(service) != self._reports.instances(service)
             for service in SERVICES
         )
-        reports.known_guards.update(self._saved.get("runtime_guards", ()))
+        reports.known_guards.update(self._transport.get("runtime_guards", ()))
         if binding is not None:
             reports.known_guards.update(self._reports.known_guards)
         self._reports = reports
         if changed:
-            return self._review(changed=True)
-        return self._review(binding)
+            return await self._review(changed=True)
+        return await self._review(binding, final=final)
 
     def _review_fields(self, binding) -> tuple[vol.Schema, dict]:
-        saved = self._saved.get("binding", {})
+        saved = self._transport.get("binding", {})
         if self.source == "reauth":
             return vol.Schema({}), saved
         fields = {}
@@ -276,13 +305,15 @@ class GXConfigFlow(ConfigFlow):
             add(key, choices, default if instances else "none")
         phases = self._reports.read("phases").value
         add("phase_count", ["1", "3", "none"], str(int(phases)) if phases in (1, 3) else "none")
-        add("grid_source", ["phases", "meter", "none"], "phases" if phases in (1, 3) else "none")
-        recovery = attempted.get("recovery", saved.get("recovery", False))
-        fields[vol.Required("recovery", default=recovery)] = bool
-        source = attempted.get(CONF_EPEX_SPOT_ENTITY, self._saved.get(CONF_EPEX_SPOT_ENTITY))
-        fields[vol.Optional(CONF_EPEX_SPOT_ENTITY, default=source or vol.UNDEFINED)] = (
-            selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor"))
+        default_source = "phases" if phases in (1, 3) else "none"
+        if self._saved.get(CONF_GRID_POWER_ENTITY):
+            default_source = vol.UNDEFINED
+        add("grid_source", ["phases", "meter", "external", "none"], default_source)
+        opted_in = bool(
+            self._saved.get("binding", {}).get("recovery") or self._saved.get(CONF_GX_MINIMUM_SOC_ENTITY)
         )
+        recovery = attempted.get("recovery", saved.get("recovery", opted_in))
+        fields[vol.Required("recovery", default=recovery)] = bool
         return vol.Schema(fields), defaults
 
     def _review_instances(self, service: str, selected: dict):
@@ -307,6 +338,8 @@ class GXConfigFlow(ConfigFlow):
             label = None
         display = f"{power.value:g} W" if power.value is not None else power.state
         lines = [f"Selected grid power · {label} · {display}" if label else "No grid power selected"]
+        if source == "external":
+            lines = ["Selected grid power · external HA sensor"]
         for service in ("system", *SERVICES):
             for instance, title in self._review_instances(service, selected):
                 values = []
@@ -321,23 +354,16 @@ class GXConfigFlow(ConfigFlow):
         lines.append("Phase total unavailable" if total is None else f"Phase total {total:g} W")
         return "\n\n".join(lines)
 
-    def _review(self, binding=None, *, changed=False) -> ConfigFlowResult:
+    async def _review(self, binding=None, *, changed=False, final=False) -> ConfigFlowResult:
         schema, selected = self._review_fields(binding)
         status = self._reports.status(selected)
         errors = {"base": "gx_changed"} if changed else {}
         if binding is not None:
             if self.source == "reauth":
-                return self._finish(binding)
-            if status.blockers:
-                errors["base"] = "gx_missing"
-            if binding["recovery"] and status.readings["minimum_soc"].value is None:
-                errors["recovery"] = "gx_minimum_missing"
-            if binding["grid_source"] == "meter" and binding["meter"] == "none":
-                errors["meter"] = "gx_meter_missing"
-            if binding["grid_source"] == "phases" and binding["phase_count"] == "none":
-                errors["phase_count"] = "gx_phase_missing"
+                return self.async_update_reload_and_abort(self._entry, data=self._connection_data(selected))
+            errors.update(status.binding_errors(binding))
             if not errors:
-                return self._finish(binding)
+                return await self._reviewed(binding, final=final)
 
         blockers = [
             f"Choose a {key} instance" for key in SERVICES.values() if key not in selected
@@ -361,6 +387,7 @@ class GXConfigFlow(ConfigFlow):
                 "guards": "\n\n".join(guards),
                 "installation_id": self._gx["installation_id"],
                 "firmware": self._firmware,
+                "model": self._model,
                 "host": self._gx["host"],
                 "port": str(self._gx["port"]),
             },
@@ -369,33 +396,14 @@ class GXConfigFlow(ConfigFlow):
     async def async_step_review(self, user_input=None) -> ConfigFlowResult:
         """Recheck the bound installation before committing a preview."""
         if user_input is None:
-            return self._review()
+            return await self._review()
         return await self._validate(user_input)
 
-    def _finish(self, user_input) -> ConfigFlowResult:
-        """Bind the reviewed GX without changing the HA controller identity."""
-        # Replacing credentials must not erase the controller's inputs, formulas
-        # or pending tariff changes. Discard old secrets when changing transport.
-        connection_fields = {
-            "host", "port", "security", "username", "password", "mqtt_pin", "https_pin",
-            "https_port", "pairing_id", "binding", "runtime_guards",
-        }
-        self._gx = {
-            **{k: v for k, v in self._saved.items() if k not in connection_fields},
+    def _connection_data(self, binding: dict) -> dict:
+        """Preserve controller settings and remove credentials of the old transport."""
+        return {
+            **{k: v for k, v in self._saved.items() if k not in CONNECTION_FIELDS},
             **self._gx,
+            "binding": binding,
             "runtime_guards": sorted(self._reports.known_guards),
         }
-        if self.source == "reauth":
-            self._gx["binding"] = self._saved.get("binding", {})
-        else:
-            binding = dict(user_input)
-            if source := binding.pop(CONF_EPEX_SPOT_ENTITY, None):
-                self._gx[CONF_EPEX_SPOT_ENTITY] = source
-            self._gx["binding"] = binding
-        if self._entry:
-            return self.async_update_reload_and_abort(self._entry, data=self._gx)
-        self._abort_if_unique_id_configured()
-        return self.async_create_entry(
-            title=f"Victron Charge Control ({self._gx['installation_id']})",
-            data=self._gx,
-        )

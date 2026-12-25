@@ -18,7 +18,7 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
-from homeassistant.core import CoreState, HomeAssistant, callback
+from homeassistant.core import Context, CoreState, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.event import (
@@ -83,6 +83,7 @@ from .const import (
     RAM_REFRESH_SECONDS,
 )
 
+from .migration import consume_resume, requires_manual_activation
 from .solar import sample_solar_surplus
 from .epex import (
     EpexSource,
@@ -492,6 +493,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self.forecast_coordinator = SolcastForecastCoordinator(hass, entry)
 
         self._gx = entry.runtime_data
+        self.migration_pending = bool(entry.data.get("migration_pending"))
         self._control = self._gx.control
         self._control.ram_sent = self._ram_sent
         self._binding = entry.data.get("binding", {})
@@ -518,6 +520,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
         self.disable_discharge = False
         self._discharge_release_entity: str | None = None
+        self.migration_hold: dict | None = None
 
         self._plan_store_ready = False
         self._store_load_failed = False
@@ -676,7 +679,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         # post-load save decision sensible (no point writing back an
         # empty default state on every restart).
         self._store: Store = Store(
-            hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}.{entry.entry_id}"
+            hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}.{entry.entry_id}", atomic_writes=True
         )
         self._schedule_loaded_from_store: bool = False
         # ``_suspend_save`` blocks fire-and-forget Store writes for the
@@ -1944,7 +1947,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 data[key] = formula
             else:
                 data.pop(key, None)
-            if self.control_mode == MODE_AUTO:
+            # Changing tariffs invalidates a reviewed wizard summary, even while Off.
+            data.pop("pending_gx", None)
+            if self.control_mode == MODE_AUTO or data.get("previous_mode") == MODE_AUTO:
                 data[CONF_REPLAN_TARIFFS] = True
             self.hass.config_entries.async_update_entry(self.config_entry, data=data)
             self._set_price_sources(data)
@@ -2043,8 +2048,23 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         """Deserialize an hour-of-day list, dropping any out-of-range value."""
         return deserialize_hours(raw)
 
+    @property
+    def schedule_ready(self) -> bool:
+        return self._plan_store_ready and not self._store_load_failed
+
+    @property
+    def legacy_release_entity(self) -> str | None:
+        return self._discharge_release_entity
+
+    async def async_resolve_legacy(self, entity_id: str, *, target: dict | None = None) -> bool:
+        """Commit explicit resolution or a verified, actuator-specific obligation."""
+        if not entity_id or not self.schedule_ready or self._shutdown_requested:
+            return False
+        return await self._async_save_schedule(verify=True, resolve_entity=entity_id, target=target)
+
     async def _async_save_schedule(
         self, *, verify: bool = False, tariff_request: _TariffSaveRequest | None = None,
+        resolve_entity: str | None = None, target: dict | None = None, transferred: bool = False,
     ) -> bool:
         """Persist plan and release obligation together, in write order."""
         async with self._store_lock:
@@ -2066,7 +2086,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             if self._fixed_plan_base_snapshot is not None:
                 payload["fixed_plan_base"] = [serialize_slots(slots) for slots in self._fixed_plan_base_snapshot]
                 payload["fixed_plan_applied"] = serialize_slots(self._fixed_plan_applied_slots)
-            payload["discharge_release_entity"] = self._discharge_release_entity
+            if resolve_entity and self._discharge_release_entity != resolve_entity:
+                return False
+            payload["discharge_release_entity"] = None if resolve_entity else self._discharge_release_entity
+            hold = target if resolve_entity else self.migration_hold
+            if hold is not None and not transferred:
+                payload["migration_hold"] = hold
             recovery = self._soc_recovery_checkpoint
             recovery.write_to(payload)
             verify = verify or self._soc_recovery_dirty
@@ -2085,6 +2110,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             except Exception:  # noqa: BLE001
                 _LOGGER.warning("Failed to persist charge plan to Store", exc_info=True)
                 return False
+            if resolve_entity or transferred:
+                self._discharge_release_entity = payload["discharge_release_entity"]
+                self.migration_hold = payload.get("migration_hold")
             if self._soc_recovery_checkpoint == recovery:
                 self._soc_recovery_dirty = False
             return True
@@ -2123,6 +2151,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         ):
             return
         if self.control_mode != MODE_AUTO:
+            if self.control_mode == MODE_OFF and entry_data.get("previous_mode") == MODE_AUTO:
+                return
             if self._tariff_save_request is None or self._tariff_save_request[0] is not entry_data:
                 self._tariff_save_request = (entry_data, None)
             return
@@ -2166,6 +2196,17 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     async def _async_load_schedule(self) -> bool:
         """Restore the plan and finish any tariff change that required a reload."""
         await self._async_restore_schedule()
+        if (
+            self.schedule_ready and not self.legacy_release_entity
+            and not self.config_entry.data.get("migration_pending")
+        ):
+            if self.migration_hold is not None and not (
+                await self._gx.adopt_hold(self.migration_hold)
+                and await self._async_save_schedule(verify=True, transferred=True)
+            ):
+                self._store_load_failed = True
+            else:
+                self._control.finish_restore()
         replan = bool(self.config_entry.data.get(CONF_REPLAN_TARIFFS))
         self._prepare_tariff_replan()
         self._controls_ready = True
@@ -2209,7 +2250,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def _apply_stored_plan(self, data: Any) -> None:
         """Install the stored slots before reconciling charging eligibility."""
         release_entity = data.get("discharge_release_entity") if isinstance(data, dict) else None
-        if isinstance(release_entity, str) and release_entity.startswith("number."):
+        if isinstance(data, dict):
+            self.migration_hold = data.get("migration_hold")
+        if isinstance(release_entity, str) and release_entity:
             self._discharge_release_entity = release_entity
 
         applied = apply_loaded_plan(data)
@@ -2355,7 +2398,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         """Return a positive meter delta and update the stored baseline."""
         last_kwh = getattr(self, last_attr)
         role = "import" if last_attr == "_last_grid_consumption_kwh" else "export"
-        value = get_entity_float(self.hass, entity_id) if entity_id else self._reading(role).value
+        value = get_entity_float(self.hass, entity_id, unit="kWh") if entity_id else self._reading(role).value
         new_last, delta = read_meter_delta(value, last_kwh)
         if new_last is not None:
             setattr(self, last_attr, new_last)
@@ -2482,8 +2525,16 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         buffered = float(Decimal(str(gx_minimum)) + self._soc_recovery_target_offset)
         return min(buffered, self.max_soc)
 
+    @property
+    def _awaiting_migration_choice(self) -> bool:
+        return self.control_mode == MODE_OFF and (
+            self.migration_pending or requires_manual_activation(self.config_entry)
+        )
+
     def _recovery_intent(self, soc: float | None, gx_minimum: float | None) -> bool | None:
         """Return any decisive change to recovery intent for this pair of readings."""
+        if self._awaiting_migration_choice:
+            return None
         if not self.charge_allowed or not self._recovery_enabled:
             return False
         if soc is None or gx_minimum is None:
@@ -2596,9 +2647,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     def _update_recovery_checkpoint(self) -> bool:
         """Record observed intent and protection, including a final observation on shutdown."""
+        # Preserve the operator's recovery intent while Off, but persist live
+        # Max SOC crossings even before they choose a mode.
         observed = self._soc_observations
+        active = self._soc_recovery_checkpoint.active if self._awaiting_migration_choice else bool(observed.active)
         checkpoint = self._soc_recovery_checkpoint.update(
-            bool(observed.active), bool(observed.charge_blocked), bool(observed.awaiting_restart),
+            active, bool(observed.charge_blocked), bool(observed.awaiting_restart),
         )
         changed = checkpoint != self._soc_recovery_checkpoint
         self._soc_recovery_checkpoint = checkpoint
@@ -2764,8 +2818,25 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     # Setpoint application
     # ------------------------------------------------------------------
 
-    async def async_set_mode(self, mode: str) -> None:
+    async def async_set_mode(
+        self, mode: str, *, context: Context | None = None, resume: bool = False,
+    ) -> None:
         """Handle both the HA mode selector and the administrator action."""
+        if self.migration_pending:
+            if mode != MODE_OFF:
+                raise ServiceValidationError("Complete the GX migration in Repairs before selecting a mode")
+            return
+        if mode != MODE_OFF and requires_manual_activation(self.config_entry):
+            if not resume:
+                user = (
+                    await self.hass.auth.async_get_user(context.user_id)
+                    if context and context.user_id and not context.parent_id else None
+                )
+                if not user or not user.is_active or user.system_generated:
+                    raise ServiceValidationError("Select the first mode directly after GX setup")
+            status = self._gx.status
+            if not status or not status.guards.clear or status.blockers:
+                raise ServiceValidationError("GX is not ready to resume")
         if not self._controls_ready or self._shutdown_requested and mode != MODE_OFF:
             raise ServiceValidationError("Controller not ready")
         if mode != MODE_OFF and self._store_load_failed:
@@ -2775,13 +2846,21 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             or self._discharge_release_entity
         ):
             raise ServiceValidationError(self._control.reason or "Unresolved controller state")
+        if resume and (
+            self.control_mode != MODE_OFF or self._control.blocker
+            or self.config_entry.data.get("previous_mode") != mode
+        ):
+            raise ServiceValidationError("GX is not ready to resume")
         changed = mode != self.control_mode
         self.control_mode = mode
-        if changed and mode == MODE_AUTO:
+        if changed and mode == MODE_AUTO and not resume:
             self.calculate_auto_schedule()
         await self.async_refresh_operator_control(cancel_recovery=mode in (MODE_OFF, MODE_FORCE_DISCHARGE))
         if self._control.mode != mode and not self._store_load_failed:
             raise ServiceValidationError(self._control.reason or self._control.blocker or "GX control blocked")
+
+        if mode != MODE_OFF:
+            consume_resume(self.hass, self.config_entry)
 
     def gx_notify(self) -> None:
         """A stop is authoritative, including when it interrupts a plan update."""
@@ -2879,7 +2958,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             deadband=0 if force else self.setpoint_deadband,
             price_unavailable=self.grid_feed_in_control_enabled and price is None,
         )
-        if self._discharge_release_entity or not self._control.select(self.control_mode, targets):
+        if self.migration_pending or self._discharge_release_entity or not self._control.select(self.control_mode, targets):
             self.control_mode = MODE_OFF
             return ACTION_IDLE, self.idle_setpoint, None, False, price
         command = self._control.commands.latest.get("ram")
@@ -3174,7 +3253,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             await self.async_shutdown()
 
         self._unsub_listeners.append(
-            self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _stop)
+            self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, _stop)
         )
 
         # Restore the plan before enabling saves or applying a tariff edit.
@@ -3184,8 +3263,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if self._shutdown_requested:
             return
 
-        if replan or self.import_configured or self.export_configured or self._solar_surplus_entity:
-            # Capture meter baselines and solar power before the first post-setup report.
+        if (
+            self._awaiting_migration_choice or self.legacy_release_entity or replan
+            or self.import_configured or self.export_configured or self._solar_surplus_entity
+        ):
+            # Publish restored plans and meter baselines before the first post-setup report.
             await self.async_refresh()
         else:
             await self.async_request_refresh()

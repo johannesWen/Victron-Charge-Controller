@@ -36,6 +36,50 @@ def _cap_export(target: int | float, limit: int | float | None) -> int | float:
     return target if limit == -1 else max(target, -(limit or 0))
 
 
+def _validated_state(state: dict | None) -> dict | None:
+    """Return a recognized safety record, or None when obligations are uncertain."""
+    # Records predating price control contain only safety obligations.
+    if not isinstance(state, dict) or not state:
+        return state if state == {} else None
+    state = {"confirmed_limit": None, **state}
+    if (
+        state.keys() == {
+            "reason", "previous_mode", "permanent", "conflict", "ram", "hold",
+            "feed_unverified", "confirmed_limit", "recheck_ram",
+        }
+        and (
+            state["confirmed_limit"] is None
+            or type(state["confirmed_limit"]) in (int, float)
+            and (state["confirmed_limit"] == -1 or 0 <= state["confirmed_limit"] < math.inf)
+        )
+        and (
+            state["reason"] is None and state["previous_mode"] is None
+            and not state["conflict"]
+            or isinstance(state["reason"], str) and state["reason"]
+            and state["previous_mode"] in CONTROL_MODES
+        )
+        and (state["ram"] is None or type(state["ram"]) is int)
+        and type(state["feed_unverified"]) is bool
+        and type(state["permanent"]) is bool
+        and type(state["recheck_ram"]) is bool
+        and (not state["recheck_ram"] or state["ram"] is not None and not state["conflict"])
+        and type(state["conflict"]) is bool and type(state["hold"]) is bool
+    ):
+        return state
+    return None
+
+
+def can_retire_state(state: dict | None, resolved: bool) -> bool:
+    """Even explicit resolution requires a readable record of the old obligations."""
+    state = _validated_state(state)
+    if state is None:
+        return False
+    return not state or resolved or not (
+        state["hold"] or state["ram"] is not None or state["permanent"]
+        or state["reason"] or state["conflict"] or state["feed_unverified"]
+    )
+
+
 class Control:
     """Handle reports and timer ticks in order, without waiting for readback."""
 
@@ -43,12 +87,13 @@ class Control:
         self, client: GXClient, state: dict | None, save: Callable[[dict], Awaitable[None]],
         notify: Callable[[], None], *, clock: Callable[[], float] = monotonic,
         grace: int = DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
-        configured: bool = True,
+        configured: bool = True, restoring: bool = False,
         idle: int | float = DEFAULT_IDLE_SETPOINT,
         minimum: int | float = DEFAULT_MIN_GRID_SETPOINT,
         maximum: int | float = DEFAULT_MAX_GRID_SETPOINT,
     ) -> None:
         self._configured = configured
+        self._restoring = restoring
         self.set_limits(idle, minimum, maximum)
         self.ram_sent: Callable[[float | None, int, float], None] | None = None
         self._targets = Targets()
@@ -56,7 +101,7 @@ class Control:
         self._ram: int | None = None
         self._issued_ram: int | None = None
         self._ram_confirmed = False
-        self._hold = self._issued_hold = self._releasing = False
+        self._hold = self._issued_hold = self._releasing = self._restored_hold = False
         self._permanent = False
         self._feed_unverified = False
         self._confirmed_limit: float | None = None
@@ -85,34 +130,12 @@ class Control:
         self.warnings: dict[str, str] = {}
         self.blocker: str | None = None
         if state != {}:
-            # Records predating price control contain only safety obligations.
-            if isinstance(state, dict):
-                state = {"confirmed_limit": None, **state}
-            if (
-                isinstance(state, dict) and state.keys() == self._record().keys()
-                and (
-                    state["confirmed_limit"] is None
-                    or type(state["confirmed_limit"]) in (int, float)
-                    and (state["confirmed_limit"] == -1 or 0 <= state["confirmed_limit"] < math.inf)
-                )
-                and (
-                    state["reason"] is None and state["previous_mode"] is None
-                    and not state["conflict"]
-                    or isinstance(state["reason"], str) and state["reason"]
-                    and state["previous_mode"] in CONTROL_MODES
-                )
-                and (state["ram"] is None or type(state["ram"]) is int)
-                and type(state["feed_unverified"]) is bool
-                and type(state["permanent"]) is bool
-                and type(state["recheck_ram"]) is bool
-                and (not state["recheck_ram"] or state["ram"] is not None and not state["conflict"])
-                and type(state["conflict"]) is bool and type(state["hold"]) is bool
-            ):
+            if (state := _validated_state(state)) is not None:
                 self.reason = state["reason"]
                 self.previous_mode = state["previous_mode"]
                 self.conflict = state["conflict"]
                 self._ram = self._issued_ram = state["ram"]
-                self._hold = self._issued_hold = self._releasing = state["hold"]
+                self._hold = self._issued_hold = self._releasing = self._restored_hold = state["hold"]
                 self._permanent = state["permanent"]
                 self._feed_unverified = state["feed_unverified"]
                 self._confirmed_limit = state["confirmed_limit"]
@@ -126,6 +149,28 @@ class Control:
             else:
                 self._saved = None
                 self.reason = _STORAGE_ERROR
+
+    async def adopt_hold(self) -> bool:
+        """Durably accept a verified legacy obligation before allowing any cleanup."""
+        if not self._restoring or self._saved is None:
+            return False
+        if self._saved.get("hold"):
+            return True  # Restart between the two store writes.
+        if self._saved:
+            return False  # Never replace an unrelated control record.
+        self._hold = self._issued_hold = self._releasing = self._restored_hold = True
+        record = self._record()
+        try:
+            await self._save(record)
+        except Exception:
+            return False
+        self._saved = record
+        return True
+
+    def finish_restore(self) -> None:
+        """Allow normal safety checks only after all persisted evidence is loaded."""
+        self._restoring = False
+        self.tick()
 
     def set_limits(self, idle: float, minimum: float, maximum: float) -> None:
         """Apply restored limits without changing operator settings."""
@@ -325,6 +370,13 @@ class Control:
 
     def _discharge(self, status: Status, hold: bool) -> None:
         reading = status.readings["hold"]
+        # A previous process may already have released the override without
+        # persisting the result. A fresh inactive read needs no new command.
+        if self._restored_hold and (reading.state == "inactive" or reading.value in (-1, 0)):
+            self._restored_hold = False
+            if reading.value != 0:
+                self._hold = self._issued_hold = False
+                return
         if self._releasing and not self._hold:
             if self._saving:
                 return
@@ -440,6 +492,9 @@ class Control:
 
     def tick(self) -> None:
         """Handle the current snapshot before resuming any deferred work."""
+        if self._restoring:
+            self.blocker = "Waiting for schedule and release evidence"
+            return
         status = self._client.status
         generation = self._client.generation
         if generation != self._generation:
@@ -492,7 +547,8 @@ class Control:
             if self.mode != MODE_OFF:
                 self._stop()
         elif (
-            not self._configured or self._closing or mode not in CONTROL_MODES or self.latched or self.cleanup
+            self._restoring or not self._configured or self._closing
+            or mode not in CONTROL_MODES or self.latched or self.cleanup
             or self.mode == MODE_OFF and self._saving
         ):
             return False
@@ -514,6 +570,16 @@ class Control:
         self._deviation = None
         self.reason = self.previous_mode = None
         self.tick()
+        return True
+
+    def retire(self, resolved: bool) -> bool:
+        """Freeze a reviewed Off controller while its replacement is installed."""
+        if self.mode != MODE_OFF or self._saving or self._closing:
+            return False
+        if not can_retire_state(self._saved, resolved) or not resolved and (self.cleanup or self.latched):
+            return False
+        self._closing = self._restoring = True
+        self.commands.cancel()
         return True
 
     async def shutdown(self) -> None:

@@ -15,7 +15,6 @@ from itertools import chain, pairwise
 from math import isfinite
 from typing import Any
 
-from homeassistant.core import State
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -111,15 +110,10 @@ def get_current_price_ct(hass: Any, entity_id: str) -> float | None:
     return price_eur_kwh * 100.0
 
 
-def get_entity_float(hass: Any, entity_id: str | None) -> float | None:
+def get_entity_float(hass: Any, entity_id: str, *, unit: str) -> float | None:
     """Read a numeric entity state, returning ``None`` when unavailable or invalid."""
-    if entity_id is None:
-        return None
-    return _state_float(hass.states.get(entity_id))
-
-
-def _state_float(state: State | None) -> float | None:
-    if state is None or state.state in ("unavailable", "unknown"):
+    state = hass.states.get(entity_id)
+    if state is None or state.attributes.get("unit_of_measurement") != unit:
         return None
     try:
         return float(state.state)

@@ -14,6 +14,7 @@ from homeassistant.config_entries import ConfigEntries, ConfigEntry, ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import InvalidData
 from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
+from homeassistant.helpers.storage import Store
 from homeassistant.setup import async_setup_component
 
 from custom_components.victron_charge_control.const import DOMAIN
@@ -56,12 +57,31 @@ async def gx(request):
         yield lab
 
 
+async def connect_gx(hass, gx, flow_id, **extra):
+    """Authenticate with the simulated broker after entering the connection step."""
+    manager = hass.config_entries.flow
+    trust = await manager.async_configure(flow_id, {
+        "host": "127.0.0.1", "port": gx.port, "security": "password", **extra,
+    })
+    assert trust["step_id"] == "trust"
+    await manager.async_configure(flow_id, {})
+    return await manager.async_configure(flow_id, {"username": gx.username, "password": gx.password})
+
+
+async def finish_review(hass, flow_id, choices=None, **confirmation):
+    manager = hass.config_entries.flow
+    assert (await manager.async_configure(flow_id, choices or {}))["step_id"] == "prices"
+    inputs = await manager.async_configure(flow_id, {"epex_spot_entity": "sensor.epex_spot"})
+    assert inputs["step_id"] == "inputs"
+    assert (await manager.async_configure(flow_id, {}))["step_id"] == "confirm"
+    return await manager.async_configure(flow_id, confirmation)
+
+
 async def test_manual_password_requires_mqtt_trust(flow_hass, gx):
     hass, _ = flow_hass
     manager = hass.config_entries.flow
-    menu = await manager.async_init(DOMAIN, context={"source": "user"})
-    flow_id = menu["flow_id"]
-    await manager.async_configure(flow_id, {"next_step_id": "connect"})
+    form = await manager.async_init(DOMAIN, context={"source": "user"})
+    flow_id = form["flow_id"]
     trust = await manager.async_configure(
         flow_id,
         {
@@ -87,7 +107,7 @@ async def test_manual_password_requires_mqtt_trust(flow_hass, gx):
     assert review["description_placeholders"]["firmware"] == "v3.85"
     assert gx.password not in str(review)
     assert not hass.config_entries.async_entries(DOMAIN)
-    result = await manager.async_configure(flow_id, {})
+    result = await finish_review(hass, flow_id)
     entry = result["result"]
     assert entry.unique_id == DOMAIN
     assert entry.data["installation_id"] == "aabbccddeeff"
@@ -114,7 +134,7 @@ def discovery(gx, **properties):
 
 
 async def test_ssdp_pairing_separately_confirms_https_and_mqtt(flow_hass, gx, caplog):
-    hass, coordinator = flow_hass
+    hass, _ = flow_hass
     manager = hass.config_entries.flow
     form = await manager.async_init(DOMAIN, context={"source": "ssdp"}, data=discovery(gx))
     flow_id = form["flow_id"]
@@ -132,11 +152,11 @@ async def test_ssdp_pairing_separately_confirms_https_and_mqtt(flow_hass, gx, ca
     assert gx.pairing_requests == 1
     form = await manager.async_configure(flow_id, {})
     assert form["step_id"] == "review"
-    entry = (await manager.async_configure(flow_id, {}))["result"]
+    entry = (await finish_review(hass, flow_id))["result"]
     assert entry.data["https_pin"] == fingerprint(gx.https_tls)
     assert entry.data["mqtt_pin"] == fingerprint(gx.mqtt_tls)
     assert entry.data["security"] == "pair"
-    coordinator.assert_not_called()
+    assert entry.runtime_data.configured
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert gx.password not in caplog.text
 
@@ -227,7 +247,7 @@ async def test_reconfigure_checks_changed_certificate_and_bound_id(flow_hass, gx
         assert entry.data["host"] == "127.0.0.2"
         return
     assert form["step_id"] == "review"
-    result = await manager.async_configure(flow_id, {})
+    result = await finish_review(hass, flow_id)
     assert result["reason"] == "reconfigure_successful"
     await hass.async_block_till_done()
     assert entry.data["host"] == "127.0.0.1"
@@ -254,9 +274,8 @@ async def test_plaintext_is_explicit_and_never_sends_credentials(flow_hass, reje
     hass, _ = flow_hass
     port, received = rejected_plaintext_login
     manager = hass.config_entries.flow
-    menu = await manager.async_init(DOMAIN, context={"source": "user"})
-    flow_id = menu["flow_id"]
-    await manager.async_configure(flow_id, {"next_step_id": "connect"})
+    form = await manager.async_init(DOMAIN, context={"source": "user"})
+    flow_id = form["flow_id"]
     result = await manager.async_configure(
         flow_id, {"host": "127.0.0.1", "port": port, "security": "plaintext"}
     )
@@ -459,7 +478,7 @@ async def test_review_pins_unique_instances_and_explains_optional_capabilities(f
     assert "Active limit (diagnostic) missing" in summary
     assert "Grid import missing" in summary
     assert "Grid export missing" in summary
-    result = await hass.config_entries.flow.async_configure(form["flow_id"], {})
+    result = await finish_review(hass, form["flow_id"])
     entry = result["result"]
     try:
         assert entry.data["binding"] == {
@@ -510,7 +529,7 @@ async def test_multiple_candidates_require_independent_selection(flow_hass, gx):
     for key in ("settings", "hub4", "meter"):
         with pytest.raises(InvalidData):
             await manager.async_configure(form["flow_id"], {k: v for k, v in choices.items() if k != key})
-    entry = (await manager.async_configure(form["flow_id"], choices))["result"]
+    entry = (await finish_review(hass, form["flow_id"], choices))["result"]
     try:
         readings = entry.runtime_data.status.readings
         assert readings["permanent"].value == -40
@@ -566,7 +585,8 @@ async def test_reauth_and_reload_cannot_change_lost_meter_or_topology(flow_hass,
         form = await manager.async_configure(flow_id, {})
         assert form["data_schema"]({}) == binding
         assert "Selected grid power · meter 7 · missing" in form["description_placeholders"]["capabilities"]
-        await manager.async_configure(flow_id, {"settings": "0", "meter": "30", "phase_count": "3"})
+        result = await finish_review(hass, flow_id, {"settings": "0", "meter": "30", "phase_count": "3"})
+        assert result["reason"] == "reconfigure_successful"
         await hass.async_block_till_done()
         assert entry.runtime_data.status.grid_power.value == 300
         assert entry.data["binding"]["phase_count"] == "3"
@@ -605,7 +625,7 @@ async def test_conflicts_and_missing_optional_features_allow_monitoring(flow_has
     manager = hass.config_entries.flow
     retry = await manager.async_configure(form["flow_id"], {"recovery": True})
     assert retry["errors"] == {"recovery": "gx_minimum_missing"}
-    entry = (await manager.async_configure(form["flow_id"], {"recovery": False}))["result"]
+    entry = (await finish_review(hass, form["flow_id"], {"recovery": False}))["result"]
     try:
         assert entry.runtime_data.status.grid_power.value == -39
         assert not entry.runtime_data.status.guards.clear
@@ -690,10 +710,273 @@ async def test_review_redisplays_incomplete_grid_selection_until_corrected(
     assert retry["errors"] == {field: error}
     assert not hass.config_entries.async_entries(DOMAIN)
     assert retry["data_schema"]({}) == choices
-    entry = (await manager.async_configure(form["flow_id"], {field: correction}))["result"]
+    entry = (await finish_review(hass, form["flow_id"], {field: correction}))["result"]
     try:
         assert entry.data["binding"] == {**choices, field: correction}
         assert entry.runtime_data.status.grid_power.value == 300
         assert not any(path.startswith("W/") for _, path in traffic(gx))
     finally:
         assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_prices_and_external_inputs_require_valid_units_and_directions(controller_hass, gx):
+    hass = controller_hass
+    manager = hass.config_entries.flow
+    review = await gx_review(hass, gx)
+    flow_id = review["flow_id"]
+    prices = await manager.async_configure(flow_id, {"grid_source": "external"})
+    assert prices["step_id"] == "prices"
+    for entity, unit in (("buy", "ct/kWh"), ("sell", "EUR/kWh"), ("site", "kW"),
+                         ("solar", "W"), ("load", "W"), ("energy", "kWh")):
+        hass.states.async_set(f"sensor.{entity}", "5", {"unit_of_measurement": unit})
+
+    hass.states.async_set("sensor.unrelated", "dry")
+    bad = await manager.async_configure(flow_id, {"epex_spot_entity": "sensor.unrelated"})
+    assert bad["errors"] == {"epex_spot_entity": "price_required"}
+
+    rates = {"epex_spot_entity": "sensor.buy", "epex_export_entity": "sensor.sell",
+             "import_price_formula": " price * 1.21 ", "export_price_formula": "8"}
+    bad = await manager.async_configure(flow_id, {
+        **rates, "epex_spot_entity": "sensor.site", "export_price_formula": "price / 0",
+    })
+    assert bad["errors"] == {
+        "epex_spot_entity": "price_required", "export_price_formula": "invalid_price_formula",
+    }
+    inputs = await manager.async_configure(flow_id, rates)
+    assert inputs["step_id"] == "inputs"
+    with pytest.raises(InvalidData):
+        await manager.async_configure(flow_id, {})
+    meters = {"grid_power_entity": "sensor.site", "grid_consumption_entity": "sensor.energy",
+              "solar_surplus_entity": "sensor.solar", "grid_consumer_entity": "sensor.load"}
+    bad = await manager.async_configure(flow_id, {
+        **meters, "grid_power_entity": "sensor.buy", "solar_surplus_entity": "sensor.site",
+        "grid_feed_in_energy_entity": "sensor.energy", "soc_recovery_offset": 1.5,
+    })
+    assert bad["errors"] == {
+        "grid_power_entity": "power_required", "solar_surplus_entity": "watts_required",
+        "grid_feed_in_energy_entity": "distinct_meters",
+        "soc_recovery_offset": "invalid_soc_recovery_offset",
+    }
+    confirm = await manager.async_configure(flow_id, {
+        **meters, "use_solcast_forecast": False, "power_limit": 23000, "soc_recovery_offset": 1,
+    })
+    assert confirm["step_id"] == "confirm"
+    summary = confirm["description_placeholders"]
+    assert "External grid power · sensor.site" in summary["inputs"]
+    assert "Import · sensor.buy · price * 1.21" in summary["prices"]
+    assert "Export · sensor.sell · 8" in summary["prices"]
+    assert "external HA sensor · missing" not in summary["capabilities"]
+    result = await manager.async_configure(flow_id, {})
+    entry = result["result"]
+    assert entry.data["binding"]["grid_source"] == "external"
+    assert entry.data["import_price_formula"] == "price * 1.21"
+    assert entry.data["export_price_formula"] == "8"
+    assert all(entry.data[key] == value for key, value in meters.items())
+    assert entry.options["use_solcast_forecast"] is False
+    assert entry.options["power_limit"] == 23000
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
+
+
+async def test_options_preserve_concurrent_tariffs_and_validate_limits(flow_hass, gx):
+    hass, _ = flow_hass
+    entry = gx_entry(
+        gx, binding={"settings": "0", "hub4": "0"}, epex_spot_entity="sensor.epex_spot",
+        import_price_formula=" 25 ", export_price_formula="8",
+    )
+    await hass.config_entries.async_add(entry)
+    manager = hass.config_entries.options
+    try:
+        menu = await manager.async_init(entry.entry_id)
+        flow_id = menu["flow_id"]
+        form = await manager.async_configure(flow_id, {"next_step_id": "prices"})
+        assert form["step_id"] == "prices"
+        rates = {"epex_spot_entity": "sensor.epex_spot", "import_price_formula": "25"}
+        hass.config_entries.async_update_entry(entry, data={
+            **entry.data, "import_price_formula": "45", "export_price_formula": "7",
+        })
+        retry = await manager.async_configure(flow_id, rates)
+        assert retry["errors"] == {"export_price_formula": "tariff_changed"}
+        form = await manager.async_configure(flow_id, rates)
+        assert form["step_id"] == "inputs"
+        limits = {"power_limit": 18000, "idle_setpoint_limit": 600}
+        hass.config_entries.async_update_entry(entry, options=limits)
+        for key in limits:
+            for value in (float("nan"), float("inf")):
+                retry = await manager.async_configure(flow_id, {**limits, key: value})
+                assert retry["errors"] == {key: f"invalid_{key}"}
+                assert entry.options == limits
+        for key in ("power_limit", "idle_setpoint_limit", "soc_recovery_target_offset"):
+            for value in (False, True, -1):
+                with pytest.raises(InvalidData):
+                    await manager.async_configure(flow_id, {key: value})
+            retry = await manager.async_configure(flow_id, {
+                "power_limit": 15000, "idle_setpoint_limit": 500, key: 1.5,
+            })
+            assert retry["errors"] == {key: f"invalid_{key}"}
+        with pytest.raises(InvalidData):
+            await manager.async_configure(flow_id, {"power_limit": 0})
+        result = await manager.async_configure(flow_id, {
+            "power_limit": 17000, "idle_setpoint_limit": 0, "soc_recovery_target_offset": 0,
+        })
+        assert result["type"] == "create_entry"
+        await hass.async_block_till_done()
+        assert entry.data["import_price_formula"] == "45"
+        assert "export_price_formula" not in entry.data
+        assert entry.data["replan_after_tariff_change"]
+        assert entry.data["soc_recovery_target_offset"] == 0
+        assert entry.options["power_limit"] == 17000
+        assert entry.options["idle_setpoint_limit"] == 0
+        assert entry.data["password"] == gx.password
+    finally:
+        await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize("gx", [{"reports": {
+    "settings/0/Settings/CGwacs/BatteryLife/MinimumSocLimit": 15,
+    "platform/0/ProductName": "GX simulator",
+}}], indirect=True)
+async def test_legacy_reconfigure_requires_meter_review_and_keeps_recovery(controller_hass, gx):
+    hass = controller_hass
+    manager = hass.config_entries.flow
+    for entity, unit in (("buy", "ct/kWh"), ("site", "kW"), ("energy", "kWh")):
+        hass.states.async_set(f"sensor.{entity}", "5", {"unit_of_measurement": unit})
+    prices = {"epex_spot_entity": "sensor.buy", "import_price_formula": "25"}
+    meters = {"grid_power_entity": "sensor.site", "grid_consumption_entity": "sensor.energy"}
+    data = {
+        **prices, **meters, "gx_minimum_soc_entity": "number.minimum",
+        "soc_recovery_offset": 4, "soc_recovery_target_offset": 0,
+    }
+    entry = ConfigEntry(
+        domain=DOMAIN, title="Saved controller", data=data, options={"power_limit": 24000},
+        version=1, minor_version=2, source="user", unique_id=DOMAIN,
+        discovery_keys=MappingProxyType({}), subentries_data=None,
+    )
+    await hass.config_entries.async_add(entry)
+    for _ in range(2):
+        form = await manager.async_init(
+            DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id}
+        )
+        assert form["step_id"] == "connect"
+        flow_id = form["flow_id"]
+        review = await connect_gx(hass, gx, flow_id)
+        assert review["description_placeholders"]["model"] == "GX simulator"
+        with pytest.raises(InvalidData):
+            await manager.async_configure(flow_id, {})
+        assert review["data_schema"]({"grid_source": "external"})["recovery"] is True
+        rates = await manager.async_configure(flow_id, {"grid_source": "external"})
+        for key in rates["data_schema"].schema:
+            if key in prices:
+                assert key.description["suggested_value"] == prices[key]
+        inputs = await manager.async_configure(flow_id, prices)
+        for key in inputs["data_schema"].schema:
+            if key in meters:
+                assert key.description["suggested_value"] == meters[key]
+        retry = await manager.async_configure(flow_id, meters)
+        assert retry["errors"] == {"confirm_meters": "review_meters"}
+        confirm = await manager.async_configure(flow_id, {**meters, "confirm_meters": True})
+        assert confirm["step_id"] == "confirm"
+        assert "24000" in str(confirm["description_placeholders"])
+        manager.async_abort(flow_id)
+        assert entry.data["gx_minimum_soc_entity"] == "number.minimum"
+        assert "installation_id" not in entry.data
+        assert not any(path.startswith("W/") for _, path in traffic(gx))
+        await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def test_replacement_rechecks_identity_and_requires_review_of_old_obligations(controller_hass, gx):
+    hass = controller_hass
+    manager = hass.config_entries.flow
+    hass.states.async_set("sensor.epex_spot", "5", {"unit_of_measurement": "ct/kWh"})
+    old = "112233445566"
+    entry = gx_entry(
+        gx, installation_id=old, binding={"settings": "7", "hub4": "3", "meter": "4"},
+        epex_spot_entity="sensor.epex_spot", import_price_formula="35",
+        runtime_guards=["system/0/Control/ScheduledCharge"],
+    )
+    store = Store(hass, 1, f"{DOMAIN}.gx_control.{entry.entry_id}")
+    record = {
+        "target": {"installation_id": old, "settings": "7", "hub4": "3"},
+        "state": {
+            "hold": True, "permanent": False, "reason": "Connection lost",
+            "previous_mode": "manual", "conflict": False, "ram": 400, "recheck_ram": False,
+            "feed_unverified": False, "confirmed_limit": None,
+        },
+    }
+    await store.async_save(record)
+    await hass.config_entries.async_add(entry)
+    hass.config_entries.async_update_entry(entry, options={"power_limit": 24000})
+    form = await manager.async_init(
+        DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id}
+    )
+    flow_id = form["flow_id"]
+    retry = await manager.async_configure(flow_id, {"replace_gx": True})
+    assert retry["errors"] == {"security": "new_credentials"}
+    review = await connect_gx(hass, gx, flow_id, replace_gx=True)
+    assert review["data_schema"]({})["meter"] == "30"
+    await manager.async_configure(flow_id, {})
+    await manager.async_configure(flow_id, {
+        "epex_spot_entity": "sensor.epex_spot", "import_price_formula": "35",
+    })
+    confirm = await manager.async_configure(flow_id, {})
+    for identity in (old, "aabbccddeeff"):
+        assert identity in str(confirm["description_placeholders"])
+    retry = await manager.async_configure(flow_id, {})
+    assert retry["errors"] == {"base": "replacement_blocked"}
+    assert entry.data["installation_id"] == old
+    saved = await manager.async_configure(flow_id, {"resolved": True})
+    assert saved["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.data["installation_id"] == "aabbccddeeff"
+    assert entry.data["import_price_formula"] == "35"
+    assert not entry.data["runtime_guards"]
+    assert entry.options["power_limit"] == 24000
+    assert entry.runtime_data.control.mode == "off"
+    assert not entry.runtime_data.control.cleanup
+    assert (await store.async_load())["target"]["installation_id"] == old
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
+
+
+async def test_confirm_rechecks_required_inputs_and_gx_before_saving(flow_hass, gx):
+    hass, _ = flow_hass
+    manager = hass.config_entries.flow
+    review = await gx_review(hass, gx)
+    flow_id = review["flow_id"]
+    await manager.async_configure(flow_id, {})
+    rates = {"epex_spot_entity": "sensor.epex_spot"}
+    await manager.async_configure(flow_id, rates)
+    await manager.async_configure(flow_id, {})
+    hass.states.async_remove("sensor.epex_spot")
+    retry = await manager.async_configure(flow_id, {})
+    assert retry["step_id"] == "prices"
+    assert retry["errors"] == {"epex_spot_entity": "entity_not_found"}
+    hass.states.async_set("sensor.epex_spot", "5", {"unit_of_measurement": "ct/kWh"})
+    await manager.async_configure(flow_id, rates)
+    await manager.async_configure(flow_id, {})
+    await gx.control(lost_soc=True)
+    retry = await manager.async_configure(flow_id, {})
+    assert retry["step_id"] == "review"
+    assert retry["errors"] == {"base": "gx_missing"}
+    assert not hass.config_entries.async_entries(DOMAIN)
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
+
+
+async def test_options_do_not_overwrite_changes_during_meter_review(flow_hass, gx):
+    hass, _ = flow_hass
+    manager = hass.config_entries.options
+    entry = gx_entry(gx, binding={"settings": "0", "hub4": "0"},
+                     epex_spot_entity="sensor.epex_spot", import_price_formula="17")
+    await hass.config_entries.async_add(entry)
+    try:
+        menu = await manager.async_init(entry.entry_id)
+        flow_id = menu["flow_id"]
+        await manager.async_configure(flow_id, {"next_step_id": "prices"})
+        await manager.async_configure(flow_id, {
+            "epex_spot_entity": "sensor.epex_spot", "import_price_formula": "18",
+        })
+        hass.config_entries.async_update_entry(entry, data={**entry.data, "import_price_formula": "20"})
+        retry = await manager.async_configure(flow_id, {})
+        assert retry["errors"] == {"import_price_formula": "tariff_changed"}
+        assert entry.data["import_price_formula"] == "20"
+    finally:
+        await hass.config_entries.async_unload(entry.entry_id)

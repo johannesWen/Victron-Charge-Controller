@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import voluptuous as vol
 from homeassistant.components import persistent_notification
@@ -21,9 +22,12 @@ from homeassistant.helpers.storage import Store
 from ..const import (
     CONF_SAFETY_STARTUP_GRACE_SECONDS, DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
     CONF_EPEX_SPOT_ENTITY, CONTROL_MODES, DOMAIN, MODE_OFF, RAM_REFRESH_SECONDS,
+    STORAGE_KEY_PREFIX, STORAGE_VERSION,
 )
+from ..persistence import ScheduleStore
+from . import is_gx_entry
 from .client import GXClient
-from .control import Control
+from .control import Control, can_retire_state
 from .metrics import ROLES, RUNTIME_GUARD_PATHS, Reading, valid_instance
 
 if TYPE_CHECKING:
@@ -32,25 +36,110 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 
+def _control_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
+    key = f"{DOMAIN}.gx_control.{entry.entry_id}"
+    if epoch := entry.data.get("gx_control_epoch"):
+        key += f".{epoch}"
+    return Store(hass, 1, key, atomic_writes=True)
+
+
+def control_target(data) -> dict:
+    binding = data.get("binding", {})
+    return {
+        "installation_id": data.get("installation_id"),
+        "settings": binding.get("settings"),
+        "hub4": binding.get("hub4"),
+    }
+
+
+async def _review_offline_schedule(hass: HomeAssistant, entry: ConfigEntry, original, resolved: bool) -> bool:
+    """Check for a release saved before the old GX could adopt it."""
+    async with entry.setup_lock:
+        if entry.data is not original or hass.data.get(DOMAIN, {}).get(entry.entry_id):
+            return False
+        store = ScheduleStore(
+            hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}.{entry.entry_id}", atomic_writes=True,
+        )
+        plan = await store.async_load() or {}
+        if plan.get("discharge_release_entity"):
+            return False  # Unscoped evidence must go through the migration Repair.
+        if (hold := plan.get("migration_hold")) is None:
+            return True
+        if not resolved or hold != control_target(original):
+            return False
+        # The operator cleared this exact old override. Preserve all other
+        # schedule fields and verify the removal before changing installations.
+        del plan["migration_hold"]
+        await store.async_save(plan)
+        return await store.async_load() == plan
+
+
+async def prepare_replacement(hass: HomeAssistant, entry: ConfigEntry, new_data: dict, *, resolved: bool) -> bool:
+    """Check the original GX even if unavailable. Keep its file intact on interruption."""
+    original = entry.data
+    target = control_target(original)
+    if target == control_target(new_data):
+        return True
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if coordinator:
+        if (
+            coordinator.control_mode != MODE_OFF or not coordinator.schedule_ready
+            or coordinator.legacy_release_entity or coordinator.migration_hold
+        ):
+            return False
+        await entry.runtime_data.control.flush()
+    try:
+        record = await _control_store(hass, entry).async_load()
+    except Exception:
+        _LOGGER.exception("Cannot verify old GX obligations")
+        return False
+    if record is None:
+        if original.get("gx_control_initialized"):
+            return False
+    elif (
+        not isinstance(record, dict) or record.keys() != {"target", "state"}
+        or record["target"] != target or not can_retire_state(record["state"], resolved)
+    ):
+        return False
+
+    if coordinator is None:
+        try:
+            if not await _review_offline_schedule(hass, entry, original, resolved):
+                return False
+        except Exception:
+            _LOGGER.exception("Cannot verify old GX schedule")
+            return False
+
+    # A mode change or reload can overlap the disk read. Freeze the old
+    # controller synchronously before the flow switches the entry mapping.
+    if entry.data is not original or hass.data.get(DOMAIN, {}).get(entry.entry_id) is not coordinator:
+        return False
+    if coordinator and (
+        coordinator.control_mode != MODE_OFF or not entry.runtime_data.control.retire(resolved)
+    ):
+        return False
+    new_data["gx_control_epoch"] = uuid4().hex
+    new_data.pop("gx_control_initialized", None)
+    return True
+
+
 class GXRuntime:
     """Keep control on the HA event loop and own both channels until cleanup ends."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.hass = hass
         self.entry = entry
+        self.migration_pending = not is_gx_entry(entry) or bool(entry.data.get("migration_pending"))
         self._client = GXClient(
             entry.data, on_report=self._report, on_auth_failed=lambda: entry.async_start_reauth(hass)
         )
-        self._store = Store(hass, 1, f"{DOMAIN}.gx_control.{entry.entry_id}", atomic_writes=True)
+        self._store = _control_store(hass, entry)
         binding = entry.data.get("binding", {})
-        self._target = {
-            "installation_id": entry.data["installation_id"],
-            "settings": binding.get("settings"),
-            "hub4": binding.get("hub4"),
-        }
+        self._target = control_target(entry.data)
         source = entry.data.get(CONF_EPEX_SPOT_ENTITY)
         self.configured = (
-            isinstance(source, str) and source.startswith("sensor.") and valid_entity_id(source)
+            not self.migration_pending
+            and isinstance(source, str) and source.startswith("sensor.") and valid_entity_id(source)
             and all(valid_instance(binding.get(key)) for key in ("settings", "hub4"))
         )
         self.coordinator: VictronChargeControlCoordinator | None = None
@@ -96,6 +185,10 @@ class GXRuntime:
             _LOGGER.exception("Cannot restore GX control state")
         return None
 
+    async def adopt_hold(self, target: dict) -> bool:
+        """Never transfer a reviewed release to a different GX or actuator."""
+        return target == self._target and await self.control.adopt_hold()
+
     def _report(self, path: str, reading: Reading) -> None:
         if self.coordinator:
             self.coordinator.gx_report(path, reading)
@@ -119,14 +212,22 @@ class GXRuntime:
     async def start(self) -> None:
         hass = self.hass
         self.entry.async_on_unload(self.stop)
+        if self.migration_pending:
+            # Offline restoration has neither a live transport nor any authority
+            # to load, persist or discharge GX cleanup obligations.
+            self.control = Control(self._client, {}, self._save, self._notify, configured=False)
+            self._register_services()
+            return
         state = await self._load()
+        started = False
         try:
             await self._client.start()
+            started = True
         finally:
             # Show pending stops during setup retries, even while the GX is offline.
             self.control = Control(
                 self._client, state, self._save, self._notify,
-                configured=self.configured,
+                configured=self.configured, restoring=self.configured and started,
                 grace=self.entry.options.get(
                     CONF_SAFETY_STARTUP_GRACE_SECONDS, DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
                 ),
@@ -140,7 +241,11 @@ class GXRuntime:
         elif self.control.cleanup:
             self._notify()
         self._cancel_timer = async_track_time_interval(hass, self._tick, timedelta(milliseconds=100))
-        self.entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self.stop))
+        self._register_services()
+
+    def _register_services(self) -> None:
+        hass = self.hass
+        self.entry.async_on_unload(hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self.stop))
         async_register_admin_service(
             hass, DOMAIN, "set_gx_mode", self._set_mode,
             vol.Schema({vol.Required("mode"): vol.In(CONTROL_MODES)}),
@@ -155,6 +260,8 @@ class GXRuntime:
             coordinator.idle_setpoint, coordinator.min_grid_setpoint, coordinator.max_grid_setpoint,
         )
         self.coordinator = coordinator
+        if self.migration_pending:
+            return
         generation = self._client.generation
         for session, path, reading in self._startup_soc:
             if session == generation:
@@ -221,18 +328,20 @@ class GXRuntime:
             if mode != MODE_OFF:
                 raise ServiceValidationError("Complete GX setup before selecting an active mode")
             return
-        await self.coordinator.async_set_mode(mode)
+        await self.coordinator.async_set_mode(mode, context=call.context)
 
     async def _status(self, _call: ServiceCall) -> dict:
         control = self.control
         return {
             "mode": control.mode,
+            "migration_pending": self.migration_pending,
+            "resume_mode": self.entry.data.get("previous_mode"),
             "latched": control.latched,
             "conflict": control.conflict,
             "reason": control.reason,
             "previous_mode": control.previous_mode,
             "cleanup": list(control.cleanup),
-            "blocker": control.blocker,
+            "blocker": "Complete GX setup in Repairs" if self.migration_pending else control.blocker,
             "warnings": control.warnings.copy(),
             "commands": {key: asdict(value) for key, value in control.commands.latest.items()},
         }
@@ -243,9 +352,10 @@ class GXRuntime:
         self._stopping = True
         self.coordinator = None
         try:
-            if self._cancel_timer:
+            if self._cancel_timer or self.migration_pending:
                 self.hass.services.async_remove(DOMAIN, "set_gx_mode")
                 self.hass.services.async_remove(DOMAIN, "gx_control_status")
+            if self._cancel_timer:
                 self._cancel_timer()
                 if self._ready:
                     await self.control.shutdown()

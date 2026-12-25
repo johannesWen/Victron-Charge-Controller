@@ -16,23 +16,17 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .const import (
-    CONF_AC_GRID_SETPOINT_ENTITY,
-    CONF_BATTERY_POWER_ENTITY,
-    CONF_BATTERY_SOC_ENTITY,
-    CONF_GX_MINIMUM_SOC_ENTITY,
     CONF_SOC_RECOVERY_OFFSET,
     CONF_SOC_RECOVERY_TARGET_OFFSET,
-    CONF_DC_COUPLED_PV_FEED_IN_ENTITY,
     CONF_EPEX_SPOT_ENTITY,
     CONF_EPEX_EXPORT_ENTITY,
     CONF_GRID_CONSUMPTION_ENTITY,
     CONF_GRID_CONSUMER_ENTITY,
     CONF_GRID_FEED_IN_ENERGY_ENTITY,
     CONF_GRID_POWER_ENTITY,
-    CONF_GRID_SETPOINT_ENTITY,
     CONF_IDLE_SETPOINT_LIMIT,
-    CONF_MAX_GRID_FEED_IN_ENTITY,
-    CONF_MAX_DISCHARGE_POWER_ENTITY,
+    CONF_IMPORT_PRICE_FORMULA,
+    CONF_EXPORT_PRICE_FORMULA,
     CONF_POWER_LIMIT,
     CONF_SAFETY_STARTUP_GRACE_SECONDS,
     CONF_SOLAR_SURPLUS_ENTITY,
@@ -43,40 +37,22 @@ from .const import (
     DEFAULT_SOC_RECOVERY_TARGET_OFFSET,
     DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
     DOMAIN,
+    MODE_OFF,
     CONF_REPLAN_TARIFFS,
     TARIFF_FORMULAS,
 )
+from .epex import normalize_price_intervals
 from .tariffs import validated_formula
 from .victron import is_gx_entry
 from .victron.config_flow import GXConfigFlow
-from .writable_entities import writable_entity_conflicts
-
-REQUIRED_ENTITY_KEYS = (
-    CONF_AC_GRID_SETPOINT_ENTITY,
-    CONF_BATTERY_SOC_ENTITY,
-    CONF_GRID_SETPOINT_ENTITY,
-    CONF_EPEX_SPOT_ENTITY,
-    CONF_MAX_GRID_FEED_IN_ENTITY,
-)
-
-OPTIONAL_ENTITY_KEYS = (
-    CONF_GX_MINIMUM_SOC_ENTITY,
-    CONF_EPEX_EXPORT_ENTITY,
-    CONF_BATTERY_POWER_ENTITY,
-    CONF_GRID_POWER_ENTITY,
-    CONF_MAX_DISCHARGE_POWER_ENTITY,
-    CONF_GRID_CONSUMPTION_ENTITY,
-    CONF_GRID_CONSUMER_ENTITY,
-    CONF_GRID_FEED_IN_ENERGY_ENTITY,
-    CONF_SOLAR_SURPLUS_ENTITY,
-    CONF_DC_COUPLED_PV_FEED_IN_ENTITY,
-)
+from .victron.runtime import control_target, prepare_replacement
 
 FORMULA_KEYS = tuple(TARIFF_FORMULAS.values())
-OPTIONAL_DATA_KEYS = OPTIONAL_ENTITY_KEYS + FORMULA_KEYS + (
-    CONF_SOC_RECOVERY_OFFSET, CONF_SOC_RECOVERY_TARGET_OFFSET,
+PRICE_SENSORS = (CONF_EPEX_SPOT_ENTITY, CONF_EPEX_EXPORT_ENTITY)
+ENERGY_SENSORS = (CONF_GRID_CONSUMPTION_ENTITY, CONF_GRID_FEED_IN_ENERGY_ENTITY)
+EXTERNAL_SENSORS = (
+    CONF_GRID_POWER_ENTITY, *ENERGY_SENSORS, CONF_GRID_CONSUMER_ENTITY, CONF_SOLAR_SURPLUS_ENTITY,
 )
-
 RECOVERY_OFFSETS = (
     (CONF_SOC_RECOVERY_OFFSET, DEFAULT_SOC_RECOVERY_OFFSET, 1),
     (CONF_SOC_RECOVERY_TARGET_OFFSET, DEFAULT_SOC_RECOVERY_TARGET_OFFSET, 0),
@@ -93,89 +69,53 @@ class _NumberSelector(selector.NumberSelector):
         return super().__call__(data)
 
 
-def _recovery_fields(current: dict[str, Any]) -> dict:
-    fields = {
-        vol.Optional(
-            CONF_GX_MINIMUM_SOC_ENTITY,
-            description={"suggested_value": current.get(CONF_GX_MINIMUM_SOC_ENTITY)},
-        ): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain=["number", "sensor", "input_number"]),
-        ),
-    }
-    for key, default, minimum in RECOVERY_OFFSETS:
-        field = vol.Optional(key, description={"suggested_value": current.get(key, default)})
-        fields[field] = _NumberSelector(
-            selector.NumberSelectorConfig(min=minimum, max=MAX_RECOVERY_OFFSET, step=1)
-        )
-    return fields
-
-
-def _pricing_fields(current: dict[str, Any]) -> dict:
-    fields = {
-        CONF_EPEX_EXPORT_ENTITY: selector.EntitySelector(
-            selector.EntitySelectorConfig(domain="sensor"),
-        ),
-        **{key: selector.TextSelector() for key in FORMULA_KEYS},
-    }
-    return {
-        vol.Optional(key, description={"suggested_value": current.get(key)}): field
-        for key, field in fields.items()
-    }
-
-STEP_USER_DATA_SCHEMA = vol.Schema(
-    {
-        vol.Required(CONF_AC_GRID_SETPOINT_ENTITY): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain="number"),
-        ),
-        vol.Required(CONF_BATTERY_SOC_ENTITY): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain="sensor"),
-        ),
-        **_recovery_fields({}),
-        vol.Required(CONF_GRID_SETPOINT_ENTITY): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain="number"),
-        ),
-        vol.Required(CONF_EPEX_SPOT_ENTITY): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain="sensor"),
-        ),
-        **_pricing_fields({}),
-        vol.Required(CONF_MAX_GRID_FEED_IN_ENTITY): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain="number"),
-        ),
-        vol.Optional(CONF_MAX_DISCHARGE_POWER_ENTITY): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain="number"),
-        ),
-        vol.Optional(CONF_GRID_CONSUMPTION_ENTITY): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain="sensor"),
-        ),
-        vol.Optional(CONF_BATTERY_POWER_ENTITY): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain="sensor", device_class="power"),
-        ),
-        vol.Optional(CONF_GRID_POWER_ENTITY): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain="sensor", device_class="power"),
-        ),
-        vol.Optional(CONF_GRID_CONSUMER_ENTITY): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain="sensor", device_class="power"),
-        ),
-        vol.Optional(CONF_GRID_FEED_IN_ENERGY_ENTITY): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain="sensor"),
-        ),
-        vol.Optional(CONF_SOLAR_SURPLUS_ENTITY): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain="sensor", device_class="power"),
-        ),
-        vol.Optional(CONF_DC_COUPLED_PV_FEED_IN_ENTITY): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain="switch"),
-        ),
-    }
+LIMITS = (
+    (CONF_POWER_LIMIT, DEFAULT_POWER_LIMIT, 1),
+    (CONF_IDLE_SETPOINT_LIMIT, DEFAULT_IDLE_SETPOINT_LIMIT, 0),
 )
 
 
-def _clean_entity_data(user_input: dict[str, Any]) -> dict[str, Any]:
-    """Drop blank optional entity selectors before storing config entry data."""
+def _sensor_fields(keys, required):
     return {
-        key: value
-        for key, value in user_input.items()
-        if key not in OPTIONAL_DATA_KEYS or value not in (None, "")
+        (vol.Required(key) if key == required else vol.Optional(key)):
+            selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor"))
+        for key in keys
     }
+
+
+def _sensor_errors(hass, values, keys):
+    errors = {}
+    for key in keys:
+        if not (entity_id := values.get(key)):
+            continue
+        if not entity_id.startswith("sensor.") or not (state := hass.states.get(entity_id)):
+            errors[key] = "entity_not_found"
+            continue
+        unit = state.attributes.get("unit_of_measurement")
+        if key in PRICE_SENSORS:
+            if unit is None:
+                if not normalize_price_intervals(state.attributes):
+                    errors[key] = "price_required"
+            elif str(unit).lower() not in ("ct/kwh", "c/kwh", "cent/kwh", "eur/kwh", "€/kwh"):
+                errors[key] = "price_required"
+        elif key in ENERGY_SENSORS:
+            if unit != "kWh":
+                errors[key] = "energy_required"
+        elif key == CONF_SOLAR_SURPLUS_ENTITY:
+            if unit != "W":
+                errors[key] = "watts_required"
+        elif unit not in ("W", "kW"):
+            errors[key] = "power_required"
+    return errors
+
+
+def valid_input_sources(hass, data: dict) -> bool:
+    """Revalidate the wizard's HA inputs when a saved Repair resumes."""
+    return bool(
+        data.get(CONF_EPEX_SPOT_ENTITY)
+        and (data["binding"].get("grid_source") != "external" or data.get(CONF_GRID_POWER_ENTITY))
+        and not _sensor_errors(hass, data, (*PRICE_SENSORS, *EXTERNAL_SENSORS))
+    )
 
 
 def _replan_if_pricing_changed(entry: ConfigEntry, data: dict[str, Any]) -> None:
@@ -186,73 +126,7 @@ def _replan_if_pricing_changed(entry: ConfigEntry, data: dict[str, Any]) -> None
         data[CONF_REPLAN_TARIFFS] = True
 
 
-def _validate_entities(hass: Any, user_input: dict[str, Any]) -> dict[str, str]:
-    """Validate entity references and normalize the submitted formula text."""
-    errors: dict[str, str] = {}
-    for key, _, minimum in RECOVERY_OFFSETS:
-        if key not in user_input:
-            continue
-        offset = user_input[key]
-        if isinstance(offset, bool) or offset not in range(minimum, MAX_RECOVERY_OFFSET + 1):
-            errors[key] = f"invalid_{key}"
-        else:
-            user_input[key] = int(offset)
-    for key in FORMULA_KEYS:
-        try:
-            if key in user_input:
-                user_input[key] = validated_formula(user_input[key] or "")
-        except (TypeError, ValueError):
-            errors[key] = "invalid_price_formula"
-    for key in REQUIRED_ENTITY_KEYS:
-        entity_id = user_input.get(key)
-        state = hass.states.get(entity_id) if entity_id else None
-        if state is None:
-            errors[key] = "entity_not_found"
-
-    for key in OPTIONAL_ENTITY_KEYS:
-        entity_id = user_input.get(key)
-        if not entity_id:
-            continue
-        state = hass.states.get(entity_id)
-        if state is None:
-            errors[key] = "entity_not_found"
-        elif key == CONF_GX_MINIMUM_SOC_ENTITY and state.attributes.get("unit_of_measurement") not in (None, "%"):
-            errors[key] = "soc_percentage_required"
-
-    for key, error in ((CONF_BATTERY_POWER_ENTITY, "battery_power_required"),
-                       (CONF_GRID_POWER_ENTITY, "grid_power_required")):
-        entity = user_input.get(key)
-        if not entity:
-            continue
-        state = hass.states.get(entity)
-        if (
-            not isinstance(entity, str)
-            or not entity.startswith("sensor.")
-            or (state is not None and (
-                state.attributes.get("device_class") != "power"
-                or state.attributes.get("unit_of_measurement") not in ("W", "kW")
-            ))
-        ):
-            errors[key] = error
-    grid_entity = user_input.get(CONF_GRID_POWER_ENTITY)
-    if grid_entity and grid_entity == user_input.get(CONF_BATTERY_POWER_ENTITY):
-        errors[CONF_GRID_POWER_ENTITY] = "distinct_power_sources"
-
-    errors.update(writable_entity_conflicts(user_input))
-    ram_entity = user_input.get(CONF_AC_GRID_SETPOINT_ENTITY, "")
-    if not isinstance(ram_entity, str) or not ram_entity.startswith("number."):
-        errors[CONF_AC_GRID_SETPOINT_ENTITY] = "number_required"
-
-    discharge_entity = user_input.get(CONF_MAX_DISCHARGE_POWER_ENTITY)
-    if discharge_entity and (
-        not isinstance(discharge_entity, str) or not discharge_entity.startswith("number.")
-    ):
-        errors[CONF_MAX_DISCHARGE_POWER_ENTITY] = "number_required"
-
-    return errors
-
-
-class _TariffForm:
+class _ControllerSettings:
     """Merge edits against the rates shown when this form opened."""
 
     _original_tariffs: dict[str, str] | None = None
@@ -279,41 +153,203 @@ class _TariffForm:
                 self._original_tariffs[key] = current
         return unchanged
 
+    @property
+    def _options(self):
+        return self._entry.options if self._entry else {}
 
-class VictronChargeControlConfigFlow(_TariffForm, GXConfigFlow, domain=DOMAIN):
+    async def async_step_prices(self, user_input=None, *, retry=None):
+        """Require a market source even when the import rate is fixed."""
+        errors = retry or {}
+        if user_input is not None:
+            errors = _sensor_errors(self.hass, user_input, PRICE_SENSORS)
+            for key in FORMULA_KEYS:
+                if key in user_input:
+                    try:
+                        user_input[key] = validated_formula(user_input[key])
+                    except (TypeError, ValueError):
+                        errors[key] = "invalid_price_formula"
+        if self._entry:
+            unchanged = self._merge_tariffs(self._entry, user_input, errors)
+            if user_input is not None:
+                user_input.update(unchanged)
+        if user_input is not None and not errors:
+            self._prices = {key: value for key, value in user_input.items() if value}
+            self._reviewed_data = self._saved
+            return await self.async_step_inputs()
+        schema = vol.Schema({
+            **_sensor_fields(PRICE_SENSORS, CONF_EPEX_SPOT_ENTITY),
+            **{vol.Optional(key): selector.TextSelector() for key in FORMULA_KEYS},
+        })
+        return self.async_show_form(
+            step_id="prices", errors=errors,
+            data_schema=self.add_suggested_values_to_schema(
+                schema, self._prices if retry else self._saved if user_input is None else user_input,
+            ),
+        )
+
+    async def async_step_inputs(self, user_input=None, *, retry=None):
+        """Configure external overrides and preserve the operator's power ranges."""
+        errors = retry or {}
+        external = self._binding.get("grid_source") == "external"
+        keys = EXTERNAL_SENSORS if external else EXTERNAL_SENSORS[1:]
+        review_meters = self._entry and not is_gx_entry(self._entry) and any(
+            self._saved.get(key) for key in ENERGY_SENSORS
+        )
+        if user_input is not None:
+            errors = _sensor_errors(self.hass, user_input, keys)
+            if review_meters and not user_input.pop("confirm_meters"):
+                errors["confirm_meters"] = "review_meters"
+            if (source := user_input.get(ENERGY_SENSORS[0])) and source == user_input.get(ENERGY_SENSORS[1]):
+                errors[ENERGY_SENSORS[1]] = "distinct_meters"
+            for key, _, minimum in (*RECOVERY_OFFSETS, *LIMITS):
+                value = user_input[key]
+                if not math.isfinite(value) or not value.is_integer() or value < minimum:
+                    errors[key] = f"invalid_{key}"
+                else:
+                    user_input[key] = int(value)
+            if not errors:
+                self._inputs = user_input
+                return await self.async_step_confirm()
+        current = user_input if user_input is not None else {**self._saved, **self._options}
+        if retry:
+            current = self._inputs
+        fields = _sensor_fields(keys, CONF_GRID_POWER_ENTITY)
+        if review_meters:
+            fields[vol.Required("confirm_meters", default=False)] = bool
+        for key, default, minimum in RECOVERY_OFFSETS:
+            fields[vol.Required(key, default=current.get(key, default))] = _NumberSelector(
+                selector.NumberSelectorConfig(min=minimum, max=MAX_RECOVERY_OFFSET, step=1)
+            )
+        for key, default, minimum in LIMITS:
+            fields[vol.Required(key, default=current.get(key, default))] = _NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=minimum, step=1, mode=selector.NumberSelectorMode.BOX, unit_of_measurement="W",
+                )
+            )
+        fields[vol.Required(CONF_USE_SOLCAST_FORECAST, default=current.get(CONF_USE_SOLCAST_FORECAST, True))] = bool
+        return self.async_show_form(
+            step_id="inputs", errors=errors,
+            data_schema=self.add_suggested_values_to_schema(vol.Schema(fields), current),
+        )
+
+    async def _check_inputs(self):
+        """Recheck the HA sources and edits after the last network wait."""
+        errors = _sensor_errors(self.hass, self._prices, PRICE_SENSORS)
+        for key in (*PRICE_SENSORS, *FORMULA_KEYS):
+            current = self._saved.get(key)
+            if current not in (self._reviewed_data.get(key), self._prices.get(key)):
+                errors[key] = "tariff_changed"
+        if errors:
+            return await self.async_step_prices(retry=errors)
+        if errors := _sensor_errors(self.hass, self._inputs, EXTERNAL_SENSORS):
+            return await self.async_step_inputs(retry=errors)
+        return None
+
+    def _settings(self, data: dict) -> tuple[dict, dict]:
+        for key in (*PRICE_SENSORS, *FORMULA_KEYS, *EXTERNAL_SENSORS):
+            data.pop(key, None)
+        inputs = self._inputs.copy()
+        options = dict(self._options)
+        for key in (CONF_POWER_LIMIT, CONF_IDLE_SETPOINT_LIMIT, CONF_USE_SOLCAST_FORECAST):
+            options[key] = inputs.pop(key)
+        data.update(self._prices)
+        data.update(inputs)
+        if self._entry:
+            _replan_if_pricing_changed(self._entry, data)
+        return data, options
+
+
+class VictronChargeControlConfigFlow(_ControllerSettings, GXConfigFlow, domain=DOMAIN):
     """Handle a config flow for Victron Charge Control."""
 
     VERSION = 1
-    MINOR_VERSION = 2
+    MINOR_VERSION = 3
+
+    async def _reviewed(self, binding: dict, *, final: bool) -> ConfigFlowResult:
+        if not final:
+            self._binding = binding
+            return await self.async_step_prices()
+        if retry := await self._check_inputs():
+            return retry
+        data, options = self._settings(self._connection_data(binding))
+        if self._entry and not is_gx_entry(self._entry):
+            from .migration import async_bind_entry
+
+            data["legacy_meters"] = {
+                "import": self._saved.get(CONF_GRID_CONSUMPTION_ENTITY),
+                "export": self._saved.get(CONF_GRID_FEED_IN_ENERGY_ENTITY),
+            }
+            if not await async_bind_entry(self.hass, self._entry, data, options):
+                return self.async_abort(reason="migration_failed")
+            if self._entry.data.get("pending_gx"):
+                return self.async_abort(reason="review_override")
+            return self.async_abort(reason="reconfigure_successful")
+        if self._entry:
+            if self._new_target:
+                data["previous_mode"] = MODE_OFF
+                if not await prepare_replacement(self.hass, self._entry, data, resolved=self._resolved):
+                    return await self.async_step_confirm(error="replacement_blocked")
+            return self.async_update_reload_and_abort(self._entry, data=data, options=options)
+        self._abort_if_unique_id_configured()
+        return self.async_create_entry(
+            title=f"Victron Charge Control ({self._gx['installation_id']})",
+            data=data, options=options,
+        )
+
+    @property
+    def _new_target(self):
+        if not self._entry or not is_gx_entry(self._entry):
+            return False
+        return control_target(self._connection_data(self._binding)) != control_target(self._saved)
+
+    async def async_step_confirm(self, user_input=None, *, error=None):
+        if user_input is not None:
+            self._resolved = user_input.get("resolved", False)
+            return await self._validate(self._binding, final=True)
+        status = self._reports.status(self._binding)
+        buy = self._prices[CONF_EPEX_SPOT_ENTITY]
+        sell = self._prices.get(CONF_EPEX_EXPORT_ENTITY, buy)
+        prices = (
+            f"Import · {buy} · {self._prices.get(CONF_IMPORT_PRICE_FORMULA, 'price')}\n\n"
+            f"Export · {sell} · {self._prices.get(CONF_EXPORT_PRICE_FORMULA, 'price')}"
+        )
+        external = [
+            f"{label} · {self._inputs[key]}" for key, label in (
+                (CONF_GRID_POWER_ENTITY, "External grid power"),
+                (CONF_GRID_CONSUMPTION_ENTITY, "Import counter"),
+                (CONF_GRID_FEED_IN_ENERGY_ENTITY, "Export counter"),
+                (CONF_GRID_CONSUMER_ENTITY, "Grid Consumer"),
+                (CONF_SOLAR_SURPLUS_ENTITY, "Solar surplus"),
+            ) if key in self._inputs
+        ]
+        if self._inputs[CONF_USE_SOLCAST_FORECAST]:
+            external.append("Solcast forecast")
+        return self.async_show_form(
+            step_id="confirm",
+            errors={"base": error} if error else {},
+            data_schema=vol.Schema({vol.Required("resolved", default=False): bool} if self._new_target else {}),
+            description_placeholders={
+                "installation_id": self._gx["installation_id"],
+                "old_target": self._saved.get("installation_id", "—"),
+                "security": self._gx["security"],
+                "power": str(self._inputs[CONF_POWER_LIMIT]),
+                "idle": str(self._inputs[CONF_IDLE_SETPOINT_LIMIT]),
+                "previous": self._saved.get("previous_mode") or MODE_OFF,
+                "prices": prices,
+                "inputs": "\n\n".join(external) or "None",
+                "recovery": "Enabled" if self._binding["recovery"] else "Disabled",
+                "capabilities": self._summary(self._binding, status.grid_power),
+                "guards": ", ".join(status.guards.conflicts) or status.guards.mode,
+            },
+        )
 
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None,
     ) -> ConfigFlowResult:
-        """Add the RAM actuator without replacing the entry or stored plan."""
-        entry = self._get_reconfigure_entry()
-        if is_gx_entry(entry):
-            self._entry = entry
-            return await self.async_step_connect()
-        errors = {}
-        data = None
-        if user_input is not None:
-            data = {
-                **{key: value for key, value in entry.data.items() if key not in OPTIONAL_DATA_KEYS},
-                **user_input,
-            }
-            errors = _validate_entities(self.hass, data)
-        tariffs = self._merge_tariffs(entry, data, errors)
-        if data is not None and not errors:
-            data = _clean_entity_data({**data, **tariffs})
-            _replan_if_pricing_changed(entry, data)
-            return self.async_update_reload_and_abort(entry, data=data)
-        return self.async_show_form(
-            step_id="reconfigure",
-            data_schema=self.add_suggested_values_to_schema(
-                STEP_USER_DATA_SCHEMA, entry.data if data is None else data
-            ),
-            errors=errors,
-        )
+        """Bind or reconnect the GX in place."""
+        self._entry = self._get_reconfigure_entry()
+        self._original = self._entry.data
+        return await self.async_step_connect()
 
     @staticmethod
     @callback
@@ -321,30 +357,44 @@ class VictronChargeControlConfigFlow(_TariffForm, GXConfigFlow, domain=DOMAIN):
         config_entry: ConfigEntry,
     ) -> OptionsFlow:
         """Get the options flow handler."""
-        if is_gx_entry(config_entry):
-            return GXOptionsFlow()
-        return VictronChargeControlOptionsFlow(config_entry)
+        return GXOptionsFlow()
 
     async def async_step_user(self, user_input=None) -> ConfigFlowResult:
         """Set up new controllers through the direct GX connection."""
-        return self.async_show_menu(step_id="user", menu_options=["connect"])
+        return await self.async_step_connect(user_input)
 
 
-class GXOptionsFlow(OptionsFlow):
+class GXOptionsFlow(_ControllerSettings, OptionsFlow):
     """Safety settings for the direct connection."""
 
     async def async_step_init(self, user_input=None) -> ConfigFlowResult:
+        self._entry = self.config_entry
+        if not is_gx_entry(self._entry):
+            return self.async_abort(reason="migration_required")
+        self._installation = self._entry.data["installation_id"]
+        self._binding = self._entry.data.get("binding", {})
+        choices = ["prices", "gx_watchdog"]
         runtime = getattr(self.config_entry, "runtime_data", None)
         if runtime and runtime.control.latched:
             self._stopped = runtime.control
             self._stop_id = runtime.control.stop_id
-            return await self.async_step_gx_safety()
-        return await self.async_step_gx_watchdog()
+            choices.append("gx_release")
+        return self.async_show_menu(step_id="init", menu_options=choices)
 
-    async def async_step_gx_safety(self, user_input=None) -> ConfigFlowResult:
-        return self.async_show_menu(
-            step_id="gx_safety", menu_options=["gx_watchdog", "gx_release"],
-        )
+    @property
+    def _saved(self):
+        return self._entry.data
+
+    async def async_step_confirm(self):
+        """Apply changes together after both steps validate."""
+        if self._installation != self._saved.get("installation_id") or self._binding != self._saved.get("binding", {}):
+            return self.async_abort(reason="entry_changed")
+        if retry := await self._check_inputs():
+            return retry
+        data, options = self._settings(dict(self._saved))
+        self.hass.config_entries.async_update_entry(self._entry, data=data, options=options)
+        self.hass.config_entries.async_schedule_reload(self._entry.entry_id)
+        return self.async_create_entry(title="", data=options)
 
     async def async_step_gx_release(self, user_input=None) -> ConfigFlowResult:
         """Only explicit confirmation in the options UI can clear the latch."""
@@ -389,214 +439,4 @@ class GXOptionsFlow(OptionsFlow):
                         mode=selector.NumberSelectorMode.BOX,
                     )),
             }),
-        )
-
-
-class VictronChargeControlOptionsFlow(_TariffForm, OptionsFlow):
-    """Handle options flow — allows changing entities after setup."""
-
-    def __init__(self, config_entry: ConfigEntry) -> None:
-        self._config_entry = config_entry
-
-    async def async_step_init(
-        self,
-        user_input: dict[str, Any] | None = None,
-    ) -> ConfigFlowResult:
-        """Manage the options — same entity selectors, pre-filled with current values."""
-        errors = _validate_entities(self.hass, user_input) if user_input is not None else {}
-        tariffs = self._merge_tariffs(self._config_entry, user_input, errors)
-
-        if user_input is not None:
-            limits = {}
-            for key, default, minimum in (
-                (CONF_POWER_LIMIT, DEFAULT_POWER_LIMIT, 1),
-                (CONF_IDLE_SETPOINT_LIMIT, DEFAULT_IDLE_SETPOINT_LIMIT, 0),
-            ):
-                raw_value = user_input.get(key, self._config_entry.options.get(key, default))
-                try:
-                    value = float(raw_value)
-                    if (
-                        isinstance(raw_value, bool)
-                        or not math.isfinite(value)
-                        or not value.is_integer()
-                        or value < minimum
-                    ):
-                        raise ValueError
-                    limits[key] = int(value)
-                except (ValueError, TypeError, OverflowError):
-                    errors[key] = f"invalid_{key}"
-
-            if not errors:
-                # Keep user options separate from entity references.
-                data_update = {
-                    key: value
-                    for key, value in user_input.items()
-                    if key not in (
-                        CONF_SAFETY_STARTUP_GRACE_SECONDS, CONF_USE_SOLCAST_FORECAST,
-                        CONF_POWER_LIMIT, CONF_IDLE_SETPOINT_LIMIT,
-                    )
-                }
-                # Cleared optional selectors are omitted from the submitted form.
-                current_data = {
-                    key: value
-                    for key, value in self._config_entry.data.items()
-                    if key not in OPTIONAL_DATA_KEYS
-                }
-                options = {
-                    **self._config_entry.options,
-                    **limits,
-                    CONF_USE_SOLCAST_FORECAST: user_input.get(
-                        CONF_USE_SOLCAST_FORECAST,
-                        self._config_entry.options.get(CONF_USE_SOLCAST_FORECAST, True),
-                    ),
-                    CONF_SAFETY_STARTUP_GRACE_SECONDS: int(
-                        user_input.get(
-                            CONF_SAFETY_STARTUP_GRACE_SECONDS,
-                            self._config_entry.options.get(
-                                CONF_SAFETY_STARTUP_GRACE_SECONDS,
-                                DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
-                            ),
-                        )
-                    ),
-                }
-                data = _clean_entity_data({**current_data, **data_update, **tariffs})
-                _replan_if_pricing_changed(self._config_entry, data)
-                self.hass.config_entries.async_update_entry(
-                    self._config_entry,
-                    data=data,
-                    options=options,
-                )
-                # Retry failed setup even if a previous submission already saved these values.
-                self.hass.config_entries.async_schedule_reload(self._config_entry.entry_id)
-                return self.async_create_entry(title="", data=options)
-
-        # Pre-fill with current values
-        current = user_input if user_input is not None else self._config_entry.data
-        current_options = {**self._config_entry.options, **(user_input or {})}
-        schema = vol.Schema(
-            {
-                vol.Required(
-                    CONF_AC_GRID_SETPOINT_ENTITY,
-                    default=current.get(CONF_AC_GRID_SETPOINT_ENTITY, ""),
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="number"),
-                ),
-                vol.Required(
-                    CONF_BATTERY_SOC_ENTITY,
-                    default=current.get(CONF_BATTERY_SOC_ENTITY, ""),
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="sensor"),
-                ),
-                **_recovery_fields(current),
-                vol.Required(
-                    CONF_GRID_SETPOINT_ENTITY,
-                    default=current.get(CONF_GRID_SETPOINT_ENTITY, ""),
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="number"),
-                ),
-                vol.Required(
-                    CONF_EPEX_SPOT_ENTITY,
-                    default=current.get(CONF_EPEX_SPOT_ENTITY, ""),
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="sensor"),
-                ),
-                **_pricing_fields(current),
-                vol.Required(
-                    CONF_MAX_GRID_FEED_IN_ENTITY,
-                    default=current.get(CONF_MAX_GRID_FEED_IN_ENTITY, ""),
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="number"),
-                ),
-                vol.Optional(
-                    CONF_MAX_DISCHARGE_POWER_ENTITY,
-                    description={"suggested_value": current.get(CONF_MAX_DISCHARGE_POWER_ENTITY)},
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="number"),
-                ),
-                vol.Optional(
-                    CONF_GRID_CONSUMPTION_ENTITY,
-                    description={"suggested_value": current.get(CONF_GRID_CONSUMPTION_ENTITY)},
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="sensor"),
-                ),
-                vol.Optional(
-                    CONF_BATTERY_POWER_ENTITY,
-                    description={"suggested_value": current.get(CONF_BATTERY_POWER_ENTITY)},
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="sensor", device_class="power"),
-                ),
-                vol.Optional(
-                    CONF_GRID_POWER_ENTITY,
-                    description={"suggested_value": current.get(CONF_GRID_POWER_ENTITY)},
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="sensor", device_class="power"),
-                ),
-                vol.Optional(
-                    CONF_GRID_CONSUMER_ENTITY,
-                    description={"suggested_value": current.get(CONF_GRID_CONSUMER_ENTITY)},
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="sensor", device_class="power"),
-                ),
-                vol.Optional(
-                    CONF_GRID_FEED_IN_ENERGY_ENTITY,
-                    description={"suggested_value": current.get(CONF_GRID_FEED_IN_ENERGY_ENTITY)},
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="sensor"),
-                ),
-                vol.Optional(
-                    CONF_SOLAR_SURPLUS_ENTITY,
-                    description={"suggested_value": current.get(CONF_SOLAR_SURPLUS_ENTITY)},
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="sensor", device_class="power"),
-                ),
-                vol.Optional(
-                    CONF_DC_COUPLED_PV_FEED_IN_ENTITY,
-                    description={"suggested_value": current.get(CONF_DC_COUPLED_PV_FEED_IN_ENTITY)},
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="switch"),
-                ),
-                vol.Optional(
-                    CONF_POWER_LIMIT,
-                    default=current_options.get(CONF_POWER_LIMIT, DEFAULT_POWER_LIMIT),
-                ): selector.NumberSelector(
-                    selector.NumberSelectorConfig(
-                        min=1, step=1, unit_of_measurement="W",
-                        mode=selector.NumberSelectorMode.BOX,
-                    ),
-                ),
-                vol.Optional(
-                    CONF_IDLE_SETPOINT_LIMIT,
-                    default=current_options.get(CONF_IDLE_SETPOINT_LIMIT, DEFAULT_IDLE_SETPOINT_LIMIT),
-                ): selector.NumberSelector(
-                    selector.NumberSelectorConfig(
-                        min=0, step=1, unit_of_measurement="W",
-                        mode=selector.NumberSelectorMode.BOX,
-                    ),
-                ),
-                vol.Optional(
-                    CONF_USE_SOLCAST_FORECAST,
-                    default=current_options.get(CONF_USE_SOLCAST_FORECAST, True),
-                ): selector.BooleanSelector(),
-                vol.Optional(
-                    CONF_SAFETY_STARTUP_GRACE_SECONDS,
-                    default=current_options.get(
-                        CONF_SAFETY_STARTUP_GRACE_SECONDS,
-                        DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
-                    ),
-                ): selector.NumberSelector(
-                    selector.NumberSelectorConfig(
-                        min=0,
-                        max=600,
-                        step=10,
-                        unit_of_measurement="s",
-                        mode=selector.NumberSelectorMode.BOX,
-                    ),
-                ),
-            }
-        )
-
-        return self.async_show_form(
-            step_id="init",
-            data_schema=schema,
-            errors=errors,
         )
