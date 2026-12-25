@@ -1,7 +1,9 @@
 """Operator status and downloadable evidence through HA and the simulated GX."""
 
 from datetime import datetime
+import asyncio
 import json
+import logging
 
 import pytest
 
@@ -128,8 +130,6 @@ async def test_download_build_capabilities_and_disconnect_evidence(installation,
 
 @pytest.mark.parametrize("gx", [{"reports": {"platform/0/ProductName": "sensor.private_tariff_27b"}}], indirect=True)
 async def test_device_strings_and_log_records_are_private(gx, controller_hass, caplog):
-    import logging
-
     from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
 
     hass = controller_hass
@@ -148,8 +148,6 @@ async def test_device_strings_and_log_records_are_private(gx, controller_hass, c
 async def test_auth_failure_and_nested_hub_errors_do_not_surface_secrets(
     controller_hass, gx, nested, caplog, monkeypatch,
 ):
-    import logging
-
     from victron_mqtt import AuthenticationError, Hub
     from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
 
@@ -257,3 +255,33 @@ async def test_release_identity_is_limited_to_tag_and_commit(
         assert build["commit"] == "f" * 40
     else:
         assert "tag" not in build and "commit" not in build
+
+
+@pytest.mark.parametrize("level", [logging.WARNING, logging.DEBUG])
+async def test_malformed_hub_payload_stays_private_at_any_log_level(gx, controller_hass, caplog, level):
+    from dev.gx.tests.test_protocol import connection
+
+    caplog.set_level(level, logger="victron_mqtt")
+    entry = gx_entry(gx)
+    await controller_hass.config_entries.async_add(entry)
+    secret = "sensor.private_tariff_27b"
+    async with connection(gx, "test-malformed-payload") as publisher:
+        publisher.publish("N/aabbccddeeff/full_publish_completed", secret)
+        await asyncio.sleep(0.2)
+    logging.getLogger("victron_mqtt.hub").warning("Unrelated Hub warning")
+    assert "Unrelated Hub warning" in caplog.text
+    assert secret not in caplog.text
+
+
+async def test_unknown_hub_echo_format_cannot_leak_or_start_a_writer(gx, controller_hass, monkeypatch, caplog):
+    from victron_mqtt import Hub
+    from dev.gx.tests.test_protocol import traffic
+    from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
+
+    monkeypatch.setattr(Hub, "generate_keepalive_options", lambda self, force: "private_echo_845")
+    entry = gx_entry(gx)
+    await controller_hass.config_entries.async_add(entry)
+    report = await async_get_config_entry_diagnostics(controller_hass, entry)
+    assert report["last_error"] == "connection_failed"
+    assert "private_echo_845" not in caplog.text
+    assert not any(sender.startswith("victron_mqtt-") for sender, _ in traffic(gx))
