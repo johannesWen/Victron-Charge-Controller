@@ -307,3 +307,26 @@ set_gx_mode:
 gx_control_status:
   name: Get GX control status
   description: "Show the mode, blockers, cleanup, warnings and latest command results. Confirmation means a matching report was observed. It cannot establish authorship, renewal or actual power."
+
+release_gx_stop:
+  fields:
+    stop_id:
+      required: true
+      selector:
+        text:
+
+resume_gx_mode:
+  fields:
+    mode:
+      required: true
+      selector:
+        select:
+          options:
+            - "auto"
+            - "manual"
+            - "force_charge"
+            - "force_discharge"
+    confirm_force:
+      default: false
+      selector:
+        boolean:

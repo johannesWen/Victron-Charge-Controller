@@ -22,10 +22,10 @@ from homeassistant.helpers.storage import Store
 from ..const import (
     CONF_SAFETY_STARTUP_GRACE_SECONDS, DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
     CONF_EPEX_SPOT_ENTITY, CONTROL_MODES, DOMAIN, MODE_OFF, RAM_REFRESH_SECONDS,
-    STORAGE_KEY_PREFIX, STORAGE_VERSION,
+    MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE, STORAGE_KEY_PREFIX, STORAGE_VERSION,
 )
 from ..persistence import ScheduleStore
-from . import is_gx_entry
+from . import is_direct_operator, is_gx_entry
 from .client import GXClient
 from .control import Control, can_retire_state
 from .metrics import ROLES, RUNTIME_GUARD_PATHS, Reading, valid_instance
@@ -251,6 +251,17 @@ class GXRuntime:
             vol.Schema({vol.Required("mode"): vol.In(CONTROL_MODES)}),
         )
         async_register_admin_service(
+            hass, DOMAIN, "release_gx_stop", self._recover,
+            vol.Schema({vol.Required("stop_id"): str}),
+        )
+        async_register_admin_service(
+            hass, DOMAIN, "resume_gx_mode", self._recover,
+            vol.Schema({
+                vol.Required("mode"): vol.In([mode for mode in CONTROL_MODES if mode != MODE_OFF]),
+                vol.Optional("confirm_force", default=False): bool,
+            }),
+        )
+        async_register_admin_service(
             hass, DOMAIN, "gx_control_status", self._status, supports_response=SupportsResponse.ONLY,
         )
 
@@ -330,6 +341,36 @@ class GXRuntime:
             return
         await self.coordinator.async_set_mode(mode, context=call.context)
 
+    async def release_stop(self, stop_id: str) -> str | None:
+        """Recheck the reviewed event after each wait, including the durable release."""
+        control = self.control
+        await control.flush()
+        if (
+            self._stopping or self.migration_pending or self.entry.runtime_data is not self
+            or not control.latched or control.stop_id != stop_id
+        ):
+            return "stop_changed"
+        if not control.release():
+            return "release_blocked"
+        await control.flush()
+        if control.latched or self._stopping or self.entry.runtime_data is not self:
+            return "stop_changed"
+        return None
+
+    async def _recover(self, call: ServiceCall) -> None:
+        if not await is_direct_operator(self.hass, call.context):
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="direct_operator")
+        if call.service == "release_gx_stop":
+            if error := await self.release_stop(call.data["stop_id"]):
+                raise ServiceValidationError(translation_domain=DOMAIN, translation_key=error)
+            return
+        if self.migration_pending or self.coordinator is None or self._stopping:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="resume_blocked")
+        mode = call.data["mode"]
+        if mode in (MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE) and not call.data["confirm_force"]:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="confirm_force")
+        await self.coordinator.async_set_mode(mode, resume=True)
+
     async def _status(self, _call: ServiceCall) -> dict:
         control = self.control
         return {
@@ -337,6 +378,7 @@ class GXRuntime:
             "migration_pending": self.migration_pending,
             "resume_mode": self.entry.data.get("previous_mode"),
             "latched": control.latched,
+            "stop_id": control.stop_id if control.latched else None,
             "conflict": control.conflict,
             "reason": control.reason,
             "last_watchdog": control.last_watchdog,
@@ -355,6 +397,8 @@ class GXRuntime:
         try:
             if self._cancel_timer or self.migration_pending:
                 self.hass.services.async_remove(DOMAIN, "set_gx_mode")
+                self.hass.services.async_remove(DOMAIN, "release_gx_stop")
+                self.hass.services.async_remove(DOMAIN, "resume_gx_mode")
                 self.hass.services.async_remove(DOMAIN, "gx_control_status")
             if self._cancel_timer:
                 self._cancel_timer()
