@@ -150,6 +150,7 @@ class GXRuntime:
         )
         self.coordinator = coordinator
         self._ready = True
+        self.control.tick()
 
     @callback
     def _tick(self, _now) -> None:
