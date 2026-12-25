@@ -2190,7 +2190,10 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     async def _async_load_schedule(self) -> bool:
         """Restore the plan and finish any tariff change that required a reload."""
         await self._async_restore_schedule()
-        if self.schedule_ready and not self.legacy_release_entity and not self.config_entry.data.get("migration_pending"):
+        if (
+            self.schedule_ready and not self.legacy_release_entity
+            and not self.config_entry.data.get("migration_pending")
+        ):
             if self.migration_hold is not None and not (
                 await self._gx.adopt_hold(self.migration_hold)
                 and await self._async_save_schedule(verify=True, transferred=True)
@@ -2516,8 +2519,17 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         buffered = float(Decimal(str(gx_minimum)) + self._soc_recovery_target_offset)
         return min(buffered, self.max_soc)
 
+    @property
+    def _awaiting_migration_choice(self) -> bool:
+        data = self.config_entry.data
+        return self.control_mode == MODE_OFF and (
+            data.get("migration_pending") or "previous_mode" in data
+        )
+
     def _recovery_intent(self, soc: float | None, gx_minimum: float | None) -> bool | None:
         """Return any decisive change to recovery intent for this pair of readings."""
+        if self._awaiting_migration_choice:
+            return None
         if not self.charge_allowed or not self._recovery_enabled:
             return False
         if soc is None or gx_minimum is None:
@@ -2630,6 +2642,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     def _update_recovery_checkpoint(self) -> bool:
         """Record observed intent and protection, including a final observation on shutdown."""
+        # Effective Off during migration is not an operator cancellation.
+        if self._awaiting_migration_choice:
+            return False
         observed = self._soc_observations
         checkpoint = self._soc_recovery_checkpoint.update(
             bool(observed.active), bool(observed.charge_blocked), bool(observed.awaiting_restart),
@@ -3218,8 +3233,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if self._shutdown_requested:
             return
 
-        if replan or self.import_configured or self.export_configured or self._solar_surplus_entity:
-            # Capture meter baselines and solar power before the first post-setup report.
+        if (
+            self._awaiting_migration_choice or self.legacy_release_entity or replan
+            or self.import_configured or self.export_configured or self._solar_surplus_entity
+        ):
+            # Publish restored plans and meter baselines before the first post-setup report.
             await self.async_refresh()
         else:
             await self.async_request_refresh()

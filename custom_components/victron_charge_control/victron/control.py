@@ -57,7 +57,7 @@ class Control:
         self._ram: int | None = None
         self._issued_ram: int | None = None
         self._ram_confirmed = False
-        self._hold = self._issued_hold = self._releasing = False
+        self._hold = self._issued_hold = self._releasing = self._restored_hold = False
         self._permanent = False
         self._feed_unverified = False
         self._confirmed_limit: float | None = None
@@ -113,7 +113,7 @@ class Control:
                 self.previous_mode = state["previous_mode"]
                 self.conflict = state["conflict"]
                 self._ram = self._issued_ram = state["ram"]
-                self._hold = self._issued_hold = self._releasing = state["hold"]
+                self._hold = self._issued_hold = self._releasing = self._restored_hold = state["hold"]
                 self._permanent = state["permanent"]
                 self._feed_unverified = state["feed_unverified"]
                 self._confirmed_limit = state["confirmed_limit"]
@@ -136,7 +136,7 @@ class Control:
             return True  # Restart between the two store writes.
         if self._saved:
             return False  # Never replace an unrelated control record.
-        self._hold = self._issued_hold = self._releasing = True
+        self._hold = self._issued_hold = self._releasing = self._restored_hold = True
         record = self._record()
         try:
             await self._save(record)
@@ -348,6 +348,13 @@ class Control:
 
     def _discharge(self, status: Status, hold: bool) -> None:
         reading = status.readings["hold"]
+        # A previous process may already have released the override without
+        # persisting the result. A fresh inactive read needs no new command.
+        if self._restored_hold and (reading.state == "inactive" or reading.value in (-1, 0)):
+            self._restored_hold = False
+            if reading.value != 0:
+                self._hold = self._issued_hold = False
+                return
         if self._releasing and not self._hold:
             if self._saving:
                 return
@@ -518,7 +525,8 @@ class Control:
             if self.mode != MODE_OFF:
                 self._stop()
         elif (
-            self._restoring or not self._configured or self._closing or mode not in CONTROL_MODES or self.latched or self.cleanup
+            self._restoring or not self._configured or self._closing
+            or mode not in CONTROL_MODES or self.latched or self.cleanup
             or self.mode == MODE_OFF and self._saving
         ):
             return False

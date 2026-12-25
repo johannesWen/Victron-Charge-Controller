@@ -183,13 +183,15 @@ class GXRuntime:
         hass = self.hass
         self.entry.async_on_unload(self.stop)
         state = await self._load()
+        started = False
         try:
             await self._client.start()
+            started = True
         finally:
             # Show pending stops during setup retries, even while the GX is offline.
             self.control = Control(
                 self._client, state, self._save, self._notify,
-                configured=self.configured, restoring=self.configured and self.status is not None,
+                configured=self.configured, restoring=self.configured and started,
                 grace=self.entry.options.get(
                     CONF_SAFETY_STARTUP_GRACE_SECONDS, DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
                 ),

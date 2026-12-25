@@ -10,6 +10,7 @@ from homeassistant.components.sensor import (
     RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
+    SensorExtraStoredData,
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
@@ -165,19 +166,25 @@ class VictronCCBaseRestoreSensor(
             entry_type=DeviceEntryType.SERVICE,
         )
 
-    @property
-    def _meter_sources(self) -> dict[str, str | None]:
-        """Bind each counter independently without publishing the installation ID."""
-        data = self.coordinator.config_entry.data
-        meter = data.get("binding", {}).get("meter")
+        # Bind to this runtime's counters. A report during reconfiguration
+        # can arrive after HA updates entry.data and before unloading us.
+        meter = entry.data.get("binding", {}).get("meter")
         native = None
         if meter not in (None, "none"):
-            identity = f"{data.get('installation_id')}:{meter}"
+            identity = f"{entry.data.get('installation_id')}:{meter}"
             native = sha256(identity.encode()).hexdigest()
-        return {
-            "import": self.coordinator.grid_consumption_entity or native,
-            "export": self.coordinator.grid_feed_in_energy_entity or native,
+        self._meter_sources = {
+            "import": coordinator.grid_consumption_entity or native,
+            "export": coordinator.grid_feed_in_energy_entity or native,
         }
+        self._restored_total: float | None = None
+
+    @property
+    def extra_restore_state_data(self) -> SensorExtraStoredData:
+        """Keep totals through reloads with both optional meters deselected."""
+        if self.native_value is None:
+            return SensorExtraStoredData(self._restored_total, self.native_unit_of_measurement)
+        return super().extra_restore_state_data
 
     def _restore_baselines(self, attributes) -> tuple[float | None, float | None]:
         sources = self._meter_sources
@@ -279,6 +286,7 @@ class GridEnergyCostSensor(VictronCCBaseRestoreSensor):
                 last_state.attributes.get("last_cost_update")
             )
 
+        self._restored_total = total
         self.coordinator.restore_cost_state(
             self._tracker,
             total,
@@ -387,6 +395,7 @@ class GridEnergySensor(VictronCCBaseRestoreSensor):
                 last_state.attributes.get("last_energy_update")
             )
 
+        self._restored_total = total
         self.coordinator.restore_energy_state(
             self._tracker,
             total,
