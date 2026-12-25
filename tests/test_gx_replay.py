@@ -195,6 +195,10 @@ async def test_off_tracks_meter_deltas_and_fixed_plan_until_auto(gx, controller_
 
 async def test_paired_feedback_then_phase_loss_pauses_grid_charge(gx, controller_hass, writes):
     hass = controller_hass
+    # The first periodic GX poll can beat the explicit settled report. Give both
+    # the same pair so an unrelated correction cannot restart settling.
+    pair = {"battery": 2500, "grid": 3300}
+    await gx.control(**pair)
     await start(hass, gx)
     await switch(hass, "disable_discharge", True)
     await switch(hass, "battery_power_control", True)
@@ -203,7 +207,7 @@ async def test_paired_feedback_then_phase_loss_pauses_grid_charge(gx, controller
     await wait_for_write(writes, RAM, 3000)
     await wait_for_write(writes, HOLD, 0)
     await asyncio.sleep(5.1)
-    await gx.control(battery=2500, grid=3300)
+    await gx.control(**pair)
     await wait_for_write(writes, RAM, 3800)
     writes.clear()
     await gx.control(phase_loss=True)
