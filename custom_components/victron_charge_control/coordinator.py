@@ -2862,7 +2862,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             or action == ACTION_CHARGE and self.grid_import_limit_enabled
             and self._site_grid_report and self._site_grid_report.watts > self.max_grid_setpoint
         )
-        self._setpoint_write_pending = False
         targets = Targets(
             ram=ram, feed_in=feed, dc_pv=dc_pv, hold=hold,
             deadband=0 if force else self.setpoint_deadband,
@@ -2873,6 +2872,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             return ACTION_IDLE, self.idle_setpoint, None, False, price
         command = self._control.commands.latest.get("ram")
         if command and command.state == "confirmed" and command.value == setpoint:
+            self._setpoint_write_pending = False
             # A matching established target needs no extra write when feedback is enabled.
             if self._battery_baseline is None and self._battery_action == action:
                 self._battery_baseline_changed_at = dt_util.utcnow()
@@ -3161,7 +3161,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if self._shutdown_requested:
             return
 
-        if replan:
+        if replan or self.import_configured or self.export_configured:
+            # Capture meter baselines before the first post-setup report arrives.
             await self.async_refresh()
         else:
             await self.async_request_refresh()
