@@ -22,7 +22,7 @@ from .const import (
     CONF_REPLAN_TARIFFS, TARIFF_FORMULAS,
 )
 from .coordinator import VictronChargeControlCoordinator
-from .migration import offer_resume, publish_migration_issue
+from .migration import offer_resume, publish_migration_issue, requires_manual_activation
 from .services import async_setup_services, async_unload_services
 from .tariffs import legacy_fixed_formula
 from .websocket_api import async_register_commands
@@ -187,7 +187,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await coordinator.async_setup()
         if runtime.migration_pending:
             publish_migration_issue(hass, entry)
-        elif "previous_mode" in entry.data:
+        elif requires_manual_activation(entry):
             offer_resume(hass, entry)
     except BaseException:
         hass.data[DOMAIN].pop(entry.entry_id, None)

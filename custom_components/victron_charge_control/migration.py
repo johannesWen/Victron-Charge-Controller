@@ -26,6 +26,11 @@ _OBSOLETE = {
 }
 
 
+def requires_manual_activation(entry: ConfigEntry) -> bool:
+    """Even a declined resume (previous mode Off) still requires a direct user choice."""
+    return "previous_mode" in entry.data
+
+
 def publish_migration_issue(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Offer the same repair after a cancellation or restart."""
     ir.async_create_issue(
@@ -57,7 +62,7 @@ def offer_resume(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 def consume_resume(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """A deliberate mode choice replaces the upgrade's one-time offer."""
-    if "previous_mode" in entry.data:
+    if requires_manual_activation(entry):
         data = dict(entry.data)
         del data["previous_mode"]
         hass.config_entries.async_update_entry(entry, data=data)

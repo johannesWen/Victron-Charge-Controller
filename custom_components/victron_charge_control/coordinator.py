@@ -83,7 +83,7 @@ from .const import (
     RAM_REFRESH_SECONDS,
 )
 
-from .migration import consume_resume
+from .migration import consume_resume, requires_manual_activation
 from .solar import sample_solar_surplus
 from .epex import (
     EpexSource,
@@ -2527,9 +2527,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     @property
     def _awaiting_migration_choice(self) -> bool:
-        data = self.config_entry.data
         return self.control_mode == MODE_OFF and (
-            data.get("migration_pending") or "previous_mode" in data
+            self.migration_pending or requires_manual_activation(self.config_entry)
         )
 
     def _recovery_intent(self, soc: float | None, gx_minimum: float | None) -> bool | None:
@@ -2827,7 +2826,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             if mode != MODE_OFF:
                 raise ServiceValidationError("Complete the GX migration in Repairs before selecting a mode")
             return
-        if mode != MODE_OFF and "previous_mode" in self.config_entry.data:
+        if mode != MODE_OFF and requires_manual_activation(self.config_entry):
             if not resume:
                 user = (
                     await self.hass.auth.async_get_user(context.user_id)

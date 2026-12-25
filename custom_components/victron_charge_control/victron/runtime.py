@@ -22,10 +22,12 @@ from homeassistant.helpers.storage import Store
 from ..const import (
     CONF_SAFETY_STARTUP_GRACE_SECONDS, DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
     CONF_EPEX_SPOT_ENTITY, CONTROL_MODES, DOMAIN, MODE_OFF, RAM_REFRESH_SECONDS,
+    STORAGE_KEY_PREFIX, STORAGE_VERSION,
 )
+from ..persistence import ScheduleStore
 from . import is_gx_entry
 from .client import GXClient
-from .control import Control
+from .control import Control, can_retire_state
 from .metrics import ROLES, RUNTIME_GUARD_PATHS, Reading, valid_instance
 
 if TYPE_CHECKING:
@@ -50,6 +52,28 @@ def control_target(data) -> dict:
     }
 
 
+async def _review_offline_schedule(hass: HomeAssistant, entry: ConfigEntry, original, resolved: bool) -> bool:
+    """Check for a release saved before the old GX could adopt it."""
+    async with entry.setup_lock:
+        if entry.data is not original or hass.data.get(DOMAIN, {}).get(entry.entry_id):
+            return False
+        store = ScheduleStore(
+            hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}.{entry.entry_id}", atomic_writes=True,
+        )
+        plan = await store.async_load() or {}
+        if plan.get("discharge_release_entity"):
+            return False  # Unscoped evidence must go through the migration Repair.
+        if (hold := plan.get("migration_hold")) is None:
+            return True
+        if not resolved or hold != control_target(original):
+            return False
+        # The operator cleared this exact old override. Preserve all other
+        # schedule fields and verify the removal before changing installations.
+        del plan["migration_hold"]
+        await store.async_save(plan)
+        return await store.async_load() == plan
+
+
 async def prepare_replacement(hass: HomeAssistant, entry: ConfigEntry, new_data: dict, *, resolved: bool) -> bool:
     """Check the original GX even if unavailable. Keep its file intact on interruption."""
     original = entry.data
@@ -72,15 +96,18 @@ async def prepare_replacement(hass: HomeAssistant, entry: ConfigEntry, new_data:
     if record is None:
         if original.get("gx_control_initialized"):
             return False
-    elif not isinstance(record, dict) or not isinstance(record.get("state"), dict):
+    elif (
+        not isinstance(record, dict) or record.keys() != {"target", "state"}
+        or record["target"] != target or not can_retire_state(record["state"], resolved)
+    ):
         return False
-    elif state := record["state"]:
-        if record.get("target") != target:
-            return False
-        if not resolved and (
-            state.get("hold") or state.get("ram") is not None or state.get("permanent")
-            or state.get("reason") or state.get("conflict") or state.get("feed_unverified")
-        ):
+
+    if coordinator is None:
+        try:
+            if not await _review_offline_schedule(hass, entry, original, resolved):
+                return False
+        except Exception:
+            _LOGGER.exception("Cannot verify old GX schedule")
             return False
 
     # A mode change or reload can overlap the disk read. Freeze the old

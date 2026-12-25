@@ -37,6 +37,7 @@ from .const import (
     DEFAULT_SOC_RECOVERY_TARGET_OFFSET,
     DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
     DOMAIN,
+    MODE_OFF,
     CONF_REPLAN_TARIFFS,
     TARIFF_FORMULAS,
 )
@@ -44,7 +45,7 @@ from .epex import normalize_price_intervals
 from .tariffs import validated_formula
 from .victron import is_gx_entry
 from .victron.config_flow import GXConfigFlow
-from .victron.runtime import prepare_replacement
+from .victron.runtime import control_target, prepare_replacement
 
 FORMULA_KEYS = tuple(TARIFF_FORMULAS.values())
 PRICE_SENSORS = (CONF_EPEX_SPOT_ENTITY, CONF_EPEX_EXPORT_ENTITY)
@@ -285,7 +286,7 @@ class VictronChargeControlConfigFlow(_ControllerSettings, GXConfigFlow, domain=D
             return self.async_abort(reason="reconfigure_successful")
         if self._entry:
             if self._new_target:
-                data["previous_mode"] = "off"
+                data["previous_mode"] = MODE_OFF
                 if not await prepare_replacement(self.hass, self._entry, data, resolved=self._resolved):
                     return await self.async_step_confirm(error="replacement_blocked")
             return self.async_update_reload_and_abort(self._entry, data=data, options=options)
@@ -299,8 +300,7 @@ class VictronChargeControlConfigFlow(_ControllerSettings, GXConfigFlow, domain=D
     def _new_target(self):
         if not self._entry or not is_gx_entry(self._entry):
             return False
-        saved = self._saved.get("binding", {})
-        return self._replace or any(self._binding[key] != saved.get(key) for key in ("settings", "hub4"))
+        return control_target(self._connection_data(self._binding)) != control_target(self._saved)
 
     async def async_step_confirm(self, user_input=None, *, error=None):
         if user_input is not None:
@@ -334,7 +334,7 @@ class VictronChargeControlConfigFlow(_ControllerSettings, GXConfigFlow, domain=D
                 "security": self._gx["security"],
                 "power": str(self._inputs[CONF_POWER_LIMIT]),
                 "idle": str(self._inputs[CONF_IDLE_SETPOINT_LIMIT]),
-                "previous": self._saved.get("previous_mode") or "off",
+                "previous": self._saved.get("previous_mode") or MODE_OFF,
                 "prices": prices,
                 "inputs": "\n\n".join(external) or "None",
                 "recovery": "Enabled" if self._binding["recovery"] else "Disabled",

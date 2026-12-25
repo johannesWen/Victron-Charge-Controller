@@ -15,7 +15,7 @@ from custom_components.victron_charge_control.victron.runtime import prepare_rep
 from dev.gx.tests.test_protocol import RAM, eventually, traffic
 
 from .test_gx_actions import OPTIMIZED, configured_entry, set_mode, status
-from .test_gx_flow import controller_hass as controller_hass, gx as gx, gx_entry
+from .test_gx_flow import controller_hass as controller_hass, gx as gx, gx_entry, connect_gx, finish_review
 from .test_gx_replay import HOLD, writes as writes
 
 TOTALS = "sensor.victron_charge_control_grid_energy_"
@@ -99,6 +99,8 @@ async def test_replacement_does_not_inherit_reviewed_obligations(gx, controller_
         "hold": True, "ram": 1000, "permanent": False, "feed_unverified": False,
         "recheck_ram": False, "confirmed_limit": 0,
     }
+    await previous.async_save({"target": old, "state": {**state, "hold": "no"}})
+    assert not await prepare_replacement(hass, entry, new, resolved=True)
     await previous.async_save({"target": old, "state": state})
     assert not await prepare_replacement(hass, entry, new, resolved=False)
     assert await prepare_replacement(hass, entry, new, resolved=True)
@@ -325,3 +327,36 @@ async def test_max_soc_stop_while_awaiting_resume_survives_reload(gx, controller
     await eventually(lambda: entry.runtime_data.status.readings["soc"].value == 92)
     await set_mode(hass, "force_charge")
     await eventually(lambda: (RAM, 3000) in writes)
+
+
+@pytest.mark.parametrize("gx", [{"reports": {**OPTIMIZED, HOLD: 0}}], indirect=True)
+async def test_offline_replacement_requires_resolution_of_untransferred_hold(gx, controller_hass, writes):
+    hass = controller_hass
+    hass.states.async_set("sensor.epex_spot", "5", {"unit_of_measurement": "ct/kWh"})
+    old = {"installation_id": "112233445566", "settings": "7", "hub4": "3"}
+    entry = gx_entry(
+        gx, installation_id=old["installation_id"], binding={"settings": "7", "hub4": "3"},
+        epex_spot_entity="sensor.epex_spot", previous_mode="auto",
+    )
+    plan = Store(hass, 2, f"{STORAGE_KEY_PREFIX}.{entry.entry_id}")
+    checkpoint = {"migration_hold": old, "blocked_charging_hours": [1, 23]}
+    await plan.async_save(checkpoint)
+    await hass.config_entries.async_add(entry)
+    manager = hass.config_entries.flow
+    form = await manager.async_init(DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id})
+    flow_id = form["flow_id"]
+    await connect_gx(hass, gx, flow_id, replace_gx=True)
+    retry = await finish_review(hass, flow_id)
+    assert retry["errors"] == {"base": "replacement_blocked"}
+    assert entry.data["installation_id"] == old["installation_id"]
+    assert await plan.async_load() == checkpoint
+    saved = await manager.async_configure(flow_id, {"resolved": True})
+    assert saved["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    assert entry.data["installation_id"] == TARGET["installation_id"]
+    assert (await status(hass))["mode"] == "off"
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    restored = await plan.async_load()
+    assert "migration_hold" not in restored
+    assert restored["blocked_charging_hours"] == [1, 23]
+    assert writes == []

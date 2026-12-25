@@ -36,6 +36,50 @@ def _cap_export(target: int | float, limit: int | float | None) -> int | float:
     return target if limit == -1 else max(target, -(limit or 0))
 
 
+def _validated_state(state: dict | None) -> dict | None:
+    """Return a recognized safety record, or None when obligations are uncertain."""
+    # Records predating price control contain only safety obligations.
+    if not isinstance(state, dict) or not state:
+        return state if state == {} else None
+    state = {"confirmed_limit": None, **state}
+    if (
+        state.keys() == {
+            "reason", "previous_mode", "permanent", "conflict", "ram", "hold",
+            "feed_unverified", "confirmed_limit", "recheck_ram",
+        }
+        and (
+            state["confirmed_limit"] is None
+            or type(state["confirmed_limit"]) in (int, float)
+            and (state["confirmed_limit"] == -1 or 0 <= state["confirmed_limit"] < math.inf)
+        )
+        and (
+            state["reason"] is None and state["previous_mode"] is None
+            and not state["conflict"]
+            or isinstance(state["reason"], str) and state["reason"]
+            and state["previous_mode"] in CONTROL_MODES
+        )
+        and (state["ram"] is None or type(state["ram"]) is int)
+        and type(state["feed_unverified"]) is bool
+        and type(state["permanent"]) is bool
+        and type(state["recheck_ram"]) is bool
+        and (not state["recheck_ram"] or state["ram"] is not None and not state["conflict"])
+        and type(state["conflict"]) is bool and type(state["hold"]) is bool
+    ):
+        return state
+    return None
+
+
+def can_retire_state(state: dict | None, resolved: bool) -> bool:
+    """Even explicit resolution requires a readable record of the old obligations."""
+    state = _validated_state(state)
+    if state is None:
+        return False
+    return not state or resolved or not (
+        state["hold"] or state["ram"] is not None or state["permanent"]
+        or state["reason"] or state["conflict"] or state["feed_unverified"]
+    )
+
+
 class Control:
     """Handle reports and timer ticks in order, without waiting for readback."""
 
@@ -86,29 +130,7 @@ class Control:
         self.warnings: dict[str, str] = {}
         self.blocker: str | None = None
         if state != {}:
-            # Records predating price control contain only safety obligations.
-            if isinstance(state, dict):
-                state = {"confirmed_limit": None, **state}
-            if (
-                isinstance(state, dict) and state.keys() == self._record().keys()
-                and (
-                    state["confirmed_limit"] is None
-                    or type(state["confirmed_limit"]) in (int, float)
-                    and (state["confirmed_limit"] == -1 or 0 <= state["confirmed_limit"] < math.inf)
-                )
-                and (
-                    state["reason"] is None and state["previous_mode"] is None
-                    and not state["conflict"]
-                    or isinstance(state["reason"], str) and state["reason"]
-                    and state["previous_mode"] in CONTROL_MODES
-                )
-                and (state["ram"] is None or type(state["ram"]) is int)
-                and type(state["feed_unverified"]) is bool
-                and type(state["permanent"]) is bool
-                and type(state["recheck_ram"]) is bool
-                and (not state["recheck_ram"] or state["ram"] is not None and not state["conflict"])
-                and type(state["conflict"]) is bool and type(state["hold"]) is bool
-            ):
+            if (state := _validated_state(state)) is not None:
                 self.reason = state["reason"]
                 self.previous_mode = state["previous_mode"]
                 self.conflict = state["conflict"]
@@ -554,7 +576,7 @@ class Control:
         """Freeze a reviewed Off controller while its replacement is installed."""
         if self.mode != MODE_OFF or self._saving or self._closing:
             return False
-        if not resolved and (self.cleanup or self.latched):
+        if not can_retire_state(self._saved, resolved) or not resolved and (self.cleanup or self.latched):
             return False
         self._closing = self._restoring = True
         self.commands.cancel()
