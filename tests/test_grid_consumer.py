@@ -76,6 +76,23 @@ class Clock:
     def consumer_pending(self):
         return [timer for timer in self.pending if "_accept_latest" in repr(timer.args)]
 
+    def drive(self, coord):
+        """Advance GX verification between the five-second policy updates."""
+        control = coord.config_entry.runtime_data.control
+        next_update = self.now + 5
+
+        def tick():
+            nonlocal next_update
+            if self.now >= next_update:
+                coord.gx_tick()
+                next_update = self.now + 5
+            control.tick()
+            coord.gx_notify()
+            self.hass.async_create_task(control.flush())
+            self.call_at(self.now + 0.5, tick)
+
+        self.call_at(self.now + 0.5, tick)
+
     async def drain(self):
         while tasks := [task for task in self.hass._scheduled_tasks if not task.done()]:
             await asyncio.gather(*tasks)
@@ -144,6 +161,7 @@ async def consumer(mock_hass):
         patch("custom_components.victron_charge_control.coordinator.async_track_time_change"),
     ):
         await coord.async_setup()
+        clock.drive(coord)
         yield coord, switch, clock, change, states
         await coord.async_shutdown()
         await clock.drain()
