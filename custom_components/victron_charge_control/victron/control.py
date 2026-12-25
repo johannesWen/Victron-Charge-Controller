@@ -24,6 +24,7 @@ class Targets:
     hold: bool = False
     dc_pv: bool | None = None
     deadband: float = 0
+    price_unavailable: bool = False
 
 
 _STORAGE_ERROR = "Uncertain GX control storage"
@@ -57,6 +58,7 @@ class Control:
         self._hold = self._issued_hold = self._releasing = False
         self._permanent = False
         self._feed_unverified = False
+        self._confirmed_limit: float | None = None
         self._flash_after = 0.0
         self._failed_ram = 0
         self._last_failure = None
@@ -215,7 +217,13 @@ class Control:
     def _idle_target(self, status: Status) -> int | None:
         # Cancelling an outstanding feed-in change cannot authorize export.
         limit = None if self._feed_unverified else status.readings["feed_in"].value
-        return self.commands.effective("permanent", _cap_export(self._idle, limit))
+        return self.commands.effective("permanent", self._bounded_export(self._idle, limit))
+
+    def _bounded_export(self, target: float, limit: float | None) -> float:
+        """During a price outage even a changed GX setting cannot relax the last clamp."""
+        if self._targets.price_unavailable and self._confirmed_limit is not None:
+            target = _cap_export(target, self._confirmed_limit)
+        return _cap_export(target, limit)
 
     def _ensure_idle(self, status: Status) -> int | None:
         """Only correct a fresh difference, at most once per minute."""
@@ -361,6 +369,8 @@ class Control:
     def _active(self, status: Status) -> None:
         limit = self._setting(status, "feed_in", self._targets.feed_in)
         self._feed_unverified = limit is None
+        if limit is not None and (not self._targets.price_unavailable or self._confirmed_limit is None):
+            self._confirmed_limit = limit
         idle = self._ensure_idle(status)
         if idle is None:
             # A prior confirmed RAM command is still needed for takeover checks.
@@ -373,7 +383,7 @@ class Control:
         self._discharge(status, self._targets.hold)
         target = self._targets.ram
         requested = idle if target is None else min(max(target, self._minimum), self._maximum)
-        effective = self.commands.effective("ram", _cap_export(requested, limit))
+        effective = self.commands.effective("ram", self._bounded_export(requested, limit))
         if effective is None:
             self.blocker = "RAM target unavailable"
             if "ram" not in self.commands.latest:
@@ -382,10 +392,11 @@ class Control:
         prior = self.commands.latest.get("ram")
         if (
             prior and prior.state == "confirmed" and prior.value != effective
+            and prior.requested != requested
             and abs(prior.value - effective) <= self._targets.deadband
             and self._clock() < prior.sent_at + RAM_REFRESH_SECONDS
             and self._minimum <= prior.value <= self._maximum
-            and self.commands.effective("ram", _cap_export(prior.value, limit)) == prior.value
+            and self.commands.effective("ram", self._bounded_export(prior.value, limit)) == prior.value
         ):
             return
         self._ram = effective

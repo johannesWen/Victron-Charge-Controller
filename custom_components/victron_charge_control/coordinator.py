@@ -882,7 +882,10 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         """Continue an established positive charge request when the load is unknown."""
         previous_action = self._last_ram_action if command == self._last_applied_setpoint else None
 
-        if command is not None and command > 0 and previous_action in (None, ACTION_CHARGE):
+        issued = self._control.commands.latest.get("ram")
+        if issued and issued.failed and issued.value == command and self._ram_action == ACTION_IDLE:
+            return None
+        if command is not None and command > 0 and previous_action == ACTION_CHARGE:
             return _HeldChargeRequest(command, self.charge_power)
         return None
 
@@ -924,7 +927,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             command is not None and self._last_applied_setpoint is not None
             and command != self._last_applied_setpoint
         )
-        if divergent_command or (command is None and report != prior):
+        issued = self._control.commands.latest.get("ram")
+        uncertain = issued and issued.failed and issued.value != self._last_applied_setpoint
+        if divergent_command or uncertain or (command is None and report != prior):
             self._reset_site_estimate()
             prior = None
         # Keep a trustworthy observation through an outage. The site meter can
@@ -2848,7 +2853,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         ram = None if action == ACTION_IDLE and setpoint == self.idle_setpoint else setpoint
         force = (
             self._setpoint_write_pending or self._grid_consumer_clear_pending or self._battery_clear_pending
-            or action == ACTION_IDLE or self._battery_feedback is not None
+            or action == ACTION_IDLE or (
+                self._battery_feedback is not None and (
+                    not self.grid_import_limit_enabled or action != ACTION_CHARGE or self._current_grid_pair
+                )
+            )
             or action == ACTION_DISCHARGE and self._discharge_solar_only
             or action == ACTION_CHARGE and self.grid_import_limit_enabled
             and self._site_grid_report and self._site_grid_report.watts > self.max_grid_setpoint
@@ -2857,6 +2866,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         targets = Targets(
             ram=ram, feed_in=feed, dc_pv=dc_pv, hold=hold,
             deadband=0 if force else self.setpoint_deadband,
+            price_unavailable=self.grid_feed_in_control_enabled and price is None,
         )
         if self._discharge_release_entity or not self._control.select(self.control_mode, targets):
             self.control_mode = MODE_OFF

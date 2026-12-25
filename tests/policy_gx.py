@@ -25,10 +25,12 @@ class PolicyGX(GX):
     """Use the real guard and echo successful writes into the v2 fixture state map."""
 
     cap = 50000
+    step = 1
     snapshot = {}
 
     def __init__(self, hass, data, on_report=None):
         self.fail = set()
+        self.lost = set()
         self.defer = set()
         self.saving = None
         self.hass = hass
@@ -124,8 +126,10 @@ class PolicyGX(GX):
             else:
                 self.hass.states.async_set(name, text)
                 self._record(role, self.hass.states.get(name))
+            if role in self.lost:
+                raise OSError("Uncertain publication")
         return SimpleNamespace(
-            min_value=-50000, max_value=self.cap if role == "ram" else 50000, step=1,
+            min_value=-50000, max_value=self.cap if role == "ram" else 50000, step=self.step,
             set=write,
         )
 
