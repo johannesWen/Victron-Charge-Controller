@@ -757,7 +757,11 @@ async def test_prices_and_external_inputs_require_valid_units_and_directions(con
         **meters, "use_solcast_forecast": False, "power_limit": 23000, "soc_recovery_offset": 1,
     })
     assert confirm["step_id"] == "confirm"
-    assert "sensor.site" in str(confirm["description_placeholders"])
+    summary = confirm["description_placeholders"]
+    assert "External grid power · sensor.site" in summary["inputs"]
+    assert "Import · sensor.buy · price * 1.21" in summary["prices"]
+    assert "Export · sensor.sell · 8" in summary["prices"]
+    assert "external HA sensor · missing" not in summary["capabilities"]
     result = await manager.async_configure(flow_id, {})
     entry = result["result"]
     assert entry.data["binding"]["grid_source"] == "external"
