@@ -114,10 +114,10 @@ async def test_charge_arithmetic_and_signed_units(feedback, measured, unit, targ
         "pv_charge_w": 0, "surplus_w": 0, "grid_consumer_w": 0, "limits_w": 0,
     }
     assert switch.extra_state_attributes == {
-        "source_entity": None, "source_type": "gx", "source_configured": True,
+        "source_type": "gx", "source_configured": True,
         "source_available": True, "grid_source_available": False, "grid_source_configured": False,
         "grid_source_type": None, "power_w": float(measured) * (1000 if unit == "kW" else 1),
-        "grid_source_entity": None, "grid_power_w": None, "feedback_source": "battery_only",
+        "grid_power_w": None, "feedback_source": "battery_only",
         "feedback_status": "active",
     }
 

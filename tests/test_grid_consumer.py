@@ -396,7 +396,8 @@ async def test_power_normalization(consumer, value, unit, expected):
     coord, switch, clock, change, _ = consumer
     change(value, unit)
     assert switch.extra_state_attributes == {
-        "source_entity": "sensor.consumer", "power_w": expected, "offset_w": 0,
+        "source_entity": "sensor.consumer", "source_type": "ha", "source_configured": True,
+        "source_available": expected is not None, "power_w": expected, "offset_w": 0,
     }
     assert switch.available
     await switch.async_turn_on()
@@ -411,7 +412,10 @@ async def test_switch_default_availability_and_missing_source(consumer):
     assert switch.available
     coord.update_entity_references(MOCK_CONFIG_DATA)
     assert not switch.available
-    assert switch.extra_state_attributes == {"source_entity": None, "power_w": None, "offset_w": 0}
+    assert switch.extra_state_attributes == {
+        "source_type": None, "source_configured": False, "source_available": False,
+        "power_w": None, "offset_w": 0,
+    }
     with pytest.raises(ServiceValidationError, match="power sensor"):
         await switch.async_turn_on()
     assert not switch.is_on
