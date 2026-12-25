@@ -1,12 +1,18 @@
 {
   "domain": "victron_charge_control",
   "name": "Victron Charge Control",
-  "after_dependencies": ["http", "frontend", "solcast_solar"],
+  "after_dependencies": ["http", "frontend", "solcast_solar", "ssdp"],
   "codeowners": ["@johannesWen"],
   "config_flow": true,
   "dependencies": ["websocket_api"],
   "documentation": "https://github.com/johannesWen/Victron-Charge-Controller",
-  "iot_class": "local_polling",
+  "iot_class": "local_push",
   "issue_tracker": "https://github.com/johannesWen/Victron-Charge-Controller/issues",
+  "requirements": ["victron-mqtt>=2026.11.6", "paho-mqtt>=2.1.0"],
+  "single_config_entry": true,
+  "ssdp": [
+    {"manufacturer": "Victron Energy", "X_MqttOnLan": "1"},
+    {"manufacturer": "Victron Energy", "X_MqttTokenPairing": "1"}
+  ],
   "version": "2.5.0"
 }
