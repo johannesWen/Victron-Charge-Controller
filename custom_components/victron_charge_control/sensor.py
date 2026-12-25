@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from hashlib import sha256
 from math import isfinite
 
 from homeassistant.components.sensor import (
@@ -164,6 +165,35 @@ class VictronCCBaseRestoreSensor(
             entry_type=DeviceEntryType.SERVICE,
         )
 
+    @property
+    def _meter_sources(self) -> dict[str, str | None]:
+        """Bind each counter independently without publishing the installation ID."""
+        data = self.coordinator.config_entry.data
+        meter = data.get("binding", {}).get("meter")
+        native = None
+        if meter not in (None, "none"):
+            identity = f"{data.get('installation_id')}:{meter}"
+            native = sha256(identity.encode()).hexdigest()
+        return {
+            "import": self.coordinator.grid_consumption_entity or native,
+            "export": self.coordinator.grid_feed_in_energy_entity or native,
+        }
+
+    def _restore_baselines(self, attributes) -> tuple[float | None, float | None]:
+        sources = self._meter_sources
+        # The old source_entities list cannot distinguish a lone import from
+        # a lone export. Use the original mapping saved by the migration flow.
+        legacy = self.coordinator.config_entry.data.get("legacy_meters", sources)
+        previous = attributes.get("meter_sources", legacy)
+        if not isinstance(previous, dict):
+            return None, None
+        return (
+            self._as_float(attributes.get("last_grid_consumption_kwh"))
+            if sources["import"] and sources["import"] == previous.get("import") else None,
+            self._as_float(attributes.get("last_grid_feed_in_kwh"))
+            if sources["export"] and sources["export"] == previous.get("export") else None,
+        )
+
     @staticmethod
     def _as_float(value: object) -> float | None:
         try:
@@ -244,12 +274,7 @@ class GridEnergyCostSensor(VictronCCBaseRestoreSensor):
         if last_state is not None:
             if total is None:
                 total = self._as_float(last_state.state)
-            last_grid_consumption_kwh = self._as_float(
-                last_state.attributes.get("last_grid_consumption_kwh")
-            )
-            last_grid_feed_in_kwh = self._as_float(
-                last_state.attributes.get("last_grid_feed_in_kwh")
-            )
+            last_grid_consumption_kwh, last_grid_feed_in_kwh = self._restore_baselines(last_state.attributes)
             last_cost_update = self._as_datetime(
                 last_state.attributes.get("last_cost_update")
             )
@@ -267,6 +292,7 @@ class GridEnergyCostSensor(VictronCCBaseRestoreSensor):
         last_cost_update = self.coordinator.last_cost_update
         return {
             "source_entities": self._source_entities,
+            "meter_sources": self._meter_sources,
             "last_grid_consumption_kwh": self.coordinator.last_grid_consumption_kwh,
             "last_grid_feed_in_kwh": self.coordinator.last_grid_feed_in_kwh,
             "last_cost_update": (
@@ -356,12 +382,7 @@ class GridEnergySensor(VictronCCBaseRestoreSensor):
         if last_state is not None:
             if total is None:
                 total = self._as_float(last_state.state)
-            last_grid_consumption_kwh = self._as_float(
-                last_state.attributes.get("last_grid_consumption_kwh")
-            )
-            last_grid_feed_in_kwh = self._as_float(
-                last_state.attributes.get("last_grid_feed_in_kwh")
-            )
+            last_grid_consumption_kwh, last_grid_feed_in_kwh = self._restore_baselines(last_state.attributes)
             last_energy_update = self._as_datetime(
                 last_state.attributes.get("last_energy_update")
             )
@@ -379,6 +400,7 @@ class GridEnergySensor(VictronCCBaseRestoreSensor):
         last_energy_update = self.coordinator.last_energy_update
         return {
             "source_entities": self._source_entities,
+            "meter_sources": self._meter_sources,
             "last_grid_consumption_kwh": self.coordinator.last_grid_consumption_kwh,
             "last_grid_feed_in_kwh": self.coordinator.last_grid_feed_in_kwh,
             "last_energy_update": (

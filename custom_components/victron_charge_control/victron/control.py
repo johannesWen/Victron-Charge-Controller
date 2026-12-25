@@ -43,12 +43,13 @@ class Control:
         self, client: GXClient, state: dict | None, save: Callable[[dict], Awaitable[None]],
         notify: Callable[[], None], *, clock: Callable[[], float] = monotonic,
         grace: int = DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
-        configured: bool = True,
+        configured: bool = True, restoring: bool = False,
         idle: int | float = DEFAULT_IDLE_SETPOINT,
         minimum: int | float = DEFAULT_MIN_GRID_SETPOINT,
         maximum: int | float = DEFAULT_MAX_GRID_SETPOINT,
     ) -> None:
         self._configured = configured
+        self._restoring = restoring
         self.set_limits(idle, minimum, maximum)
         self.ram_sent: Callable[[float | None, int, float], None] | None = None
         self._targets = Targets()
@@ -126,6 +127,28 @@ class Control:
             else:
                 self._saved = None
                 self.reason = _STORAGE_ERROR
+
+    async def adopt_hold(self) -> bool:
+        """Durably accept a verified legacy obligation before allowing any cleanup."""
+        if not self._restoring or self._saved is None:
+            return False
+        if self._saved.get("hold"):
+            return True  # Restart between the two store writes.
+        if self._saved:
+            return False  # Never replace an unrelated control record.
+        self._hold = self._issued_hold = self._releasing = True
+        record = self._record()
+        try:
+            await self._save(record)
+        except Exception:
+            return False
+        self._saved = record
+        return True
+
+    def finish_restore(self) -> None:
+        """Allow normal safety checks only after all persisted evidence is loaded."""
+        self._restoring = False
+        self.tick()
 
     def set_limits(self, idle: float, minimum: float, maximum: float) -> None:
         """Apply restored limits without changing operator settings."""
@@ -440,6 +463,9 @@ class Control:
 
     def tick(self) -> None:
         """Handle the current snapshot before resuming any deferred work."""
+        if self._restoring:
+            self.blocker = "Waiting for schedule and release evidence"
+            return
         status = self._client.status
         generation = self._client.generation
         if generation != self._generation:
@@ -492,7 +518,7 @@ class Control:
             if self.mode != MODE_OFF:
                 self._stop()
         elif (
-            not self._configured or self._closing or mode not in CONTROL_MODES or self.latched or self.cleanup
+            self._restoring or not self._configured or self._closing or mode not in CONTROL_MODES or self.latched or self.cleanup
             or self.mode == MODE_OFF and self._saving
         ):
             return False

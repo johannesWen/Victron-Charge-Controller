@@ -96,6 +96,10 @@ class GXRuntime:
             _LOGGER.exception("Cannot restore GX control state")
         return None
 
+    async def adopt_hold(self, target: dict) -> bool:
+        """Never transfer a reviewed release to a different GX or actuator."""
+        return target == self._target and await self.control.adopt_hold()
+
     def _report(self, path: str, reading: Reading) -> None:
         if self.coordinator:
             self.coordinator.gx_report(path, reading)
@@ -126,7 +130,7 @@ class GXRuntime:
             # Show pending stops during setup retries, even while the GX is offline.
             self.control = Control(
                 self._client, state, self._save, self._notify,
-                configured=self.configured,
+                configured=self.configured, restoring=self.configured and self.status is not None,
                 grace=self.entry.options.get(
                     CONF_SAFETY_STARTUP_GRACE_SECONDS, DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
                 ),
