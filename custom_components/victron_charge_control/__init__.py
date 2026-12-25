@@ -12,9 +12,9 @@ from pathlib import Path
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
-from homeassistant.const import Platform
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryError
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError, ConfigEntryNotReady
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
@@ -25,6 +25,9 @@ from .coordinator import VictronChargeControlCoordinator
 from .services import async_setup_services, async_unload_services
 from .tariffs import legacy_fixed_formula
 from .websocket_api import async_register_commands
+from .victron.client import GXClient, IdentityError, UnsupportedFirmware
+from .victron.discovery import watch_addresses
+from .victron.trust import AuthenticationError, TrustError
 from .writable_entities import writable_entity_conflicts
 
 _LOGGER = logging.getLogger(__name__)
@@ -149,6 +152,26 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Victron Charge Control from a config entry."""
+    if "installation_id" in entry.data:
+        await watch_addresses(hass, entry)
+        client = GXClient(entry.data, on_auth_failed=lambda: entry.async_start_reauth(hass))
+        entry.async_on_unload(client.stop)
+        try:
+            await client.start()
+        except (AuthenticationError, TrustError):
+            raise ConfigEntryAuthFailed("Check GX credentials and TLS trust") from None
+        except (IdentityError, UnsupportedFirmware):
+            raise ConfigEntryError("Check the bound GX installation and Venus OS version") from None
+        except ConnectionError:
+            raise ConfigEntryNotReady("Cannot connect to GX") from None
+        entry.runtime_data = client
+
+        async def shutdown(_event):
+            await client.stop()
+
+        entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, shutdown))
+        return True
+
     ram_entity = entry.data.get(CONF_AC_GRID_SETPOINT_ENTITY)
     conflicts = writable_entity_conflicts(entry.data)
     if (
@@ -200,6 +223,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
+    if "installation_id" in entry.data:
+        # HA awaits the registered stop callback on both failed setup and unload.
+        return True
+
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
     if unload_ok:

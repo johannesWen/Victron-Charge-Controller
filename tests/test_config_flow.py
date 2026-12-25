@@ -85,7 +85,7 @@ async def flow_hass(tmp_path, monkeypatch):
     monkeypatch.setattr(frame._hass, "hass", hass)
     hass.config_entries = ConfigEntries(hass, {})
     hass.config.components.add(DOMAIN)
-    loaded = MagicMock(domain=DOMAIN, is_built_in=False)
+    loaded = MagicMock(domain=DOMAIN, is_built_in=False, single_config_entry=True)
     loaded.async_get_component = AsyncMock(return_value=integration)
     loaded.async_get_platform = AsyncMock()
     hass.data[loader.DATA_CUSTOM_COMPONENTS] = {DOMAIN: loaded}
@@ -116,6 +116,7 @@ async def test_setup_rejects_duplicate_writable_entities(flow_hass, field, other
     hass, coordinator = flow_hass
     manager = hass.config_entries.flow
     form = await manager.async_init(DOMAIN, context={"source": "user"})
+    form = await manager.async_configure(form["flow_id"], {"next_step_id": "entities"})
     invalid = {**CONTROL_ENTITIES, field: CONTROL_ENTITIES[other]}
 
     result = await manager.async_configure(form["flow_id"], invalid)
@@ -130,6 +131,7 @@ async def test_recovery_setup_requires_a_soc_reference_and_whole_point_offset(fl
     hass, _ = flow_hass
     manager = hass.config_entries.flow
     form = await manager.async_init(DOMAIN, context={"source": "user"})
+    form = await manager.async_configure(form["flow_id"], {"next_step_id": "entities"})
     entity = "number.gx_minimum"
     values = {**MOCK_CONFIG_DATA, "gx_minimum_soc_entity": entity, "soc_recovery_offset": 1.5}
     hass.states.async_set(entity, "20", {"unit_of_measurement": "W"})
@@ -159,6 +161,7 @@ async def test_recovery_target_offset_in_setup_and_entry_edits(flow_hass, route,
 
     manager = hass.config_entries.flow
     form = await manager.async_init(DOMAIN, context={"source": "user"})
+    form = await manager.async_configure(form["flow_id"], {"next_step_id": "entities"})
     result = await submit(manager, form, 1, initial)
     entry = result["result"]
     await hass.async_block_till_done()
@@ -184,6 +187,7 @@ async def test_grid_feedback_meter_setup_replace_remove(flow_hass, route):
         hass.states.async_set(entity, "0", {"device_class": "power", "unit_of_measurement": unit})
     manager = hass.config_entries.flow
     form = await manager.async_init(DOMAIN, context={"source": "user"})
+    form = await manager.async_configure(form["flow_id"], {"next_step_id": "entities"})
     assert CONF_GRID_POWER_ENTITY in form["data_schema"].schema
     for meter, error in (("sensor.battery_power", "distinct_power_sources"),
                          ("sensor.invalid", "grid_power_required")):
@@ -495,13 +499,13 @@ class TestConfigFlow:
 
     @pytest.mark.asyncio
     async def test_show_form_on_no_input(self, flow):
-        result = await flow.async_step_user(user_input=None)
+        result = await flow.async_step_entities(user_input=None)
         flow.async_show_form.assert_called_once()
         assert result["type"] == "form"
 
     @pytest.mark.asyncio
     async def test_create_entry_on_valid_input(self, flow):
-        result = await flow.async_step_user(user_input=dict(MOCK_CONFIG_DATA))
+        result = await flow.async_step_entities(user_input=dict(MOCK_CONFIG_DATA))
         flow.async_create_entry.assert_called_once_with(
             title="Victron Charge Control",
             data=MOCK_CONFIG_DATA,
@@ -509,7 +513,7 @@ class TestConfigFlow:
 
     @pytest.mark.asyncio
     async def test_create_entry_with_optional_cost_entities(self, flow):
-        await flow.async_step_user(user_input=dict(MOCK_CONFIG_DATA_WITH_COST))
+        await flow.async_step_entities(user_input=dict(MOCK_CONFIG_DATA_WITH_COST))
         flow.async_create_entry.assert_called_once_with(
             title="Victron Charge Control",
             data=MOCK_CONFIG_DATA_WITH_COST,
@@ -517,35 +521,35 @@ class TestConfigFlow:
 
     @pytest.mark.asyncio
     async def test_create_entry_with_solar_entity(self, flow):
-        await flow.async_step_user(user_input=dict(MOCK_CONFIG_DATA_WITH_SOLAR))
+        await flow.async_step_entities(user_input=dict(MOCK_CONFIG_DATA_WITH_SOLAR))
         flow.async_create_entry.assert_called_once_with(
             title="Victron Charge Control",
             data=MOCK_CONFIG_DATA_WITH_SOLAR,
         )
 
     async def test_grid_consumer_is_optional_power_sensor(self, flow):
-        await flow.async_step_user()
+        await flow.async_step_entities()
         schema = flow.async_show_form.call_args.kwargs["data_schema"]
         selector = schema.schema[CONF_GRID_CONSUMER_ENTITY]
         assert selector.config["domain"] == ["sensor"]
         assert selector.config["device_class"] == ["power"]
         assert CONF_GRID_CONSUMER_ENTITY not in schema(MOCK_CONFIG_DATA)
         data = {**MOCK_CONFIG_DATA, CONF_GRID_CONSUMER_ENTITY: "sensor.consumer"}
-        await flow.async_step_user(schema(data))
+        await flow.async_step_entities(schema(data))
         assert flow.async_create_entry.call_args.kwargs["data"] == data
 
     async def test_missing_grid_consumer_is_rejected(self, flow):
         flow.hass.states.get.side_effect = (
             lambda entity_id: None if entity_id == "sensor.consumer" else MockState("50")
         )
-        await flow.async_step_user({**MOCK_CONFIG_DATA, CONF_GRID_CONSUMER_ENTITY: "sensor.consumer"})
+        await flow.async_step_entities({**MOCK_CONFIG_DATA, CONF_GRID_CONSUMER_ENTITY: "sensor.consumer"})
         assert flow.async_show_form.call_args.kwargs["errors"] == {
             CONF_GRID_CONSUMER_ENTITY: "entity_not_found"
         }
 
     @pytest.mark.asyncio
     async def test_create_entry_with_dc_feed_in_entity(self, flow):
-        await flow.async_step_user(user_input=dict(MOCK_CONFIG_DATA_WITH_DC_FEED_IN))
+        await flow.async_step_entities(user_input=dict(MOCK_CONFIG_DATA_WITH_DC_FEED_IN))
         flow.async_create_entry.assert_called_once_with(
             title="Victron Charge Control",
             data=MOCK_CONFIG_DATA_WITH_DC_FEED_IN,
@@ -562,7 +566,7 @@ class TestConfigFlow:
             CONF_DC_COUPLED_PV_FEED_IN_ENTITY: "",
         }
 
-        await flow.async_step_user(user_input=user_input)
+        await flow.async_step_entities(user_input=user_input)
 
         flow.async_create_entry.assert_called_once_with(
             title="Victron Charge Control",
@@ -580,7 +584,7 @@ class TestConfigFlow:
 
         flow.hass.states.get = MagicMock(side_effect=side_effect)
 
-        result = await flow.async_step_user(user_input=dict(MOCK_CONFIG_DATA))
+        result = await flow.async_step_entities(user_input=dict(MOCK_CONFIG_DATA))
 
         flow.async_show_form.assert_called_once()
         call_kwargs = flow.async_show_form.call_args
@@ -598,7 +602,7 @@ class TestConfigFlow:
 
         flow.hass.states.get = MagicMock(side_effect=side_effect)
 
-        await flow.async_step_user(user_input=dict(MOCK_CONFIG_DATA_WITH_COST))
+        await flow.async_step_entities(user_input=dict(MOCK_CONFIG_DATA_WITH_COST))
 
         flow.async_show_form.assert_called_once()
         call_kwargs = flow.async_show_form.call_args
@@ -616,7 +620,7 @@ class TestConfigFlow:
 
         flow.hass.states.get = MagicMock(side_effect=side_effect)
 
-        await flow.async_step_user(user_input=dict(MOCK_CONFIG_DATA_WITH_DC_FEED_IN))
+        await flow.async_step_entities(user_input=dict(MOCK_CONFIG_DATA_WITH_DC_FEED_IN))
 
         flow.async_show_form.assert_called_once()
         call_kwargs = flow.async_show_form.call_args
@@ -922,3 +926,12 @@ class TestOptionsFlow:
         call_kwargs = options_flow.async_show_form.call_args
         errors = call_kwargs.kwargs.get("errors") or call_kwargs[1].get("errors", {})
         assert CONF_BATTERY_SOC_ENTITY in errors
+
+
+async def test_manual_gx_setup_defaults_to_token_pairing(flow_hass):
+    hass, _ = flow_hass
+    manager = hass.config_entries.flow
+    menu = await manager.async_init(DOMAIN, context={"source": "user"})
+    assert menu["menu_options"] == ["connect", "entities"]
+    form = await manager.async_configure(menu["flow_id"], {"next_step_id": "connect"})
+    assert form["data_schema"]({"host": "gx.local"}) == {"host": "gx.local", "security": "pair"}
