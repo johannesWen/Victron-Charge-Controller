@@ -1728,3 +1728,29 @@ async def test_recovery_uses_a_settled_pair_within_twelve_seconds(
             await coord.async_refresh()
         assert hass.states.get(feedback).attributes["feedback_status"] == status
         assert float(hass.states.get(RAM).state) == expected
+
+
+@pytest.mark.parametrize("plan_unavailable", [False, True])
+async def test_off_retains_lower_soc_crossing_until_above_hysteresis(
+    restart_hass, plan_read_error, plan_unavailable, monkeypatch,
+):
+    from .policy_gx import PolicyGX
+
+    monkeypatch.setattr(PolicyGX, "startup_peak", 50)
+    if plan_unavailable:
+        plan_read_error.set()
+    async with restart_hass(0, 0, "5", extra_states={SOC: ("50", {})}) as (hass, coord):
+        for value in ("10", "11"):
+            hass.states.async_set(SOC, value)
+            await coord.async_refresh()
+        if plan_unavailable:
+            await retry_plan_read(hass, coord, plan_read_error)
+        await select_mode(hass, "force_discharge")
+        assert float(hass.states.get(RAM).state) == 0
+        hass.states.async_set(SOC, "12")
+        await coord.async_refresh()
+        assert float(hass.states.get(RAM).state) == 0
+        await select_mode(hass, "off")
+        hass.states.async_set(SOC, "12.1")
+        await select_mode(hass, "force_discharge")
+        assert float(hass.states.get(RAM).state) == -3000

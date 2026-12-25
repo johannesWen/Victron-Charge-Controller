@@ -2795,12 +2795,15 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if self._shutdown_requested:
             return
         if path in (ROLES["soc"].path, ROLES["minimum_soc"].path.format(self._binding.get("settings"))):
+            # Off and unreadable plans suppress dispatch, never SOC protection.
+            if path == ROLES["soc"].path and reading.value is not None and (
+                not self._controls_ready or self._store_load_failed or self.control_mode == MODE_OFF
+            ):
+                self._update_soc_hysteresis(reading.value)
             if not self._controls_ready:
                 # The synchronized snapshot can already contain later readings.
                 if path == ROLES["soc"].path:
                     self._startup_soc = reading.value
-                    if reading.value is not None:
-                        self._update_soc_hysteresis(reading.value)
                 elif self._recovery_enabled:
                     self._startup_minimum = reading.value
                 self._observe_soc(self._startup_soc, self._startup_minimum)
