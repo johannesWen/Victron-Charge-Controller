@@ -7,6 +7,11 @@ if TYPE_CHECKING:
     from homeassistant.core import Context, HomeAssistant
 
 
+AUTH_FAILURE = "Check GX credentials and TLS trust"
+IDENTITY_FAILURE = "Check the bound GX installation and Venus OS version"
+CONNECTION_FAILURE = "Cannot connect to GX"
+
+
 def is_gx_entry(entry: ConfigEntry) -> bool:
     """Identify a direct GX connection by its bound installation."""
     return "installation_id" in entry.data

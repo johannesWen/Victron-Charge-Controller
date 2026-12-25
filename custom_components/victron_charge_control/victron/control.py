@@ -104,8 +104,40 @@ def _validated_state(state: dict | None) -> dict | None:
         and (not state["recheck_ram"] or state["ram"] is not None and not state["conflict"])
         and type(state["conflict"]) is bool and type(state["hold"]) is bool
     ):
+        state["last_watchdog"] = _watchdog_event(state["last_watchdog"])
+        if state["reason"]:
+            state["reason"] = _stop_reason(state["reason"])
+            if not state["last_watchdog"]:
+                state["last_watchdog"] = dict(
+                    reason=state["reason"], previous_mode=state["previous_mode"], timestamp=None,
+                )
         return state
     return None
+
+
+def _cleanup_targets(reset_ram: bool, permanent: bool, hold: bool) -> tuple[str, ...]:
+    pending = []
+    if reset_ram or permanent:
+        pending.append("permanent")
+    if reset_ram:
+        pending.append("ram")
+    if hold:
+        pending.append("hold")
+    return tuple(pending)
+
+
+def saved_safety_status(state: dict | None) -> dict | None:
+    """Expose saved evidence without constructing a controller or scheduling work."""
+    if not (state := _validated_state(state)):
+        return None
+    return {
+        "reason": state["reason"],
+        "previous_mode": state["previous_mode"],
+        "latched": state["reason"] is not None,
+        "conflict": state["conflict"],
+        "last_watchdog": state["last_watchdog"],
+        "cleanup": list(_cleanup_targets(state["ram"] is not None, state["permanent"], state["hold"])),
+    }
 
 
 def can_retire_state(state: dict | None, resolved: bool) -> bool:
@@ -171,11 +203,9 @@ class Control:
         self.blocker: str | None = None
         if state != {}:
             if (state := _validated_state(state)) is not None:
-                self.reason = _stop_reason(state["reason"]) if state["reason"] else None
+                self.reason = state["reason"]
                 self.previous_mode = state["previous_mode"]
-                self.last_watchdog = _watchdog_event(state["last_watchdog"])
-                if self.reason and not self.last_watchdog:
-                    self.last_watchdog = dict(reason=self.reason, previous_mode=self.previous_mode, timestamp=None)
+                self.last_watchdog = state["last_watchdog"]
                 self.conflict = state["conflict"]
                 self._ram = self._issued_ram = state["ram"]
                 self._hold = self._issued_hold = self._releasing = self._restored_hold = state["hold"]
@@ -241,15 +271,11 @@ class Control:
         if self.mode != MODE_OFF:
             return ()
         saved = self._saved or {}
-        pending = []
-        reset = self._ram is not None or saved.get("ram") is not None
-        if reset or self._permanent or saved.get("permanent"):
-            pending.append("permanent")
-        if reset:
-            pending.append("ram")
-        if self._hold or saved.get("hold"):
-            pending.append("hold")
-        return tuple(pending)
+        return _cleanup_targets(
+            self._ram is not None or saved.get("ram") is not None,
+            self._permanent or saved.get("permanent"),
+            self._hold or saved.get("hold"),
+        )
 
     def _record(self) -> dict:
         return dict(

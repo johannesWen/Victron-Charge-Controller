@@ -285,3 +285,29 @@ async def test_unknown_hub_echo_format_cannot_leak_or_start_a_writer(gx, control
     assert report["last_error"] == "connection_failed"
     assert "private_echo_845" not in caplog.text
     assert not any(sender.startswith("victron_mqtt-") for sender, _ in traffic(gx))
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_offline_reload_retains_target_matched_watchdog_and_cleanup(installation, controller_hass, gx):
+    from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
+
+    hass = controller_hass
+    await set_mode(hass, "manual")
+    await eventually(lambda: websocket_status(hass)["result"]["observed"]["ram"] == 0)
+    await gx.control(mqtt_outage=True)
+    await eventually(lambda: websocket_status(hass)["result"]["latched"])
+    before = await status(hass)
+    assert before["cleanup"] == ["permanent", "ram"]
+    await hass.config_entries.async_reload(installation.entry_id)
+    report = await async_get_config_entry_diagnostics(hass, installation)
+    assert report["last_error"] == "connection_failed"
+    assert report["status"]["last_watchdog"] == before["last_watchdog"]
+    assert report["status"]["cleanup"] == before["cleanup"]
+    assert not report["status"]["connected"]
+    assert report["status"]["measured"]["soc"] is None
+    assert_redacted(report, installation)
+    hass.config_entries.async_update_entry(installation, data={
+        **installation.data, "binding": {**installation.data["binding"], "hub4": "3"},
+    })
+    replaced = await async_get_config_entry_diagnostics(hass, installation)
+    assert not replaced["status"] or not replaced["status"]["last_watchdog"]

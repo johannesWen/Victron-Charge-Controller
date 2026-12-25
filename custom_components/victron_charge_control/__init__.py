@@ -26,7 +26,7 @@ from .migration import offer_resume, publish_migration_issue, requires_manual_ac
 from .services import async_setup_services, async_unload_services
 from .tariffs import legacy_fixed_formula
 from .websocket_api import async_register_commands
-from .victron import is_gx_entry
+from .victron import AUTH_FAILURE, CONNECTION_FAILURE, IDENTITY_FAILURE, is_gx_entry
 from .victron.client import IdentityError, UnsupportedFirmware
 from .victron.discovery import watch_addresses
 from .victron.runtime import GXRuntime
@@ -167,11 +167,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     try:
         await runtime.start()
     except (AuthenticationError, TrustError):
-        raise ConfigEntryAuthFailed("Check GX credentials and TLS trust") from None
+        raise ConfigEntryAuthFailed(AUTH_FAILURE) from None
     except (IdentityError, UnsupportedFirmware):
-        raise ConfigEntryError("Check the bound GX installation and Venus OS version") from None
+        raise ConfigEntryError(IDENTITY_FAILURE) from None
     except ConnectionError:
-        raise ConfigEntryNotReady("Cannot connect to GX") from None
+        raise ConfigEntryNotReady(CONNECTION_FAILURE) from None
     entry.runtime_data = runtime
     if not runtime.configured and not runtime.migration_pending:
         return True
