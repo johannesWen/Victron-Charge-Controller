@@ -1,5 +1,6 @@
 """Next-tick control decisions through HA entity commands and coordinator updates."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -565,3 +566,27 @@ async def test_idle_verification_and_cleanup_after_lagged_echo(consumer, trigger
         states[RAM] = MockState("unknown")
         await clock.advance(5)
         assert writes(coord) == [150, 150]
+
+
+@pytest.mark.parametrize(("setting", "value", "watts"), [
+    ("max_soc", 40, 0), ("max_grid_setpoint", 1000, 1000),
+])
+async def test_protective_edit_preempts_pending_charge_during_refresh_cooldown(
+    native_consumer, setting, value, watts,
+):
+    coord, _, clock, _, _ = native_consumer
+    mode = mode_select(coord)
+    await mode.async_select_option(MODE_MANUAL)
+    gx = coord.config_entry.runtime_data
+    gx.writes.clear()
+    started, release = gx.saving = asyncio.Event(), asyncio.Event()
+    charging = asyncio.create_task(mode.async_select_option(MODE_FORCE_CHARGE))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        await number(coord, setting).async_set_native_value(value)
+    finally:
+        release.set()
+    await charging
+    await clock.advance(1)
+    assert 3000 not in writes(coord)
+    assert coord.data.target_setpoint == watts
