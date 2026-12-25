@@ -128,6 +128,11 @@ class Control:
         return self._clock()
 
     @property
+    def waiting_for_idle(self) -> bool:
+        """A missing or mismatched permanent fallback invalidates active feedback."""
+        return self._permanent
+
+    @property
     def latched(self) -> bool:
         return self.reason is not None
 
@@ -285,12 +290,15 @@ class Control:
             previous is None or previous.value != target or previous.sent_at is None
             or self._clock() >= previous.sent_at + RAM_REFRESH_SECONDS
         ):
+            prior = self._issued_ram
+            if role == "ram" and prior is None and (status := self._client.status):
+                prior = status.readings["ram"].value
             command = self.commands.send(role, target)
+            if role == "ram" and self.ram_sent and command.state == "sent":
+                self.ram_sent(prior, command.value, command.sent_at)
             if role == "ram" and self.mode != MODE_OFF and command.sent_at is not None:
                 if self._issued_ram != command.value:
                     self._ram_confirmed = False
-                if self.ram_sent and not command.failed:
-                    self.ram_sent(self._issued_ram, command.value, command.sent_at)
                 self._issued_ram = command.value
             if role == "hold" and target == 0 and command.sent_at is not None:
                 self._issued_hold = True
