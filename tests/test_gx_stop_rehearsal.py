@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+from datetime import timedelta
 from time import monotonic
 
 import pytest
@@ -10,14 +12,16 @@ from homeassistant.core import Context
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.restore_state import RestoreStateData
 from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
 
 from custom_components.victron_charge_control.const import DOMAIN
+from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
 from dev.gx.tests.test_protocol import RAM, connection, drop, eventually, traffic
 
 from .test_gx_actions import MODE, OPTIMIZED, status
-from .test_gx_flow import controller_instance, gx as gx
+from .test_gx_flow import controller_hass as controller_hass, controller_instance, gx as gx
 from .test_gx_migration import bind, patch_store as patch_store, upgrade
-from .test_gx_replay import ACTION, HOLD, slot_hour as slot_hour, switch
+from .test_gx_replay import ACTION, HOLD, select_mode, slot_hour as slot_hour, start, switch
 from .test_gx_telemetry import SENSOR
 
 PERMANENT = "settings/0/Settings/CGwacs/AcPowerSetPoint"
@@ -62,7 +66,8 @@ async def test_migrated_auto_stop_and_separate_resume(gx, tmp_path, unused_tcp_p
         assert hass.states.is_state(SENSOR + "grid_power", "unavailable")
         assert not any(path.startswith("W/") for _, path in traffic(gx))
         await gx.control(phase_loss=False)
-        await eventually(lambda: hass.states.is_state(SENSOR + "grid_power", "300.0"))
+        await eventually(lambda: not hass.states.is_state(SENSOR + "grid_power", "unavailable"))
+        assert (await status(hass))["measured"]["grid_power"] == 300
 
         await hass.services.async_call("number", "set_value", {
             "entity_id": "number.victron_charge_control_charge_power", "value": 6500,
@@ -85,7 +90,7 @@ async def test_migrated_auto_stop_and_separate_resume(gx, tmp_path, unused_tcp_p
         match = next(t for op, path, value, t in trace if (op, path, value) == ("N", PERMANENT, 0))
         first, refresh = [t for op, path, _, t in trace if op == "W" and path == RAM]
         assert match - sent >= 0.5
-        assert match <= first
+        assert match < first
         assert 4.5 <= refresh - first <= 6.5
         await gx.control(write_mode="normal")
         active = await status(hass)
@@ -95,19 +100,16 @@ async def test_migrated_auto_stop_and_separate_resume(gx, tmp_path, unused_tcp_p
         await drop(gx, observer)
         await eventually(lambda: hass.states.is_state(MODE, "off"))
         stopped = await status(hass)
-        assert stopped["latched"] and "hold" in stopped["cleanup"]
+        assert stopped["latched"] and stopped["cleanup"] == ["permanent", "ram", "hold"]
         assert stopped["previous_mode"] == "auto"
         await gx.control(dess=True)
         await RestoreStateData.async_save_persistent_states(hass)
 
     async with controller_instance(tmp_path, unused_tcp_port) as hass:
         hass.states.async_set("sensor.epex_spot", "5", {"unit_of_measurement": "ct/kWh"})
-        assert await hass.config_entries.async_setup(entry.entry_id)
-        restored = await status(hass)
-        assert restored["latched"] and restored["cleanup"] == stopped["cleanup"]
-        assert restored["last_watchdog"] == stopped["last_watchdog"]
-        assert "Dynamic ESS enabled" in restored["conflicts"]
-        assert restored["observed"]["hold"] == 0
+        [fresh] = hass.config_entries.async_entries(DOMAIN)
+        assert fresh.entry_id == entry.entry_id
+        assert await async_setup_component(hass, "select", {})
         auto = {"entity_id": MODE, "option": "auto"}
         assert await async_setup_component(hass, "automation", {
             "automation": [{
@@ -116,10 +118,26 @@ async def test_migrated_auto_stop_and_separate_resume(gx, tmp_path, unused_tcp_p
                 "actions": [{"action": "select.select_option", "data": auto}],
             }],
         })
-        await hass.services.async_call(
-            "automation", "trigger", {"entity_id": "automation.select_auto"}, blocking=True,
-        )
-        assert hass.states.get("automation.select_auto").attributes["last_triggered"]
+
+        async def automated_auto():
+            previous = hass.states.get("automation.select_auto").attributes["last_triggered"]
+            await hass.services.async_call(
+                "automation", "trigger", {"entity_id": "automation.select_auto"}, blocking=True,
+            )
+            assert hass.states.get("automation.select_auto").attributes["last_triggered"] != previous
+
+        # Exercise the automation both during startup and once the entity is live.
+        await automated_auto()
+        offline = (await async_get_config_entry_diagnostics(hass, fresh))["status"]
+        assert not offline["connected"] and offline["mode"] == "off"
+        assert offline["latched"] and offline["cleanup"] == stopped["cleanup"]
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        restored = await status(hass)
+        assert restored["latched"] and restored["cleanup"] == stopped["cleanup"]
+        assert restored["last_watchdog"] == stopped["last_watchdog"]
+        assert "Dynamic ESS enabled" in restored["conflicts"]
+        assert restored["observed"]["hold"] == 0 and restored["observed"]["ram"] == 5000
+        await automated_auto()
         assert hass.states.is_state(MODE, "off")
         await asyncio.sleep(5.2)
         assert len(writes()) == 5
@@ -146,7 +164,82 @@ async def test_migrated_auto_stop_and_separate_resume(gx, tmp_path, unused_tcp_p
         await hass.services.async_call("select", "select_option", auto, context=operator, blocking=True)
         assert hass.states.is_state(MODE, "auto")
         await eventually(lambda: len(writes()) >= 9)
+        await eventually(lambda: sum(path.startswith("W/") for _, path in traffic(gx)) >= 9)
         assert sorted(writes()[7:]) == sorted([(RAM, 5000), (HOLD, 0)])
         assert [path for _, path in traffic(gx) if path.startswith("W/")] == [
             f"W/aabbccddeeff/{path}" for path, _ in writes()
         ]
+
+
+async def test_schedule_and_reconnection_soak(gx, controller_hass, monkeypatch):
+    """Advance the local schedule clock while MQTT and the watchdog run in real time."""
+    hass = controller_hass
+    now = dt_util.now().replace(hour=8, minute=0, second=0, microsecond=0)
+    monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
+    await start(hass, gx)
+    [entry] = hass.config_entries.async_entries(DOMAIN)
+    operator = Context(user_id=(await hass.auth.async_create_user("Operator")).id)
+
+    async def expect_ram(watts):
+        async with asyncio.timeout(8):
+            while True:
+                current = await status(hass)
+                if (
+                    current["observed"]["ram"] == watts
+                    and current["commands"].get("ram", {}).get("state") == "confirmed"
+                ):
+                    return
+                await asyncio.sleep(0.05)
+
+    async def release():
+        async with asyncio.timeout(10):
+            while True:
+                current = await status(hass)
+                if current["connected"] and not current["cleanup"] and not current["blocker"]:
+                    break
+                await asyncio.sleep(0.05)
+        assert current["latched"] and current["mode"] == "off"
+        assert current["observed"]["ram"] == 0
+        await hass.services.async_call(
+            DOMAIN, "release_gx_stop", {"stop_id": current["stop_id"]}, context=operator, blocking=True,
+        )
+        assert hass.states.is_state(MODE, "off")
+
+    for cycle in range(max(2, int(os.environ.get("VCC_GX_SOAK_CYCLES", "2")))):
+        gx.trace.clear()  # Bound the broker log even for a long local soak.
+        then = now + timedelta(hours=1)
+        await hass.services.async_call(DOMAIN, "set_hour_action", {
+            "hour": then.hour, "date": then.date().isoformat(), "action": "charge",
+        }, blocking=True)
+        await select_mode(hass, "manual")
+        await expect_ram(0)
+        assert hass.states.is_state(ACTION, "idle")
+        now = then
+        await gx.control(soc=60)
+        await expect_ram(3000)
+        assert hass.states.is_state(ACTION, "charge")
+
+        await gx.control(mqtt_outage=True)
+        await eventually(lambda: hass.states.is_state(MODE, "off"))
+        stopped = await status(hass)
+        assert stopped["latched"] and not stopped["connected"]
+        await gx.control(mqtt_outage=False)
+        if cycle % 2:
+            # Exercise automatic reconnect as well as a cold entry reload.
+            async with asyncio.timeout(10):
+                while not (await status(hass))["connected"]:
+                    await asyncio.sleep(0.05)
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        assert (await status(hass))["last_watchdog"] == stopped["last_watchdog"]
+        await release()
+        await select_mode(hass, "manual")
+        await expect_ram(3000)
+
+        await gx.control(restart=True)
+        await eventually(lambda: hass.states.is_state(MODE, "off"))
+        await release()
+        now += timedelta(hours=1)
+        topics = [path for _, path in traffic(gx) if path.startswith("W/")]
+        expected = [f"W/aabbccddeeff/{PERMANENT}"] if cycle == 0 else []
+        # Idle, charge, cleanup, resumed charge, cleanup.
+        assert topics == expected + [f"W/aabbccddeeff/{RAM}"] * 5
