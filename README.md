@@ -19,7 +19,7 @@ You can also set a schedule or control your Victron ESS from a dashboard or auto
 **v3.0.0 candidate** connects directly to one local Venus OS GX over MQTT. **v2 remains stable.**
 
 - **Using v2?** Follow the [v2.5.0 installation](https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/docs/getting-started/installation.md), [entity setup](https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/docs/getting-started/setup.md) and [operating guides](https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/docs/index.md).
-- **Trying v3?** [Back up before upgrading](docs/getting-started/migration.md) and keep the existing entry. A rollback requires the matching pre-upgrade HA backup and v2 dependencies.
+- **Trying v3?** Follow the [upgrade guide](docs/getting-started/migration.md). Pause automations, select Off, restart HA on v2 and verify Off before taking the backup. Keep the existing entry. A rollback requires the matching pre-upgrade HA backup and v2 dependencies.
 - **New installation?** Check [compatibility and single-writer rules](docs/getting-started/installation.md) before [connecting your GX](docs/getting-started/setup.md). Candidate testing uses a simulator. A matching GX report cannot prove actual power.
 
 > [!WARNING]

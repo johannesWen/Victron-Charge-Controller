@@ -28,7 +28,7 @@ PLAN = f"sensor.{DOMAIN}_charge_plan"
 METERS = {"grid_consumption_entity": "sensor.import_kwh", "grid_feed_in_energy_entity": "sensor.export_kwh"}
 PRICES = {"epex_spot_entity": "sensor.epex_spot"}
 IMPORT = f"sensor.{DOMAIN}_grid_energy_import"
-V2 = {"seed", "backup", "rollback"}
+V2 = {"seed", "select_off", "backup", "rollback"}
 
 
 def meters(hass, imported, exported):
@@ -92,10 +92,15 @@ async def seed(hass, slot):
         ("set_fixed_plan_hour", {"plan": 1, "hour": 11, "action": "pv_charge"}),
     ):
         await hass.services.async_call(DOMAIN, service, data, blocking=True)
-    await hass.services.async_call("select", "select_option", {
-        "entity_id": f"select.{DOMAIN}_active_fixed_plan", "option": "1",
-    }, blocking=True)
+    await select_option(hass, f"select.{DOMAIN}_active_fixed_plan", "1")
     await hass.async_block_till_done()
+
+
+async def select_option(hass, entity_id, option):
+    await hass.services.async_call(
+        "select", "select_option", {"entity_id": entity_id, "option": option}, blocking=True,
+    )
+    assert hass.states.is_state(entity_id, option)
 
 
 async def setup_gx(hass, step, gx):
@@ -103,7 +108,8 @@ async def setup_gx(hass, step, gx):
     from tests.test_gx_flow import connect_gx
 
     manager = hass.config_entries.flow
-    if step == "install":
+    install = step == "install"
+    if install:
         form = await manager.async_init(DOMAIN, context={"source": "user"})
         flow = form["flow_id"]
     else:
@@ -120,10 +126,10 @@ async def setup_gx(hass, step, gx):
         return
     assert (await manager.async_configure(flow, {}))["step_id"] == "prices"
     assert (await manager.async_configure(flow, PRICES.copy()))["step_id"] == "inputs"
-    inputs = {} if step == "install" else {**METERS, "confirm_meters": True}
+    inputs = {} if install else {**METERS, "confirm_meters": True}
     assert (await manager.async_configure(flow, inputs))["step_id"] == "confirm"
     result = await manager.async_configure(flow, {})
-    if step == "install":
+    if install:
         assert result["type"] == "create_entry"
     else:
         assert result["reason"] == "reconfigure_successful"
@@ -167,6 +173,50 @@ async def verify_recorder(hass, *, changed=False):
     )
     values = {record.state for record in records[IMPORT]}
     assert "2.0" in values and ("3.0" in values) == changed, values
+
+
+def loaded_off_entry(hass):
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    assert entry.state.value == "loaded"
+    assert hass.states.is_state(MODE, "off"), hass.states.get(MODE)
+    return entry
+
+
+async def rehearse_v2(hass, step, slot):
+    for entity in ("number.grid_setpoint", "number.ac_grid_setpoint", "number.max_grid_feed_in"):
+        assert hass.states.get(entity) is not None, entity
+    if step == "seed":
+        await seed(hass, slot)
+    elif step == "select_off":
+        assert hass.states.is_state(MODE, "force_charge")
+        await select_option(hass, MODE, "off")
+        print("Restored Force Charge and selected Off", flush=True)
+
+    entry = loaded_off_entry(hass)
+    assert entry.minor_version == 2 and "installation_id" not in entry.data
+    await verify_snapshot(hass, step)
+    if step == "seed":
+        await select_option(hass, MODE, "force_charge")
+    elif step in ("backup", "rollback"):
+        await verify_recorder(hass)
+        if step == "backup":
+            await hass.services.async_call("backup", "create", blocking=True)
+
+
+async def rehearse_gx(hass, step):
+    if step != "restore":
+        await setup_gx(hass, step, SimpleNamespace(**json.load(sys.stdin)))
+
+    entry = loaded_off_entry(hass)
+    if step == "interrupt":
+        assert entry.data["migration_pending"]
+    else:
+        assert entry.data["installation_id"] == "aabbccddeeff"
+        assert not entry.data.get("migration_pending")
+    if step != "install":
+        await verify_snapshot(hass, step)
+    if step == "restore":
+        await request_restore(hass)
 
 
 async def boot(step):
@@ -216,30 +266,9 @@ async def boot(step):
             assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_start()
         if step in V2:
-            for entity in ("number.grid_setpoint", "number.ac_grid_setpoint", "number.max_grid_feed_in"):
-                assert hass.states.get(entity) is not None, entity
-        if step == "seed":
-            await seed(hass, periods[0]["start_time"])
-        if step in ("install", "interrupt", "migrate"):
-            await setup_gx(hass, step, SimpleNamespace(**json.load(sys.stdin)))
-        assert hass.states.is_state(MODE, "off")
-        entry, = hass.config_entries.async_entries(DOMAIN)
-        assert entry.state.value == "loaded"
-        if step in ("install", "migrate", "restore"):
-            assert entry.data["installation_id"] == "aabbccddeeff"
-            assert not entry.data.get("migration_pending")
-        if step == "interrupt":
-            assert entry.data["migration_pending"]
-        if step == "install":
-            return
-        await verify_snapshot(hass, step)
-        if step in ("backup", "rollback"):
-            assert entry.minor_version == 2 and "installation_id" not in entry.data
-            await verify_recorder(hass)
-        if step == "backup":
-            await hass.services.async_call("backup", "create", blocking=True)
-        if step == "restore":
-            await request_restore(hass)
+            await rehearse_v2(hass, step, periods[0]["start_time"])
+        else:
+            await rehearse_gx(hass, step)
     finally:
         if hass.state is not CoreState.stopped:
             for entry in hass.config_entries.async_entries(DOMAIN):
@@ -290,6 +319,8 @@ async def main():
         with ZipFile(BytesIO(source)) as archive:
             archive.extractall(config)
         await launch(config, "seed")
+        await launch(config, "select_off")
+        # A backup taken before a clean v2 restart may still restore Force Charge.
         await launch(config, "backup")
         for tag in ("v3.0.0-rc.0", "v3.0.0"):
             archive = root / f"{tag}.zip"

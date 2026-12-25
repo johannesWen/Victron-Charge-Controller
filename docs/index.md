@@ -7,7 +7,7 @@ You can also set a schedule or control your Victron ESS from a dashboard or auto
 !!! info "v3.0.0 candidate · v2 remains stable"
     **Using v2?** Follow the [v2.5.0 installation](https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/docs/getting-started/installation.md), [entity setup](https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/docs/getting-started/setup.md) and [full guide](https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/docs/index.md).
 
-    **Trying v3?** The controller connects directly to one local GX over MQTT. [Back up and upgrade in place](getting-started/migration.md) or [check compatibility for a new installation](getting-started/installation.md).
+    **Trying v3?** The controller connects directly to one local GX over MQTT. [Follow the v2 backup and upgrade steps](getting-started/migration.md) or [check compatibility for a new installation](getting-started/installation.md).
 
 !!! warning "Use at your own risk."
     Victron Charge Controller is provided “as is” without any warranty.

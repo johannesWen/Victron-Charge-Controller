@@ -29,20 +29,24 @@ readback, SOC, feedback and tariff-loss traces.
 
 For an actual upgrade, follow the [backup and recovery guide](../../docs/getting-started/migration.md).
 Pause mode automations and writers, select Off, check the original GX for
-outstanding overrides and record plans, totals and versions. Save a full
-pre-upgrade HA backup including history, keep an off-host copy and retain its
-key separately. To roll back, restore that backup with matching v2 dependencies
-and any external database. Check GX settings, credentials and overrides independently
-before enabling a single writer.
+outstanding overrides and record plans, totals and versions. Restart HA
+cleanly on v2 and verify Off, paused automations, plans and totals. An
+immediate backup after selecting Off can still restore the prior mode.
+Save a full pre-upgrade HA backup including history, keep an off-host copy
+and retain its key separately. To roll back, restore that backup with matching
+v2 dependencies and any external database. Check GX settings, credentials
+and overrides independently before enabling a single writer.
 
-The [archive rehearsal](rehearse_upgrade.py) at `2619b3b` passed in 60.53 s.
+The [archive rehearsal](rehearse_upgrade.py) at `0866745` passed in 59.12 s.
 It used a fresh Python process per boot, HA's local backup agent, SecureTar
 2026.10.0 and SQLite Recorder.
 
 1. With tagged v2.5.0 Off, advance the import and export counters from
    418/99 to 420/100 kWh at 5 ct/kWh. Edit tomorrow's 10:00 UTC charge slot
-   and overlay fixed plan 1 at 11:00 for PV charging. Restart, verify history
-   and call `backup.create`.
+   and overlay fixed plan 1 at 11:00 for PV charging. With no-op template
+   controls, save Force Charge and confirm it returns on the next boot.
+   Select Off, restart HA cleanly on v2, confirm Off, plans, totals and
+   history, then call `backup.create`.
 2. For each of `v3.0.0-rc.0` and `v3.0.0`, install the ZIP on a clean HA
    configuration and separately upgrade v2 in place. Cancel Repairs at GX
    review, restart, finish with unchanged meters and restart again. In all
@@ -55,6 +59,10 @@ It used a fresh Python process per boot, HA's local backup agent, SecureTar
    2/1 kWh and €0.10/€0.05 cost/revenue. Recorder retained 2 kWh and lost
    the v3-only 3 kWh sample. HA warned of the unfinished SQLite session
    in each live snapshot.
+
+In a separate run with the same no-op controls, we skipped the v2 restart
+between selecting Off and creating the backup. The candidate rollback
+restored Force Charge even though HA showed Off at backup time.
 
 The separate pytest cases cover entry schemas 1.1 and 1.2, both schedule
 Store versions, empty and edited Auto plans, Force confirmation, fixed plan

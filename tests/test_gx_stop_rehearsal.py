@@ -1,7 +1,6 @@
 """Rehearse the release safety gate against HA and the isolated GX broker."""
 
 import asyncio
-import json
 import os
 from datetime import timedelta
 from time import monotonic
@@ -16,12 +15,12 @@ from homeassistant.util import dt as dt_util
 
 from custom_components.victron_charge_control.const import DOMAIN
 from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
-from dev.gx.tests.test_protocol import RAM, connection, drop, eventually, traffic
+from dev.gx.tests.test_protocol import RAM, drop, eventually, traffic
 
 from .test_gx_actions import MODE, OPTIMIZED, status
 from .test_gx_flow import controller_hass as controller_hass, controller_instance, gx as gx
 from .test_gx_migration import bind, patch_store as patch_store, upgrade
-from .test_gx_replay import ACTION, HOLD, select_mode, slot_hour as slot_hour, start, switch
+from .test_gx_replay import ACTION, HOLD, record_gx, select_mode, slot_hour as slot_hour, start, switch
 from .test_gx_telemetry import SENSOR
 
 PERMANENT = "settings/0/Settings/CGwacs/AcPowerSetPoint"
@@ -31,21 +30,24 @@ pytestmark = pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=Tr
 @pytest.fixture
 async def trace(gx):
     """Timestamp incoming writes and Idle reports in a single subscription."""
-    frames = []
-    subscribed = asyncio.Event()
-    loop = asyncio.get_running_loop()
+    def timestamp(op, path, value):
+        return op, path, value, monotonic()
 
-    def record(client, userdata, message):
-        op, _, path = message.topic.split("/", 2)
-        value = json.loads(message.payload)["value"]
-        loop.call_soon_threadsafe(frames.append, (op, path, value, monotonic()))
-
-    async with connection(gx, "gate-recorder") as recorder:
-        recorder.on_subscribe = lambda *_: loop.call_soon_threadsafe(subscribed.set)
-        recorder.on_message = record
-        recorder.subscribe([("W/#", 0), (f"N/aabbccddeeff/{PERMANENT}", 0)])
-        await asyncio.wait_for(subscribed.wait(), 2)
+    async with record_gx(gx, ["W/#", f"N/aabbccddeeff/{PERMANENT}"], timestamp) as frames:
         yield frames
+
+
+async def wait_for_status(hass, ready, *, timeout=10):
+    last = None
+    try:
+        async with asyncio.timeout(timeout):
+            while True:
+                last = await status(hass)
+                if ready(last):
+                    return last
+                await asyncio.sleep(0.05)
+    except TimeoutError:
+        pytest.fail(f"Timed out after {timeout}s. Last GX status was {last!r}")
 
 
 async def test_migrated_auto_stop_and_separate_resume(gx, tmp_path, unused_tcp_port, slot_hour, trace):
@@ -143,10 +145,7 @@ async def test_migrated_auto_stop_and_separate_resume(gx, tmp_path, unused_tcp_p
         assert len(writes()) == 5
         await gx.control(dess=False)
         await eventually(lambda: len(writes()) >= 7)
-        async with asyncio.timeout(5):
-            while (await status(hass))["cleanup"]:
-                await asyncio.sleep(0.05)
-        cleaned = await status(hass)
+        cleaned = await wait_for_status(hass, lambda state: not state["cleanup"], timeout=5)
         assert sorted(writes()[5:]) == sorted([(RAM, 0), (HOLD, -1)])
         assert cleaned["observed"]["ram"] == 0 and cleaned["observed"]["hold"] == -1
         assert cleaned["latched"] and cleaned["mode"] == "off"
@@ -181,23 +180,17 @@ async def test_schedule_and_reconnection_soak(gx, controller_hass, monkeypatch):
     operator = Context(user_id=(await hass.auth.async_create_user("Operator")).id)
 
     async def expect_ram(watts):
-        async with asyncio.timeout(8):
-            while True:
-                current = await status(hass)
-                if (
-                    current["observed"]["ram"] == watts
-                    and current["commands"].get("ram", {}).get("state") == "confirmed"
-                ):
-                    return
-                await asyncio.sleep(0.05)
+        await wait_for_status(
+            hass,
+            lambda state: state["observed"]["ram"] == watts
+            and state["commands"].get("ram", {}).get("state") == "confirmed",
+            timeout=8,
+        )
 
     async def release():
-        async with asyncio.timeout(10):
-            while True:
-                current = await status(hass)
-                if current["connected"] and not current["cleanup"] and not current["blocker"]:
-                    break
-                await asyncio.sleep(0.05)
+        current = await wait_for_status(
+            hass, lambda state: state["connected"] and not state["cleanup"] and not state["blocker"],
+        )
         assert current["latched"] and current["mode"] == "off"
         assert current["observed"]["ram"] == 0
         await hass.services.async_call(
@@ -226,9 +219,7 @@ async def test_schedule_and_reconnection_soak(gx, controller_hass, monkeypatch):
         await gx.control(mqtt_outage=False)
         if cycle % 2:
             # Exercise automatic reconnect as well as a cold entry reload.
-            async with asyncio.timeout(10):
-                while not (await status(hass))["connected"]:
-                    await asyncio.sleep(0.05)
+            await wait_for_status(hass, lambda state: state["connected"])
         assert await hass.config_entries.async_reload(entry.entry_id)
         assert (await status(hass))["last_watchdog"] == stopped["last_watchdog"]
         await release()
