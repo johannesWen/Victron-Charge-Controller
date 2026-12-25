@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import ssl
+from time import monotonic
 from types import MappingProxyType
 from typing import Any
 from uuid import uuid4
@@ -24,6 +25,8 @@ from .trust import AuthenticationError, TrustError, mqtt_context
 
 _SERIAL = "system/0/Serial"
 _FIRMWARE = "platform/0/Firmware/Installed/Version"
+# Hub leaves Paho's reconnect_delay_set minimum at its default of one second.
+_HUB_RECONNECT_DELAY = 1.0
 
 
 @dataclass(frozen=True)
@@ -141,8 +144,19 @@ class _Session:
 
     @property
     def ready(self) -> bool:
-        if self._ready and not (self._reader.is_connected() and self._hub and self._hub.connected):
+        if not self._ready:
+            return False
+        # The Hub can disconnect and reconnect on its network thread while HA
+        # is busy. After a gap that long, its connected flag can't prove continuity.
+        now = monotonic()
+        if (
+            now - self._last_check >= _HUB_RECONNECT_DELAY
+            or not self._reader.is_connected()
+            or not self._hub
+            or not self._hub.connected
+        ):
             self._ready = False
+        self._last_check = now
         return self._ready
 
     async def start(self) -> GXIdentity:
@@ -242,6 +256,7 @@ class _Session:
         minimum = (3, 80) if data["security"] == "pair" else (3, 50)
         if not match or tuple(map(int, match.groups())) < minimum:
             raise UnsupportedFirmware
+        self._last_check = monotonic()
         self._ready = True
         if not self.ready:
             raise ConnectionError

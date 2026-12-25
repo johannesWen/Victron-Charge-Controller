@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import secrets
+import time
 
 import pytest
 
@@ -245,3 +246,23 @@ async def test_cancelling_setup_waits_for_inflight_tls_before_unloading():
             release.set()
             with pytest.raises(asyncio.CancelledError):
                 await starting
+
+
+async def test_hub_reconnect_during_busy_loop_discards_old_reports():
+    async with simulator() as lab:
+        client = GXClient(settings(lab))
+        transient = "grid/30/Ac/L1/Power"
+        try:
+            await client.start()
+            async with connection(lab, "transient-meter") as meter:
+                meter.publish(f"N/aabbccddeeff/{transient}", '{"value": 500}')
+                await eventually(lambda: client.snapshot.get(transient) == 500)
+            await drop(lab, writer_id(lab))
+            # Paho's network thread can reconnect while HA cannot poll the Hub.
+            time.sleep(2)
+            assert client.snapshot is None
+            await eventually(lambda: client.snapshot is not None)
+            assert transient not in client.snapshot
+            assert client.snapshot[SOC] == 65
+        finally:
+            await client.stop()
