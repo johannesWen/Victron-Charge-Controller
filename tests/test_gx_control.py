@@ -575,3 +575,23 @@ async def test_dc_pv_enable_waits_for_confirmed_feed_in_but_disable_is_immediate
     control.tick()
     await control.flush()
     assert gx.writes.count(("dc_pv", int(enable))) == 1
+
+
+async def test_identical_refresh_does_not_hide_takeover_during_verification():
+    gx = GX()
+    control = gx.control()
+    control.select("manual", Targets(ram=1000))
+    await control.flush()
+    gx.now = 1
+    gx.sample(ram=1000)
+    control.tick()
+    gx.now = 5
+    control.tick()
+    assert gx.writes == [("ram", 1000)] * 2
+    for instant in [5.1, 5.2, 10]:
+        gx.now = instant
+        gx.sample(ram=750)
+        control.tick()
+    await control.flush()
+    assert control.conflict and control.latched
+    assert gx.writes == [("ram", 1000)] * 2

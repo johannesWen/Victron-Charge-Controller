@@ -48,6 +48,7 @@ class Control:
         self._closing = False
         self._ram: int | None = None
         self._issued_ram: int | None = None
+        self._ram_confirmed = False
         self._hold = self._issued_hold = self._releasing = False
         self._flash_after = 0.0
         self._failed_ram = 0
@@ -141,6 +142,7 @@ class Control:
             self._hold = self._issued_hold
             self._ram = self._issued_ram
         self.commands.cancel()
+        self._ram_confirmed = False
         self._failed_ram = 0
         self.warnings.clear()
         if reason:
@@ -186,6 +188,7 @@ class Control:
         if not ram:
             return
         if ram.state == "confirmed":
+            self._ram_confirmed = True
             self._failed_ram = 0
         elif ram.state in ("timeout", "mismatch", "failed") and ram.sequence != self._last_failure:
             self._last_failure = ram.sequence
@@ -199,8 +202,8 @@ class Control:
         if reading.state not in ("valid", "inactive"):
             return True
         command = self.commands.latest.get("ram")
-        if self.mode != MODE_OFF and command and command.state == "confirmed":
-            if reading.value == command.value:
+        if self._ram_confirmed:
+            if reading.value == self._issued_ram:
                 self._deviation = None
                 return True
             if self._deviation is None:
@@ -235,6 +238,8 @@ class Control:
         ):
             command = self.commands.send(role, target)
             if role == "ram" and self.mode != MODE_OFF and command.sent_at is not None:
+                if self._issued_ram != command.value:
+                    self._ram_confirmed = False
                 self._issued_ram = command.value
             if role == "hold" and target == 0 and command.sent_at is not None:
                 self._issued_hold = True
