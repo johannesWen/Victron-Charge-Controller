@@ -51,7 +51,7 @@ function setup({ mode = 'auto', charge = 'on', discharge = 'off', prefix = 'gara
     return card.render();
   }
 
-  return { card, editor: new context.Editor(), templates, calls, states, prefix, renderAction };
+  return { card, browser: context.window, editor: new context.Editor(), templates, calls, states, prefix, renderAction };
 }
 
 function binding(node, name) {
@@ -418,8 +418,8 @@ test('Overview routes from normalized configuration, shows compact controls and 
 });
 
 for (const mode of ['off', 'auto', 'manual', 'force_charge', 'force_discharge']) {
-  test(`Overview selects ${mode} through the configured entity prefix`, () => {
-    const { card, templates, calls, prefix } = setup({ mode });
+  test(`Overview selects ${mode} through the configured entity prefix`, async t => {
+    const { card, templates, calls, prefix } = await recoveryCard(t, { mode });
     card.render();
     const buttons = modes(templates);
     assert.equal(buttons.length, 5);
@@ -1233,7 +1233,7 @@ for (const synchronous of [false, true]) {
     assert.equal(card._pendingThresholds.charge?.value, 9);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(card._pendingThresholds.charge, undefined);
-    assert.equal(card._lastServiceError.message, 'Threshold write failed');
+    assert.match(card.render(), /Service call failed: number\.set_value/);
     assert.deepEqual(chartCutoffs(result).filter(([type]) => type === 'charge'), [['charge', -6], ['charge', -6]]);
 
     dragToNine();
@@ -1476,4 +1476,218 @@ test('Overview explains held export and revised import targets when site load is
     assert.equal(fallback?.[1], `−${Math.abs(adjustment).toLocaleString()} W`);
     assert.ok(!rendered.includes('<dt>Site load</dt>'));
   }
+});
+
+test('History hides private details from a failed recorder request', async () => {
+  const { card, states, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'history' });
+  for (const key of ['grid_energy_cost', 'grid_energy_revenue']) {
+    states[`sensor.${prefix}_${key}`] = { state: '1', attributes: {} };
+  }
+  card.hass.callWS = async () => { throw new Error('private-history-endpoint'); };
+  card.render();
+  await new Promise(setImmediate);
+  const output = card.render();
+  assert.doesNotMatch(output, /private-history-endpoint/);
+  assert.match(output, /Unable to load cost statistics/);
+});
+
+async function recoveryCard(t, fields, admin = true) {
+  let status = {
+    connected: true, mode: 'off', latched: false, blocker: null, cleanup: [],
+    migration_pending: false, conflicts: [], required_unavailable: [], ...fields,
+  };
+  const fixture = await connectGx(t, () => status);
+  const { card, templates, states, prefix } = fixture;
+  states[`select.${prefix}_control_mode`].state = status.mode;
+  card.hass = { ...card.hass, user: { is_admin: admin } };
+  return {
+    ...fixture,
+    update(fields) { status = { ...status, ...fields }; },
+    render() {
+      templates.length = 0;
+      return card.render();
+    },
+    mode(name) { return modes(templates).find(node => binding(node, 'data-mode') === name); },
+    action(label) {
+      return templates.find(node => node.strings.join('').includes('<button') && node.rendered.includes(label));
+    },
+  };
+}
+
+test('Clearing the stop leaves Off until a separate mode choice', async t => {
+  const { calls, render, action, mode, update, prefix } = await recoveryCard(t, {
+    latched: true, stop_id: 'stop-secret', previous_mode: 'manual',
+  });
+  const output = render();
+  assert.doesNotMatch(output, /stop-secret|Resume previous/);
+  assert.equal(binding(mode('manual'), '?disabled'), true);
+  binding(mode('manual'), '@click')();
+  assert.deepEqual(calls, []);
+
+  update({ latched: false, stop_id: null, previous_mode: null });
+  await binding(action('Clear stop to Off'), '@click')();
+  assert.deepEqual(plain(calls), [['victron_charge_control', 'release_gx_stop', { stop_id: 'stop-secret' }]]);
+  assert.doesNotMatch(render(), /Clear stop to Off/);
+  assert.equal(binding(mode('off'), 'aria-pressed'), true);
+  assert.equal(binding(mode('manual'), '?disabled'), false);
+  await binding(mode('manual'), '@click')();
+  assert.deepEqual(plain(calls[1]), ['select', 'select_option', {
+    entity_id: `select.${prefix}_control_mode`, option: 'manual',
+  }]);
+});
+
+test('Missing or blocked GX status prevents active mode selections in Overview and Settings but leaves Off available', async t => {
+  for (const fields of [
+    { connected: false }, { migration_pending: true }, { blocker: 'Unavailable GX readings: soc' },
+    { cleanup: ['ram'] }, { conflicts: ['Dynamic ESS enabled'] }, { latched: true },
+  ]) {
+    const { card, calls, render, mode } = await recoveryCard(t, fields);
+    for (const view of ['overview', 'settings']) {
+      card.setConfig({ ...card.config, view });
+      render();
+      assert.equal(binding(mode('off'), '?disabled'), false);
+      assert.equal(binding(mode('auto'), '?disabled'), true);
+      binding(mode('auto'), '@click')();
+    }
+    assert.deepEqual(calls, []);
+  }
+  const { card, templates } = await connectGx(t, null);
+  card.render();
+  assert.equal(binding(modes(templates)[1], '?disabled'), true);
+});
+
+test('Only admins can clear the reviewed stop once the GX and cleanup are ready', async t => {
+  for (const fields of [
+    { connected: false }, { migration_pending: true }, { blocker: 'Unavailable GX readings: soc' },
+    { cleanup: ['ram'] }, { conflicts: ['Dynamic ESS enabled'] }, { stop_id: null },
+  ]) {
+    const { render, action, calls } = await recoveryCard(t, {
+      latched: true, stop_id: 'stop-secret', ...fields,
+    }, fields.stop_id !== null);
+    const output = render();
+    if (fields.stop_id === null) assert.match(output, /administrator/);
+    const button = action('Clear stop to Off');
+    if (button) {
+      assert.equal(binding(button, '?disabled'), true);
+      await binding(button, '@click')();
+    }
+    assert.deepEqual(calls, []);
+  }
+});
+
+test('A rejected release refreshes the stop, hides private errors and prevents duplicate or stale actions', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { card, calls, render, action, update } = await recoveryCard(t, {
+    latched: true, stop_id: 'stop-a',
+  });
+  card.hass.callService = async (...args) => {
+    calls.push(args);
+    throw new Error('private-service-error');
+  };
+  render();
+  const release = binding(action('Clear stop to Off'), '@click');
+  update({ stop_id: 'stop-b' });
+  const pending = release();
+  render();
+  assert.equal(binding(action('Clear stop to Off'), '?disabled'), true);
+  await release();
+  await pending;
+  const output = render();
+  assert.doesNotMatch(output, /private-service-error|stop-a|stop-b/);
+  assert.match(output, /Check the latest GX status/);
+  await release();
+  assert.deepEqual(plain(calls), [['victron_charge_control', 'release_gx_stop', { stop_id: 'stop-a' }]]);
+});
+
+test('Resuming previous Auto preserves the edited plan and consumes the offer', async t => {
+  const { calls, render, action, update } = await recoveryCard(t, { resume_mode: 'auto' });
+  assert.match(render(), /keeps your saved plan.*Auto recalculates/i);
+  const resume = binding(action('Resume previous Auto'), '@click');
+  update({ resume_mode: null, mode: 'auto' });
+  await resume();
+  assert.doesNotMatch(render(), /Resume previous/);
+  await resume();
+  assert.deepEqual(plain(calls), [['victron_charge_control', 'resume_gx_mode', { mode: 'auto' }]]);
+});
+
+for (const [mode, label] of [['force_charge', 'Force Charge'], ['force_discharge', 'Force Discharge']]) {
+  test(`Resuming ${label} requires explicit confirmation`, async t => {
+    const { calls, render, action, browser } = await recoveryCard(t, { resume_mode: mode });
+    render();
+    const resume = binding(action(`Resume previous ${label}`), '@click');
+    let confirmed = false;
+    browser.confirm = message => {
+      assert.ok(message.includes(label));
+      return confirmed;
+    };
+    await resume();
+    assert.deepEqual(calls, []);
+    confirmed = true;
+    await resume();
+    assert.deepEqual(plain(calls), [['victron_charge_control', 'resume_gx_mode', { mode, confirm_force: true }]]);
+  });
+}
+
+test('Selecting a new mode consumes the migration offer through the original entity', async t => {
+  const { card, calls, mode, action, render, update, prefix } = await recoveryCard(t, { resume_mode: 'manual' });
+  card.setConfig({ ...card.config, view: 'settings' });
+  render();
+  const resume = binding(action('Resume previous Manual'), '@click');
+  update({ mode: 'auto', resume_mode: null });
+  await binding(mode('auto'), '@click')();
+  assert.doesNotMatch(render(), /Resume previous/);
+  await resume();
+  assert.deepEqual(plain(calls), [['select', 'select_option', {
+    entity_id: `select.${prefix}_control_mode`, option: 'auto',
+  }]]);
+});
+
+test('Resuming requires administrator access and all required GX readings', async t => {
+  for (const [admin, fields] of [[false, {}], [true, { required_unavailable: ['soc'] }], [true, { latched: null }]]) {
+    const { render, action, calls } = await recoveryCard(t, { resume_mode: 'manual', ...fields }, admin);
+    const output = render();
+    if (!admin) assert.match(output, /administrator/);
+    const resume = action('Resume previous Manual');
+    assert.equal(binding(resume, '?disabled'), true);
+    await binding(resume, '@click')();
+    assert.deepEqual(calls, []);
+  }
+});
+
+test('Previous Force also requires confirmation when selected from the ordinary mode buttons', async t => {
+  const { calls, render, mode, browser } = await recoveryCard(t, { resume_mode: 'force_charge' });
+  render();
+  browser.confirm = () => false;
+  await binding(mode('force_charge'), '@click')();
+  assert.deepEqual(calls, []);
+});
+
+test('A stalled refresh after release cannot lock out mode selection after a fresh poll', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { card, action, mode, render } = await recoveryCard(t, { latched: true, stop_id: 'stop-a' });
+  render();
+  card.hass.callWS = () => new Promise(() => {});
+  binding(action('Clear stop to Off'), '@click')();
+  await new Promise(setImmediate);
+  render();
+  assert.equal(binding(mode('auto'), '?disabled'), true);
+  card.hass.callWS = async () => ({ connected: true, mode: 'off', latched: false, blocker: null, cleanup: [] });
+  t.mock.timers.tick(5000);
+  await new Promise(setImmediate);
+  render();
+  assert.equal(binding(mode('auto'), '?disabled'), false);
+});
+
+test('Mode help explains Off, separate stop release and one-time Auto resume', () => {
+  const { card, templates, browser } = setup();
+  browser.addEventListener = () => {};
+  card.updateComplete = Promise.resolve();
+  card.render();
+  const help = templates.find(node => node.rendered.includes('aria-label=Help for Mode'));
+  binding(help, '@click')({ currentTarget: {} });
+  const output = card.render();
+  assert.match(output, /stops refreshing/i);
+  assert.match(output, /Clear stop to Off/);
+  assert.match(output, /Resume previous Auto/);
 });
