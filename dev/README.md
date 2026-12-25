@@ -1,11 +1,25 @@
-# Dev Home Assistant Setup
+# Developing Victron Charge Control
 
-This directory contains the Home Assistant dev configuration used to test the
-Victron Charge Control integration together with its bundled Lovelace card.
+## Test v3 with a simulated GX
 
-For native MQTT development, use the [isolated GX simulator](gx/README.md).
-The Home Assistant setup below uses the v2 dummy entities. Keep both environments
-disconnected from live battery and grid hardware.
+Use the [GX simulator](gx/README.md) to inject telemetry and faults on loopback.
+The dashboard controls a disposable broker and emulator. For Home Assistant
+setup, migration and rollback use the [release rehearsal](gx/rehearsal.md).
+It creates its own HA configurations, credentials and backup. Keep all tests
+isolated from live battery and grid equipment.
+
+For the HA tests, start in the repository root with Python 3.14 and the
+[native broker prerequisites](gx/README.md#run-the-protocol-tests) on PATH.
+
+```bash
+python3.14 -m venv ~/.venvs/victron-tests
+source ~/.venvs/victron-tests/bin/activate
+python -m pip install -r requirements-dev.txt
+python -m pytest -q tests/test_gx_trust.py tests/test_gx_stop_rehearsal.py
+```
+
+See the [dependency matrix](gx/compatibility.md) to reproduce the minimum,
+HA-constrained, Core GX and latest standalone runs.
 
 ## V2 regression baseline
 
@@ -17,7 +31,21 @@ with 88 missed. Run the same command from the repository root to compare changes
 pytest --cov=custom_components --cov-report=xml --cov-report=term
 ```
 
-## Using the devcontainer
+## Legacy devcontainer (v2 only)
+
+This branch restricts `bootstrap_home_assistant.py` to the devcontainer HA
+URL and checks its `victron-v2` simulator marker before login. The tagged v2
+bootstrap predates that guard. Use only its default, isolated HA service.
+
+The devcontainer bootstrap submits v2 entity mappings and selects Auto on a
+new v2 entry. Those dummy entities cannot complete the v3 connection flow.
+The root Compose stack supplies no GX broker. The instructions in this
+section apply only to a separate, isolated
+[v2.5.0 checkout](https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/dev/README.md).
+Keep its data volume separate from v3 and from any existing HA installation.
+
+<details>
+<summary>Show v2 dashboard and forecast setup</summary>
 
 With Docker Compose v2.24.4+ and the VS Code Dev Containers extension installed, open
 the repository and run **Dev Containers: Reopen in Container**. The configuration
@@ -64,12 +92,6 @@ input in Dev Controls. The integration writes the discharge limit (`0 W` to bloc
 For an existing dev instance, restart Home Assistant to load the new entities,
 then select them in the Charge Control integration's configuration; bootstrap
 preserves existing entity selections and settings.
-
-The bootstrap only connects directly to `http://homeassistant:8123`. It rejects
-other `HA_DEV_URL` values and redirects, and ignores proxy settings. Before
-onboarding or login it checks `/local/victron-simulator.json`, a read-only marker
-mounted by the devcontainer Compose override. Matching entity names alone do
-not authorize setup. If the marker is missing, rebuild the devcontainer.
 
 The bootstrap uses Home Assistant's onboarding and config-flow APIs. It runs on
 each start, preserves existing users and configured integration settings, and
@@ -158,22 +180,28 @@ at `http://homeassistant:8123`, for example:
 HA_TOKEN="your-long-lived-token" ./dev/backfill_cost_statistics.py --url http://homeassistant:8123 --days 30
 ```
 
+</details>
+
 ## Build the bundled card
 
 The card uses Lit and Rollup. Its source is in [`frontend/`](../frontend/).
-From the repository root, install the frontend dependencies and build the card:
+From the repository root with Node 20, run the tests and rebuild the card.
 
 ```bash
 cd frontend
-npm install
+npm ci
+npm test
 npm run build     # writes ../custom_components/victron_charge_control/static/victron-charge-controller-card.js
 ```
 
-Run `npm run watch` from `frontend/` to rebuild on source changes. Git ignores
-the generated `static/` directory. The release build includes the bundled
-card in `victron_charge_control.zip`.
+Run `npm run watch` from `frontend/` to rebuild on source changes. Commit
+the tracked bundle with its sources. CI rebuilds and compares it with HEAD
+before validating the candidate and stable ZIPs.
 
-## Running the dev stack
+## Running the v2 dev stack
+
+Use the v2.5.0 checkout on an isolated host. Standalone Compose publishes
+port 8123 on all host interfaces.
 
 After [building the card](#build-the-bundled-card), start the standalone
 Home Assistant container from the repository root:
@@ -210,10 +238,11 @@ Before the first publication, set the repository’s **Settings → Pages → Bu
 and deployment → Source** to **GitHub Actions**. The Pages workflow builds and
 publishes the documentation from the repository.
 
-## Backfill Cost Statistics
+## Backfill cost statistics (v2 dummy data only)
 
-Both the devcontainer and standalone Compose setup use the shared
-`sensor.epex_spot_price` dummy feed. Today and tomorrow contain varying 15-minute
+Use a disposable v2.5.0 configuration. Both the devcontainer and standalone
+Compose setup use the shared `sensor.epex_spot_price` dummy feed. Today and
+tomorrow contain varying 15-minute
 prices with explicit timezone-aware interval boundaries (92 in spring, 96 on
 normal days, 100 in autumn). The current state follows the current quarter;
 tomorrow's feed includes negative-price examples. Historical prices stay hourly

@@ -4,6 +4,9 @@ Run from `dev/gx/` with Docker Compose. The lab starts its own Mosquitto
 broker and simulated Venus OS 3.85 device. It uses no Home Assistant
 configuration and accepts no real device addresses or credentials.
 
+To exercise Home Assistant, follow the [v3 release rehearsal](rehearsal.md).
+The tests start their own loopback GX, independent of the dashboard.
+
 ## Open the dashboard
 
 ```sh
