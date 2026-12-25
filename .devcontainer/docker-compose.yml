@@ -21,6 +21,7 @@ services:
       - "127.0.0.1:8123:8123"
     volumes:
       - homeassistant-data:/config
+      - ./dev/victron-simulator.json:/config/www/victron-simulator.json:ro
       - ./dev/victron_dev_forecast.py:/config/victron_dev_forecast.py:ro
     depends_on:
       solcast-install:
