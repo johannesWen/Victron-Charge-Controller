@@ -15,10 +15,24 @@ jobs:
         with:
           python-version: "3.14"
 
+      - name: Unpack an isolated Mosquitto for the loopback tests
+        run: |
+          # Leave the host service untouched. Each test owns a temporary
+          # config and certificates outside the system broker's data paths.
+          broker="$RUNNER_TEMP/gx-broker"
+          mkdir -p "$broker/packages"
+          sudo apt-get update
+          sudo apt-get -o Dir::Cache::archives="$broker/packages" install \
+            -y --download-only --no-install-recommends --reinstall mosquitto
+          for package in "$broker/packages"/*.deb; do
+            dpkg-deb -x "$package" "$broker"
+          done
+          echo "$broker/usr/sbin" >> "$GITHUB_PATH"
+          echo "$broker/usr/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$broker/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)" >> "$GITHUB_ENV"
+
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y mosquitto
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
