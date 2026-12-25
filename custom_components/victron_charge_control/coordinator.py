@@ -2648,12 +2648,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     def _update_recovery_checkpoint(self) -> bool:
         """Record observed intent and protection, including a final observation on shutdown."""
-        # Effective Off during migration is not an operator cancellation.
-        if self._awaiting_migration_choice:
-            return False
+        # Preserve the operator's recovery intent while Off, but persist live
+        # Max SOC crossings even before they choose a mode.
         observed = self._soc_observations
+        active = self._soc_recovery_checkpoint.active if self._awaiting_migration_choice else bool(observed.active)
         checkpoint = self._soc_recovery_checkpoint.update(
-            bool(observed.active), bool(observed.charge_blocked), bool(observed.awaiting_restart),
+            active, bool(observed.charge_blocked), bool(observed.awaiting_restart),
         )
         changed = checkpoint != self._soc_recovery_checkpoint
         self._soc_recovery_checkpoint = checkpoint

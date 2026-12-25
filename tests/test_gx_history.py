@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from homeassistant.core import Context
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import storage
 from homeassistant.helpers.storage import Store
@@ -11,7 +12,7 @@ from homeassistant.util.file import WriteError
 
 from custom_components.victron_charge_control.const import DOMAIN, STORAGE_KEY_PREFIX
 from custom_components.victron_charge_control.victron.runtime import prepare_replacement
-from dev.gx.tests.test_protocol import eventually, traffic
+from dev.gx.tests.test_protocol import RAM, eventually, traffic
 
 from .test_gx_actions import OPTIMIZED, configured_entry, set_mode, status
 from .test_gx_flow import controller_hass as controller_hass, gx as gx, gx_entry
@@ -106,7 +107,9 @@ async def test_replacement_does_not_inherit_reviewed_obligations(gx, controller_
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
-async def test_off_waiting_for_resume_preserves_recovery_and_tariff_snapshot(gx, controller_hass):
+@pytest.mark.parametrize(("soc", "expected"), [(93, "paused_by_max_soc"), (92, "awaiting_restart")])
+async def test_off_waiting_for_resume_preserves_recovery_and_tariff_snapshot(gx, controller_hass, soc, expected):
+    await gx.control(soc=soc)
     hass = controller_hass
     entry = gx_entry(
         gx, binding={"settings": "0", "hub4": "0"}, epex_spot_entity="sensor.spot",
@@ -125,7 +128,7 @@ async def test_off_waiting_for_resume_preserves_recovery_and_tariff_snapshot(gx,
     assert await hass.config_entries.async_unload(entry.entry_id)
     saved = await plan.async_load()
     assert saved["fixed_plans"]
-    assert {key: saved.get(key) for key in checkpoint} == checkpoint
+    assert {key: saved.get(key) for key in checkpoint} == {**checkpoint, "soc_recovery": expected}
     assert not any(path.startswith("W/") for _, path in traffic(gx))
 
 
@@ -283,3 +286,37 @@ async def test_last_report_before_unload_keeps_original_meter_identity(gx, contr
     assert hass.states.get(TOTALS + "import").attributes["last_grid_consumption_kwh"] == 9000
     assert hass.states.is_state(TOTALS + "import", "0.0")
     assert hass.states.is_state(TOTALS + "export", "1.0")
+
+
+@pytest.mark.parametrize("gx", [{"reports": {
+    **OPTIMIZED, "settings/0/Settings/CGwacs/BatteryLife/MinimumSocLimit": 96,
+}}], indirect=True)
+async def test_max_soc_stop_while_awaiting_resume_survives_reload(gx, controller_hass, writes):
+    hass = controller_hass
+    hass.states.async_set("sensor.spot", "0.25", {"unit_of_measurement": "EUR/kWh"})
+    entry = gx_entry(
+        gx, binding={"settings": "0", "hub4": "0", "recovery": True},
+        epex_spot_entity="sensor.spot", previous_mode="auto",
+    )
+    plan = Store(hass, 2, f"{STORAGE_KEY_PREFIX}.{entry.entry_id}")
+    await plan.async_save({"soc_recovery": "active"})
+    await hass.config_entries.async_add(entry)
+    for value in (95, None, 94):
+        await gx.control(lost_soc=value is None, **({"soc": value} if value is not None else {}))
+        await eventually(lambda: entry.runtime_data.status.readings["soc"].value == value)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert writes == []
+    user = await hass.auth.async_create_user("Operator")
+    await hass.services.async_call(
+        DOMAIN, "set_gx_mode", {"mode": "force_charge"}, blocking=True, context=Context(user_id=user.id),
+    )
+    await eventually(lambda: any(path == RAM for path, _ in writes))
+    await gx.control(soc=93)
+    await eventually(lambda: entry.runtime_data.status.readings["soc"].value == 93)
+    assert {value for path, value in writes if path == RAM} == {0}
+    await set_mode(hass, "off")
+    await eventually(lambda: not entry.runtime_data.control.cleanup)
+    await gx.control(soc=92)
+    await eventually(lambda: entry.runtime_data.status.readings["soc"].value == 92)
+    await set_mode(hass, "force_charge")
+    await eventually(lambda: (RAM, 3000) in writes)
