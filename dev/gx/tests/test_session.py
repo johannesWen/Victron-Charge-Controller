@@ -184,7 +184,8 @@ async def test_unload_closes_both_clients_and_cancels_reconnect():
 
 async def test_retained_sensor_is_not_fresh_data_on_reconnect():
     async with simulator() as lab:
-        client = GXClient(settings(lab))
+        paths = []
+        client = GXClient(settings(lab), on_report=lambda path, reading: paths.append(path))
         try:
             await client.start()
             await lab.control(lost_soc=True)
@@ -192,7 +193,9 @@ async def test_retained_sensor_is_not_fresh_data_on_reconnect():
                 publisher.publish(f"N/aabbccddeeff/{SOC}", '{"value": 44}', retain=True)
             await drop(lab, reader_id(lab))
             await eventually(lambda: client.snapshot is None)
+            paths.clear()
             await eventually(lambda: client.snapshot is not None)
+            assert SOC not in paths
             assert SOC not in client.snapshot
             await lab.control(lost_soc=False, soc=0)
             await eventually(lambda: client.snapshot.get(SOC) == 0)

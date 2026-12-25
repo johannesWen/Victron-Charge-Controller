@@ -300,10 +300,11 @@ class _Session:
         if not self.ready:
             raise ConnectionError
         # Forward transitions in wire order only after validating this generation.
-        for path, reading in self._pending:
-            if not self.ready:
-                raise ConnectionError
-            self._on_report(path, reading)
+        if self._on_report and self._pending:
+            for path, reading in self._pending:
+                if not self.ready:
+                    raise ConnectionError
+                self._on_report(path, reading)
         self._pending = None
         return GXIdentity(installation, firmware)
 
