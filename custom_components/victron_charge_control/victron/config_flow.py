@@ -55,17 +55,30 @@ class GXConfigFlow(ConfigFlow):
         self._entry = self._get_reauth_entry()
         return await self.async_step_reauth_confirm()
 
-    async def async_step_reauth_confirm(self, user_input=None) -> ConfigFlowResult:
+    async def async_step_reauth_confirm(self, user_input=None, *, error=None) -> ConfigFlowResult:
         """Require user interaction before requesting new credentials."""
         if user_input is None:
             return self.async_show_form(
                 step_id="reauth_confirm",
+                errors={"base": error} if error else {},
                 data_schema=vol.Schema({}),
                 description_placeholders={"host": self._saved["host"]},
             )
+        if self._saved["security"] == "plaintext":
+            return await self.async_step_connect()
         return await self.async_step_connect(
             {key: self._saved[key] for key in ("host", "port", "security")}
         )
+
+    async def _connection_error(self, reason: str) -> ConfigFlowResult:
+        """Keep the Repairs flow open so the installer can retry."""
+        if self.source != "reauth":
+            return self.async_abort(reason=reason)
+        if reason == "invalid_auth" and self._gx["security"] == "password":
+            return await self.async_step_credentials(error=reason)
+        if reason == "pairing_failed":
+            return await self.async_step_pairing(error=reason)
+        return await self.async_step_reauth_confirm(error=reason)
 
     async def async_step_connect(
         self,
@@ -93,15 +106,19 @@ class GXConfigFlow(ConfigFlow):
                 return await self._probe("mqtt")
             errors["host"] = "invalid_host"
 
-        modes = ["pair", "password", "plaintext"]
-        if self._saved.get("security") in ("pair", "password"):
-            modes.insert(0, "reuse")
+        modes = ["pair", "password"]
+        port = vol.UNDEFINED
+        if self.source != "reauth":
+            modes.append("plaintext")
+            port = self._saved.get("port", vol.UNDEFINED)
+            if self._saved.get("security") in ("pair", "password"):
+                modes.insert(0, "reuse")
         return self.async_show_form(
             step_id="connect",
             data_schema=vol.Schema(
                 {
                     vol.Required("host", default=self._saved.get("host", self._host)): str,
-                    vol.Optional("port", default=self._saved.get("port", vol.UNDEFINED)): cv.port,
+                    vol.Optional("port", default=port): cv.port,
                     vol.Required(
                         "security", default=modes[0] if self._entry else self._security
                     ): selector.SelectSelector(
@@ -115,13 +132,14 @@ class GXConfigFlow(ConfigFlow):
             errors=errors,
         )
 
-    async def async_step_pairing(self, user_input=None) -> ConfigFlowResult:
+    async def async_step_pairing(self, user_input=None, *, error=None) -> ConfigFlowResult:
         """Explain the pairing window before contacting the token endpoint."""
         if user_input is not None:
             self._gx["https_port"] = user_input["https_port"]
             return await self._probe("https")
         return self.async_show_form(
             step_id="pairing",
+            errors={"base": error} if error else {},
             description_placeholders={"host": self._gx["host"]},
             data_schema=vol.Schema(
                 {
@@ -136,9 +154,9 @@ class GXConfigFlow(ConfigFlow):
             port = self._gx["https_port" if protocol == "https" else "port"]
             fingerprint, verified = await probe(self._gx["host"], port)
         except TrustError:
-            return self.async_abort(reason="untrusted")
+            return await self._connection_error("untrusted")
         except ConnectionError:
-            return self.async_abort(reason="cannot_connect")
+            return await self._connection_error("cannot_connect")
 
         previous = self._saved.get(f"{protocol}_pin")
         self._pending_pin = (protocol, fingerprint)
@@ -173,23 +191,24 @@ class GXConfigFlow(ConfigFlow):
                     port=self._gx["https_port"],
                 )
             except AuthenticationError:
-                return self.async_abort(reason="pairing_failed")
+                return await self._connection_error("pairing_failed")
             except TrustError:
-                return self.async_abort(reason="untrusted")
+                return await self._connection_error("untrusted")
             except ConnectionError:
-                return self.async_abort(reason="cannot_connect")
+                return await self._connection_error("cannot_connect")
             return await self._probe("mqtt")
         if "password" in self._gx:
             return await self._validate()
         return await self.async_step_credentials()
 
-    async def async_step_credentials(self, user_input=None) -> ConfigFlowResult:
+    async def async_step_credentials(self, user_input=None, *, error=None) -> ConfigFlowResult:
         """Ask for credentials only after MQTT trust is established."""
         if user_input is not None:
             self._gx.update(user_input)
             return await self._validate()
         return self.async_show_form(
             step_id="credentials",
+            errors={"base": error} if error else {},
             data_schema=vol.Schema(
                 {
                     vol.Required("username"): str,
@@ -205,15 +224,15 @@ class GXConfigFlow(ConfigFlow):
         try:
             identity = await check_identity(self._gx)
         except IdentityError:
-            return self.async_abort(reason="wrong_installation")
+            return await self._connection_error("wrong_installation")
         except UnsupportedFirmware:
-            return self.async_abort(reason="unsupported_firmware")
+            return await self._connection_error("unsupported_firmware")
         except TrustError:
-            return self.async_abort(reason="untrusted")
+            return await self._connection_error("untrusted")
         except AuthenticationError:
-            return self.async_abort(reason="invalid_auth")
+            return await self._connection_error("invalid_auth")
         except ConnectionError:
-            return self.async_abort(reason="cannot_connect")
+            return await self._connection_error("cannot_connect")
 
         self._gx["installation_id"] = identity.installation_id
         self._firmware = identity.firmware

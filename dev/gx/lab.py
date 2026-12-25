@@ -65,6 +65,7 @@ class Lab:
     ssdp_port: int = 0
     anonymous_port: int = 0
     pairing_requests: int = 0
+    pairing_open: bool = True
     username: str = "simulator"
     password: str = field(default_factory=secrets.token_urlsafe, repr=False)
     trace: list[str] = field(default_factory=list, repr=False)
@@ -182,6 +183,8 @@ async def simulator(*, compose=False, anonymous=False):
 
         async def pair(request):
             lab.pairing_requests += 1
+            if not lab.pairing_open:
+                raise web.HTTPForbidden()
             form = await request.post()
             if form.get("role") != "homeassistant" or not form.get("device_id", "").isalnum():
                 raise web.HTTPForbidden()

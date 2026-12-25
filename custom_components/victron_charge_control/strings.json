@@ -140,6 +140,12 @@
       }
     },
     "error": {
+      "unsupported_firmware": "Cannot verify a compatible Venus OS version. Use 3.50 or later, or 3.80 or later for pairing.",
+      "wrong_installation": "The broker must identify exactly one installation matching the selected GX. Check the address and installation ID.",
+      "untrusted": "The GX certificate changed or could not be verified. Check the device before reconnecting.",
+      "pairing_failed": "The GX rejected pairing. Open the pairing window on the GX and try again.",
+      "cannot_connect": "Cannot connect to the GX. Check the address, ports and MQTT settings.",
+      "invalid_auth": "The GX rejected access. Check the selected security method and credentials.",
       "entity_not_found": "Entity not found. Make sure it exists.",
       "invalid_soc_recovery_offset": "Enter a whole number from 1 to 4.",
       "invalid_soc_recovery_target_offset": "Enter a whole number from 0 to 4.",

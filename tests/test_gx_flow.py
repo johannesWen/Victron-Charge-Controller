@@ -145,9 +145,21 @@ async def test_revoked_credentials_trigger_reauth_for_same_entry(flow_hass, gx):
     assert progress["context"]["source"] == "reauth"
     flow_id = progress["flow_id"]
     assert progress["step_id"] == "reauth_confirm"
+    await gx.control(mqtt_outage=True)
+    retry = await manager.async_configure(flow_id, {})
+    assert retry["step_id"] == "reauth_confirm"
+    assert retry["errors"] == {"base": "cannot_connect"}
+    await gx.control(mqtt_outage=False)
     form = await manager.async_configure(flow_id, {})
     assert form["step_id"] == "credentials"
     assert "revoked-password" not in repr(form)
+    retry = await manager.async_configure(
+        flow_id, {"username": gx.username, "password": "typo"}
+    )
+    assert retry["step_id"] == "credentials"
+    assert retry["errors"] == {"base": "invalid_auth"}
+    assert "typo" not in repr(retry)
+    assert entry.data["password"] == "revoked-password"
     form = await manager.async_configure(
         flow_id, {"username": gx.username, "password": gx.password}
     )
@@ -194,8 +206,8 @@ async def test_reconfigure_checks_changed_certificate_and_bound_id(flow_hass, gx
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
-async def test_plaintext_is_explicit_and_never_sends_credentials(flow_hass):
-    hass, _ = flow_hass
+@pytest.fixture
+async def rejected_plaintext_login():
     received = []
 
     async def reject(reader, writer):
@@ -205,18 +217,19 @@ async def test_plaintext_is_explicit_and_never_sends_credentials(flow_hass):
         writer.close()
 
     async with await asyncio.start_server(reject, "127.0.0.1", 0) as server:
-        manager = hass.config_entries.flow
-        menu = await manager.async_init(DOMAIN, context={"source": "user"})
-        flow_id = menu["flow_id"]
-        await manager.async_configure(flow_id, {"next_step_id": "connect"})
-        result = await manager.async_configure(
-            flow_id,
-            {
-                "host": "127.0.0.1",
-                "port": server.sockets[0].getsockname()[1],
-                "security": "plaintext",
-            },
-        )
+        yield server.sockets[0].getsockname()[1], received
+
+
+async def test_plaintext_is_explicit_and_never_sends_credentials(flow_hass, rejected_plaintext_login):
+    hass, _ = flow_hass
+    port, received = rejected_plaintext_login
+    manager = hass.config_entries.flow
+    menu = await manager.async_init(DOMAIN, context={"source": "user"})
+    flow_id = menu["flow_id"]
+    await manager.async_configure(flow_id, {"next_step_id": "connect"})
+    result = await manager.async_configure(
+        flow_id, {"host": "127.0.0.1", "port": port, "security": "plaintext"}
+    )
     assert result["reason"] == "invalid_auth"
     (packet,) = received
     assert packet[0] == 0x10 and packet[4:8] == b"MQTT"
@@ -331,3 +344,58 @@ async def test_failed_validation_releases_both_clients_without_writes(flow_hass,
             line.startswith(f"Client {prefix}") and "disconnected" in line for line in gx.trace
         ))
     assert not any(path.startswith("W/") for _, path in traffic(gx))
+
+
+async def test_reauth_recovers_after_pairing_window_closes(flow_hass, gx):
+    hass, _ = flow_hass
+    entry = gx_entry(
+        gx, security="pair", pairing_id="vcc1", password="revoked",
+        https_port=int(gx.host.split(":")[1]), https_pin=fingerprint(gx.https_tls),
+    )
+    await hass.config_entries.async_add(entry)
+    await hass.async_block_till_done()
+    manager = hass.config_entries.flow
+    (progress,) = manager.async_progress_by_handler(DOMAIN)
+    flow_id = progress["flow_id"]
+    assert (await manager.async_configure(flow_id, {}))["step_id"] == "pairing"
+    gx.pairing_open = False
+    retry = await manager.async_configure(flow_id, {})
+    assert retry["step_id"] == "pairing"
+    assert retry["errors"] == {"base": "pairing_failed"}
+    assert entry.data["password"] == "revoked"
+    gx.pairing_open = True
+    assert (await manager.async_configure(flow_id, {}))["step_id"] == "review"
+    assert (await manager.async_configure(flow_id, {}))["reason"] == "reauth_successful"
+    await hass.async_block_till_done()
+    assert entry.state.value == "loaded"
+    assert entry.data["pairing_id"] == "vcc1"
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_revoked_anonymous_access_can_upgrade_to_tls(flow_hass, gx, rejected_plaintext_login):
+    hass, _ = flow_hass
+    port, received = rejected_plaintext_login
+    entry = gx_entry(gx, port=port, security="plaintext", username=None, password=None, mqtt_pin=None)
+    await hass.config_entries.async_add(entry)
+    await hass.async_block_till_done()
+    manager = hass.config_entries.flow
+    (progress,) = manager.async_progress_by_handler(DOMAIN)
+    flow_id = progress["flow_id"]
+    form = await manager.async_configure(flow_id, {})
+    assert form["step_id"] == "connect"
+    with pytest.raises(InvalidData):
+        await manager.async_configure(flow_id, {"security": "plaintext"})
+    trust = await manager.async_configure(flow_id, {"security": "password", "port": gx.port})
+    assert trust["step_id"] == "trust"
+    assert (await manager.async_configure(flow_id, {}))["step_id"] == "credentials"
+    review = await manager.async_configure(
+        flow_id, {"username": gx.username, "password": gx.password}
+    )
+    assert review["step_id"] == "review"
+    assert (await manager.async_configure(flow_id, {}))["reason"] == "reauth_successful"
+    await hass.async_block_till_done()
+    assert entry.state.value == "loaded"
+    assert entry.data["security"] == "password"
+    assert entry.data["installation_id"] == "aabbccddeeff"
+    assert len(received) == 1
+    assert await hass.config_entries.async_unload(entry.entry_id)
