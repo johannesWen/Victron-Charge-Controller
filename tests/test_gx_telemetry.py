@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC, datetime
 
 import pytest
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 
 from dev.gx.tests.test_protocol import drop, eventually, traffic, writer_id
@@ -198,3 +199,8 @@ async def test_feedback_distinguishes_configuration_from_transport_loss(gx, cont
     assert attrs["source_type"] == "gx"
     assert attrs["source_configured"] and not attrs["source_available"]
     assert attrs["grid_source_configured"] and not attrs["grid_source_available"]
+    if enabled:
+        await hass.services.async_call("switch", "turn_off", {"entity_id": FEEDBACK}, blocking=True)
+    with pytest.raises(ServiceValidationError, match="GX battery power is unavailable"):
+        await hass.services.async_call("switch", "turn_on", {"entity_id": FEEDBACK}, blocking=True)
+    assert hass.states.is_state(FEEDBACK, "off")

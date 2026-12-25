@@ -647,6 +647,8 @@ def test_unpriced_plan_preserves_restored_quarter_actions(controller):
 
 
 @pytest.mark.parametrize("entry", [price(value=True), {**price(), "price_ct_per_kwh": None, "price_per_kwh": False},
+    {"start_time": START.isoformat(), "price_per_kwh": "invalid"},
+    {"start_time": "9999-12-31T23:00:00-03:00", "price_ct_per_kwh": 1},
     {"start_time": "9999-12-31T23:00:00+00:00", "price_ct_per_kwh": 1}])
 def test_invalid_numeric_or_out_of_range_period_is_ignored(entry):
     assert normalized([entry]) == []

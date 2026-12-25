@@ -140,19 +140,22 @@ async def test_off_waiting_for_resume_preserves_recovery_and_tariff_snapshot(gx,
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
-async def test_corrupt_storage_blocks_control_and_default_overwrite_across_reload(gx, controller_hass):
+@pytest.mark.parametrize("version", [1, 2, None], ids=["invalid-v1", "invalid-v2", "truncated"])
+async def test_corrupt_storage_blocks_control_and_default_overwrite_across_reload(gx, controller_hass, version):
     hass = controller_hass
     entry = configured_entry(hass, gx)
-    plan = Store(hass, 2, f"{STORAGE_KEY_PREFIX}.{entry.entry_id}")
-    await plan.async_save({"charge_hours": []})
-    await hass.async_add_executor_job(Path(plan.path).write_text, '{"discharge_release_entity":')
+    plan = Store(hass, version or 2, f"{STORAGE_KEY_PREFIX}.{entry.entry_id}")
+    malformed = [{"discharge_release_entity": "number.unverified_old_override"}]
+    await plan.async_save(malformed)
+    if version is None:
+        await hass.async_add_executor_job(Path(plan.path).write_text, '{"discharge_release_entity":')
     await hass.config_entries.async_add(entry)
     for _ in range(2):
         with pytest.raises(ServiceValidationError):
             await set_mode(hass, "manual")
         await hass.services.async_call(DOMAIN, "add_fixed_plan", blocking=True)
         assert await hass.config_entries.async_reload(entry.entry_id)
-        assert await plan.async_load() is None
+        assert await plan.async_load() == (malformed if version else None)
     assert not any(path.startswith("W/") for _, path in traffic(gx))
 
 
@@ -360,3 +363,52 @@ async def test_offline_replacement_requires_resolution_of_untransferred_hold(gx,
     assert "migration_hold" not in restored
     assert restored["blocked_charging_hours"] == [1, 23]
     assert writes == []
+
+
+@pytest.mark.parametrize("gx", [{"reports": {**OPTIMIZED, "hub4/3/Overrides/Setpoint": None}}], indirect=True)
+async def test_live_rebinding_waits_for_off_and_leaves_new_ram_untouched(gx, controller_hass, writes):
+    hass = controller_hass
+    entry = configured_entry(hass, gx)
+    await hass.config_entries.async_add(entry)
+    await set_mode(hass, "force_charge")
+    await eventually(lambda: (RAM, 3000) in writes)
+    manager = hass.config_entries.flow
+    form = await manager.async_init(DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id})
+    flow_id = form["flow_id"]
+    assert (await manager.async_configure(flow_id, {}))["step_id"] == "review"
+    blocked = await finish_review(hass, flow_id, {"hub4": "3"}, resolved=True)
+    assert blocked["errors"] == {"base": "replacement_blocked"}
+    assert entry.data["binding"]["hub4"] == "0"
+
+    await set_mode(hass, "off")
+    await eventually(lambda: (RAM, 0) in writes and not entry.runtime_data.control.cleanup)
+    saved = await manager.async_configure(flow_id, {})
+    assert saved["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    assert entry.data["binding"]["hub4"] == "3"
+    assert (await status(hass))["mode"] == "off"
+    assert all(not path.startswith("hub4/3/") for path, _ in writes)
+
+
+@pytest.mark.parametrize("fault", ["control_version", "schedule_version", "legacy_marker", "missing_control"])
+async def test_offline_replacement_requires_readable_scoped_evidence(controller_hass, gx, fault):
+    from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
+
+    hass = controller_hass
+    entry = configured_entry(hass, gx)
+    await hass.config_entries.async_add(entry)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    control = Store(hass, 2 if fault == "control_version" else 1, f"{DOMAIN}.gx_control.{entry.entry_id}")
+    plan = Store(hass, 3 if fault == "schedule_version" else 2, f"{STORAGE_KEY_PREFIX}.{entry.entry_id}")
+    if fault == "missing_control":
+        await control.async_remove()
+    else:
+        await control.async_save({"target": TARGET, "state": {}})
+    marker = {"discharge_release_entity": "number.unverified"} if fault == "legacy_marker" else {}
+    await plan.async_save(marker)
+    replacement = {**entry.data, "installation_id": "112233445566"}
+    assert not await prepare_replacement(hass, entry, replacement, resolved=True)
+    assert "gx_control_epoch" not in replacement
+    assert (await async_get_config_entry_diagnostics(hass, entry))["status"] is None
+    assert await plan.async_load() == marker
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
