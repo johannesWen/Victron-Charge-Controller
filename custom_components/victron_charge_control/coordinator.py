@@ -520,6 +520,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
         self.disable_discharge = False
         self._discharge_release_entity: str | None = None
+        self.migration_hold: dict | None = None
 
         self._plan_store_ready = False
         self._store_load_failed = False
@@ -678,7 +679,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         # post-load save decision sensible (no point writing back an
         # empty default state on every restart).
         self._store: Store = Store(
-            hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}.{entry.entry_id}"
+            hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}.{entry.entry_id}", atomic_writes=True
         )
         self._schedule_loaded_from_store: bool = False
         # ``_suspend_save`` blocks fire-and-forget Store writes for the
@@ -2045,8 +2046,23 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         """Deserialize an hour-of-day list, dropping any out-of-range value."""
         return deserialize_hours(raw)
 
+    @property
+    def schedule_ready(self) -> bool:
+        return self._plan_store_ready and not self._store_load_failed
+
+    @property
+    def legacy_release_entity(self) -> str | None:
+        return self._discharge_release_entity
+
+    async def async_resolve_legacy(self, entity_id: str, *, target: dict | None = None) -> bool:
+        """Commit explicit resolution or a verified, actuator-specific obligation."""
+        if not entity_id or not self.schedule_ready or self._shutdown_requested:
+            return False
+        return await self._async_save_schedule(verify=True, resolve_entity=entity_id, target=target)
+
     async def _async_save_schedule(
         self, *, verify: bool = False, tariff_request: _TariffSaveRequest | None = None,
+        resolve_entity: str | None = None, target: dict | None = None, transferred: bool = False,
     ) -> bool:
         """Persist plan and release obligation together, in write order."""
         async with self._store_lock:
@@ -2068,7 +2084,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             if self._fixed_plan_base_snapshot is not None:
                 payload["fixed_plan_base"] = [serialize_slots(slots) for slots in self._fixed_plan_base_snapshot]
                 payload["fixed_plan_applied"] = serialize_slots(self._fixed_plan_applied_slots)
-            payload["discharge_release_entity"] = self._discharge_release_entity
+            if resolve_entity and self._discharge_release_entity != resolve_entity:
+                return False
+            payload["discharge_release_entity"] = None if resolve_entity else self._discharge_release_entity
+            hold = target if resolve_entity else self.migration_hold
+            if hold is not None and not transferred:
+                payload["migration_hold"] = hold
             recovery = self._soc_recovery_checkpoint
             recovery.write_to(payload)
             verify = verify or self._soc_recovery_dirty
@@ -2087,6 +2108,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             except Exception:  # noqa: BLE001
                 _LOGGER.warning("Failed to persist charge plan to Store", exc_info=True)
                 return False
+            if resolve_entity or transferred:
+                self._discharge_release_entity = payload["discharge_release_entity"]
+                self.migration_hold = payload.get("migration_hold")
             if self._soc_recovery_checkpoint == recovery:
                 self._soc_recovery_dirty = False
             return True
@@ -2168,6 +2192,14 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     async def _async_load_schedule(self) -> bool:
         """Restore the plan and finish any tariff change that required a reload."""
         await self._async_restore_schedule()
+        if self.schedule_ready and not self.legacy_release_entity and not self.config_entry.data.get("migration_pending"):
+            if self.migration_hold is not None and not (
+                await self._gx.adopt_hold(self.migration_hold)
+                and await self._async_save_schedule(verify=True, transferred=True)
+            ):
+                self._store_load_failed = True
+            else:
+                self._control.finish_restore()
         replan = bool(self.config_entry.data.get(CONF_REPLAN_TARIFFS))
         self._prepare_tariff_replan()
         self._controls_ready = True
@@ -2211,7 +2243,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def _apply_stored_plan(self, data: Any) -> None:
         """Install the stored slots before reconciling charging eligibility."""
         release_entity = data.get("discharge_release_entity") if isinstance(data, dict) else None
-        if isinstance(release_entity, str) and release_entity.startswith("number."):
+        if isinstance(data, dict):
+            self.migration_hold = data.get("migration_hold")
+        if isinstance(release_entity, str) and release_entity:
             self._discharge_release_entity = release_entity
 
         applied = apply_loaded_plan(data)

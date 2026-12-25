@@ -16,10 +16,10 @@ def read_meter_delta(
     current_kwh: float | None, last_kwh: float | None,
 ) -> tuple[float | None, float | None]:
     """Return a new baseline and positive delta for either GX or external kWh."""
-    if current_kwh is None or not isfinite(current_kwh):
+    if current_kwh is None or not isfinite(current_kwh) or current_kwh < 0:
         return None, None
 
-    if last_kwh is None or not isfinite(last_kwh):
+    if last_kwh is None or not isfinite(last_kwh) or last_kwh < 0:
         return current_kwh, None
 
     delta_kwh = current_kwh - last_kwh
