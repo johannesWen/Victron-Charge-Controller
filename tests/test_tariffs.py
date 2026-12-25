@@ -176,6 +176,21 @@ async def test_current_price_publishes_market_rate(start_hass, caplog):
         assert "device_class" not in rate.attributes
 
 
+@pytest.mark.parametrize("price", ["invalid", "NaN"])
+async def test_bad_price_keeps_energy_deltas_without_reusing_or_backfilling_rates(start_hass, price):
+    async with start_hass(100, 20, "5") as (hass, coordinator):
+        hass.states.async_set("sensor.epex_spot", price, {"unit_of_measurement": "ct/kWh"})
+        hass.states.async_set("sensor.grid_consumption_kwh", "102", {"unit_of_measurement": "kWh"})
+        hass.states.async_set("sensor.grid_feed_in_kwh", "21", {"unit_of_measurement": "kWh"})
+        await coordinator.async_refresh()
+        assert hass.states.is_state(RATE, "unknown")
+        assert _history(hass) == (0, 0, 2, 1)
+        hass.states.async_set("sensor.epex_spot", "10", {"unit_of_measurement": "ct/kWh"})
+        hass.states.async_set("sensor.grid_consumption_kwh", "103", {"unit_of_measurement": "kWh"})
+        await coordinator.async_refresh()
+        assert _history(hass) == pytest.approx((0.1, 0, 3, 1))
+
+
 async def test_same_market_input_values_import_and_export_independently(start_hass):
     pricing = {"import_price_formula": "(price + 10 + 2) * 1.21"}
     async with start_hass(100, 20, "8", pricing=pricing) as (hass, coordinator):
@@ -340,6 +355,13 @@ async def test_legacy_fixed_input_migrates_before_first_delta(start_hass, restar
         assert entry.options == {"use_solcast_forecast": False, "other": 42}
         assert _history(hass) == pytest.approx((0.10, 0.21, 3, 2))
         assert priced_actions(hass) == ["pv_charge", "charge"]
+        await hass.services.async_call(DOMAIN, "remove_fixed_plan", {"plan": 1}, blocking=True)
+        await coordinator.async_refresh()
+        assert priced_actions(hass) == ["charge", "charge"]
+        await hass.services.async_call(DOMAIN, "clear_schedule", blocking=True)
+        await set_tariff(hass, renamed, hass.states.get(renamed).state)
+        await coordinator.async_refresh()
+        assert priced_actions(hass) == ["idle", "idle"]
         await set_tariff(hass, renamed, "")
         assert "import_price_formula" not in entry.data
 

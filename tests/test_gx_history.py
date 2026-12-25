@@ -140,19 +140,22 @@ async def test_off_waiting_for_resume_preserves_recovery_and_tariff_snapshot(gx,
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
-async def test_corrupt_storage_blocks_control_and_default_overwrite_across_reload(gx, controller_hass):
+@pytest.mark.parametrize("version", [1, 2, None], ids=["invalid-v1", "invalid-v2", "truncated"])
+async def test_corrupt_storage_blocks_control_and_default_overwrite_across_reload(gx, controller_hass, version):
     hass = controller_hass
     entry = configured_entry(hass, gx)
-    plan = Store(hass, 2, f"{STORAGE_KEY_PREFIX}.{entry.entry_id}")
-    await plan.async_save({"charge_hours": []})
-    await hass.async_add_executor_job(Path(plan.path).write_text, '{"discharge_release_entity":')
+    plan = Store(hass, version or 2, f"{STORAGE_KEY_PREFIX}.{entry.entry_id}")
+    malformed = [{"discharge_release_entity": "number.unverified_old_override"}]
+    await plan.async_save(malformed)
+    if version is None:
+        await hass.async_add_executor_job(Path(plan.path).write_text, '{"discharge_release_entity":')
     await hass.config_entries.async_add(entry)
     for _ in range(2):
         with pytest.raises(ServiceValidationError):
             await set_mode(hass, "manual")
         await hass.services.async_call(DOMAIN, "add_fixed_plan", blocking=True)
         assert await hass.config_entries.async_reload(entry.entry_id)
-        assert await plan.async_load() is None
+        assert await plan.async_load() == (malformed if version else None)
     assert not any(path.startswith("W/") for _, path in traffic(gx))
 
 
