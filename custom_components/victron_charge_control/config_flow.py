@@ -108,6 +108,15 @@ def _sensor_errors(hass, values, keys):
     return errors
 
 
+def valid_input_sources(hass, data: dict) -> bool:
+    """Revalidate the wizard's HA inputs when a saved Repair resumes."""
+    return bool(
+        data.get(CONF_EPEX_SPOT_ENTITY)
+        and (data["binding"].get("grid_source") != "external" or data.get(CONF_GRID_POWER_ENTITY))
+        and not _sensor_errors(hass, data, (*PRICE_SENSORS, *EXTERNAL_SENSORS))
+    )
+
+
 def _replan_if_pricing_changed(entry: ConfigEntry, data: dict[str, Any]) -> None:
     """Replan once after the form reload has restored Auto and its fixed plan."""
     if any(entry.data.get(key) != data.get(key) for key in (

@@ -14,7 +14,8 @@ from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.helpers.storage import Store
 from homeassistant.setup import async_setup_component
 
-from custom_components.victron_charge_control.const import DOMAIN
+from custom_components.victron_charge_control.const import DOMAIN, STORAGE_KEY_PREFIX
+from dev.gx.lab import simulator
 from dev.gx.tests.test_protocol import eventually, traffic
 
 from .conftest import MOCK_CONFIG_DATA
@@ -97,7 +98,7 @@ async def test_repair_hands_off_to_entry_wizard_without_closing_issue(controller
     assert not any(path.startswith("W/") for _, path in traffic(gx))
 
 
-async def bind(hass, gx, entry, *, failure=False):
+async def bind(hass, gx, entry, *, failure=False, choices=None):
     manager = repairs_flow_manager(hass)
     form = await manager.async_init(DOMAIN, context={"issue_id": f"gx_migration_{entry.entry_id}"})
     result = await manager.async_configure(form["flow_id"], {})
@@ -105,7 +106,7 @@ async def bind(hass, gx, entry, *, failure=False):
     assert kind == "config_flow"
     review = await connect_gx(hass, gx, flow_id)
     assert review["step_id"] == "review"
-    result = await finish_review(hass, flow_id)
+    result = await finish_review(hass, flow_id, choices)
     assert (result["reason"] == "migration_failed") is failure
     await hass.async_block_till_done()
 
@@ -139,23 +140,42 @@ async def test_migration_finishes_off_and_requires_deliberate_force_confirmation
     await eventually(lambda: entry.runtime_data.control.mode == "force_charge")
 
 
-@pytest.mark.parametrize("gx", [{"reports": {**OPTIMIZED, HOLD: 0}}], indirect=True)
-@pytest.mark.parametrize("owned", [True, False])
-async def test_old_discharge_marker_needs_review_before_any_cleanup(controller_hass, gx, writes, owned):
-    hass = controller_hass
+async def review_old_override(hass, gx, *, choices=None):
+    """Restart mid-migration, then reopen the saved discharge evidence."""
     entry = await upgrade(hass, gx)
-    plan = Store(hass, 2, f"{DOMAIN}_schedule.{entry.entry_id}")
+    plan = Store(hass, 2, f"{STORAGE_KEY_PREFIX}.{entry.entry_id}")
     legacy = "number.not_a_proof_of_ram_ownership"
     await plan.async_save({"discharge_release_entity": legacy})
     assert await hass.config_entries.async_reload(entry.entry_id)
     issue_id = f"gx_migration_{entry.entry_id}"
     repair = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
     assert repair.translation_placeholders["entity"] == legacy
-    await bind(hass, gx, entry)
+    await bind(hass, gx, entry, choices=choices)
     assert entry.data.get("migration_pending")
     assert await hass.config_entries.async_reload(entry.entry_id)
     manager = repairs_flow_manager(hass)
     form = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
+    return entry, plan, legacy, manager, form
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_removed_price_source_reopens_setup_before_resolving_override(controller_hass, gx, writes):
+    hass = controller_hass
+    entry, plan, legacy, manager, form = await review_old_override(hass, gx)
+    hass.states.async_remove("sensor.epex_spot")
+    result = await manager.async_configure(form["flow_id"], {"resolved": True})
+    assert entry.data["migration_pending"]
+    assert (await plan.async_load())["discharge_release_entity"] == legacy
+    assert result["next_flow"][0] == "config_flow"
+    hass.config_entries.flow.async_abort(result["next_flow"][1])
+    assert writes == []
+
+
+@pytest.mark.parametrize("gx", [{"reports": {**OPTIMIZED, HOLD: 0}}], indirect=True)
+@pytest.mark.parametrize("owned", [True, False])
+async def test_old_discharge_marker_needs_review_before_any_cleanup(controller_hass, gx, writes, owned):
+    hass = controller_hass
+    entry, plan, legacy, manager, form = await review_old_override(hass, gx)
     assert form["description_placeholders"]["entity"] == legacy
     assert form["description_placeholders"]["installation"] == "aabbccddeeff"
     assert gx.password not in str(form)
@@ -221,14 +241,7 @@ async def test_resume_auto_preserves_intervals_until_replan(controller_hass, gx,
 @pytest.mark.parametrize("gx", [{"reports": {**OPTIMIZED, HOLD: None}}], indirect=True)
 async def test_null_hold_cannot_authorize_old_release(controller_hass, gx, writes):
     hass = controller_hass
-    entry = await upgrade(hass, gx)
-    plan = Store(hass, 2, f"{DOMAIN}_schedule.{entry.entry_id}")
-    legacy = "number.hub4_max_discharge_power"
-    await plan.async_save({"discharge_release_entity": legacy})
-    assert await hass.config_entries.async_reload(entry.entry_id)
-    await bind(hass, gx, entry)
-    manager = repairs_flow_manager(hass)
-    form = await manager.async_init(DOMAIN, context={"issue_id": f"gx_migration_{entry.entry_id}"})
+    entry, plan, legacy, manager, form = await review_old_override(hass, gx)
     retry = await manager.async_configure(form["flow_id"], {
         "installation": True, "ram": True, "owed": True,
     })
@@ -314,3 +327,17 @@ async def test_failed_mapping_readback_stays_off_through_websocket_and_shutdown(
     await hass.async_block_till_done()
     assert not hass.services.has_service(DOMAIN, "set_gx_mode")
     assert writes == []
+
+
+async def test_missing_recovery_minimum_reopens_setup_before_resolving_override(controller_hass):
+    hass = controller_hass
+    reports = [("settings/0/Settings/CGwacs/BatteryLife/MinimumSocLimit", 15)]
+    async with simulator(reports=OPTIMIZED, sync_reports=reports) as gx:
+        entry, plan, legacy, manager, form = await review_old_override(hass, gx, choices={"recovery": True})
+        reports.clear()
+        result = await manager.async_configure(form["flow_id"], {"resolved": True})
+        assert entry.data["migration_pending"]
+        assert (await plan.async_load())["discharge_release_entity"] == legacy
+        assert result["next_flow"][0] == "config_flow"
+        hass.config_entries.flow.async_abort(result["next_flow"][1])
+        assert not any(path.startswith("W/") for _, path in traffic(gx))

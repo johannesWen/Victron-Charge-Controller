@@ -1,6 +1,7 @@
 """HA config entry checkpoints and Repairs for the local GX upgrade."""
 
 import asyncio
+from typing import Literal
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState, ConfigEntryStore, SAVE_DELAY
 from homeassistant.core import CoreState, HomeAssistant
@@ -120,23 +121,30 @@ async def async_bind_entry(hass: HomeAssistant, entry: ConfigEntry, data: dict, 
     return _finish(hass, entry, coordinator, checkpoint)
 
 
-async def async_review(hass, entry, checkpoint: dict, entity_id: str, *, owned: bool) -> bool:
+async def async_review(
+    hass, entry, checkpoint: dict, entity_id: str, *, owned: bool,
+) -> Literal["setup_required", "verification_failed"] | None:
     """Match the user's evidence to a fresh read before adopting any RAM hold."""
+    from .config_flow import valid_input_sources
+
     coordinator = hass.data[DOMAIN].get(entry.entry_id)
     if not _ready(hass, entry, coordinator) or not await _saved(hass, entry, checkpoint):
-        return False
+        return "verification_failed"
     data = checkpoint["data"]
     try:
         identity, reports = await inspect_gx(data)
     except (IdentityError, UnsupportedFirmware, AuthenticationError, OSError):
-        return False
+        return "verification_failed"
     status = reports.status(data["binding"])
     if (
         not _ready(hass, entry, coordinator) or entry.data.get("pending_gx") != checkpoint
-        or identity.installation_id != data["installation_id"] or status.blockers
-        or owned and status.readings["hold"].value != 0
+        or identity.installation_id != data["installation_id"]
     ):
-        return False
+        return "verification_failed"
+    if status.binding_errors(data["binding"]) or not valid_input_sources(hass, data):
+        return "setup_required"
+    if owned and status.readings["hold"].value != 0:
+        return "verification_failed"
     if not await coordinator.async_resolve_legacy(entity_id, target=control_target(data) if owned else None):
-        return False
-    return _finish(hass, entry, coordinator, checkpoint)
+        return "verification_failed"
+    return None if _finish(hass, entry, coordinator, checkpoint) else "verification_failed"

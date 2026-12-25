@@ -361,14 +361,7 @@ class GXConfigFlow(ConfigFlow):
         if binding is not None:
             if self.source == "reauth":
                 return self.async_update_reload_and_abort(self._entry, data=self._connection_data(selected))
-            if status.blockers:
-                errors["base"] = "gx_missing"
-            if binding["recovery"] and status.readings["minimum_soc"].value is None:
-                errors["recovery"] = "gx_minimum_missing"
-            if binding["grid_source"] == "meter" and binding["meter"] == "none":
-                errors["meter"] = "gx_meter_missing"
-            if binding["grid_source"] == "phases" and binding["phase_count"] == "none":
-                errors["phase_count"] = "gx_phase_missing"
+            errors.update(status.binding_errors(binding))
             if not errors:
                 return await self._reviewed(binding, final=final)
 

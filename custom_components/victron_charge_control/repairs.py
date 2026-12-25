@@ -54,12 +54,15 @@ class MigrationRepair(RepairsFlow):
             checks = [user_input[key] for key in ("installation", "ram", "owed")]
             if not (all(checks) and not user_input["resolved"] or user_input["resolved"] and not any(checks)):
                 errors["base"] = "choose_resolution"
-            elif await async_review(
-                self.hass, self.entry, self.checkpoint, self.entity, owned=all(checks),
-            ):
-                return self.async_create_entry(data={})
             else:
-                errors["base"] = "verification_failed"
+                error = await async_review(
+                    self.hass, self.entry, self.checkpoint, self.entity, owned=all(checks),
+                )
+                if error == "setup_required":
+                    return await self.async_step_connect({})
+                if error is None:
+                    return self.async_create_entry(data={})
+                errors["base"] = error
         data = self.checkpoint["data"]
         return self.async_show_form(
             step_id="review", errors=errors,

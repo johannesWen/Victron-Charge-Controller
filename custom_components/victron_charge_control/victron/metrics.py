@@ -194,6 +194,19 @@ class Status:
     grid_power: Reading
     guards: Guards
 
+    def binding_errors(self, binding: dict) -> dict[str, str]:
+        """Validate a wizard selection or a restored migration checkpoint."""
+        errors = {}
+        if self.blockers:
+            errors["base"] = "gx_missing"
+        if binding["recovery"] and self.readings["minimum_soc"].value is None:
+            errors["recovery"] = "gx_minimum_missing"
+        if binding["grid_source"] == "meter" and binding["meter"] == "none":
+            errors["meter"] = "gx_meter_missing"
+        if binding["grid_source"] == "phases" and binding["phase_count"] == "none":
+            errors["phase_count"] = "gx_phase_missing"
+        return errors
+
 
 def _grid_power(binding: dict, readings: dict[str, Reading]) -> Reading:
     """A phase sum is only as fresh as the oldest contributing power report."""
