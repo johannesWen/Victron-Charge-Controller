@@ -28,6 +28,14 @@ pytestmark = pytest.mark.parametrize("gx", [{
 
 
 @pytest.fixture
+def slot_hour(monkeypatch):
+    """Keep schedule edits in the same hour without stopping the MQTT clock."""
+    now = dt_util.now()
+    monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
+    return now.hour
+
+
+@pytest.fixture
 async def writes(gx):
     """Observe every command including identical refreshes and unexpected targets."""
     records = []
@@ -85,11 +93,12 @@ async def test_force_charge_pauses_at_max_soc_without_releasing_hold(gx, control
     await eventually(lambda: (RAM, 3000) in writes and (HOLD, 0) in writes)
     assert hass.states.is_state(ACTION, "charge")
 
-    before = len(writes)
+    writes.clear()
     await gx.control(soc=95)
-    await eventually(lambda: (RAM, 0) in writes[before:])
+    await eventually(lambda: (RAM, 0) in writes)
     await eventually(lambda: hass.states.is_state(ACTION, "idle"))
-    assert (HOLD, -1) not in writes
+    await wait_for_write(writes, HOLD, 0)
+    assert set(writes) == {(RAM, 0), (HOLD, 0)}
     await select_mode(hass, "off")
     await eventually(lambda: (HOLD, -1) in writes)
 
@@ -100,6 +109,7 @@ async def test_force_discharge_stages_and_cutoff(gx, controller_hass, writes):
     await start(hass, gx, solar_surplus_entity="sensor.surplus")
     await select_mode(hass, "force_discharge")
     await wait_for_write(writes, RAM, -4000)
+    assert (RAM, -3000) not in writes
     await gx.control(soc=10)
     await wait_for_write(writes, RAM, -1000)
     await gx.control(soc=8)
@@ -108,7 +118,7 @@ async def test_force_discharge_stages_and_cutoff(gx, controller_hass, writes):
     assert not any(path == HOLD for path, _ in writes)
 
 
-async def test_manual_permissions_pv_charge_and_consumer(gx, controller_hass, writes):
+async def test_manual_permissions_pv_charge_and_consumer(gx, controller_hass, writes, slot_hour):
     hass = controller_hass
     hass.states.async_set("sensor.surplus", "1000", {"unit_of_measurement": "W"})
     hass.states.async_set("sensor.load", "1500", {"unit_of_measurement": "W"})
@@ -118,7 +128,7 @@ async def test_manual_permissions_pv_charge_and_consumer(gx, controller_hass, wr
 
     async def slot(action):
         await hass.services.async_call(
-            DOMAIN, "set_hour_action", {"hour": dt_util.now().hour, "action": action}, blocking=True,
+            DOMAIN, "set_hour_action", {"hour": slot_hour, "action": action}, blocking=True,
         )
         await eventually(lambda: hass.states.is_state(ACTION, action))
 
@@ -141,16 +151,18 @@ async def test_manual_permissions_pv_charge_and_consumer(gx, controller_hass, wr
     await wait_for_write(writes, RAM, -3500)
 
 
-async def test_off_tracks_meter_deltas_and_fixed_plan_until_auto(gx, controller_hass, writes):
+async def test_off_tracks_meter_deltas_and_fixed_plan_until_auto(gx, controller_hass, writes, slot_hour):
     hass = controller_hass
     await start(hass, gx, import_price_formula="price + 10", export_price_formula="price / 2")
+    baseline = hass.states.get("sensor.victron_charge_control_grid_energy_cost").attributes
+    assert (baseline["last_grid_consumption_kwh"], baseline["last_grid_feed_in_kwh"]) == (100, 20)
     async with connection(gx, "meter-replay") as meter:
         for path, value in ((FORWARD, 101), (REVERSE, 21)):
             meter.publish(f"N/aabbccddeeff/{path}", json.dumps({"value": value}))
         await hass.services.async_call(DOMAIN, "add_fixed_plan", blocking=True)
         await hass.services.async_call(
             DOMAIN, "set_fixed_plan_hour",
-            {"plan": 1, "hour": dt_util.now().hour, "action": "charge"}, blocking=True,
+            {"plan": 1, "hour": slot_hour, "action": "charge"}, blocking=True,
         )
         await hass.services.async_call(
             "select", "select_option",
@@ -185,8 +197,51 @@ async def test_paired_feedback_then_phase_loss_pauses_grid_charge(gx, controller
     await asyncio.sleep(5.1)
     await gx.control(battery=2500, grid=3300)
     await wait_for_write(writes, RAM, 3800)
+    writes.clear()
     await gx.control(phase_loss=True)
     await wait_for_write(writes, RAM, 0)
     await eventually(lambda: hass.states.is_state(ACTION, "idle"))
     assert (HOLD, -1) not in writes
     assert hass.states.is_state(MODE, "force_charge")
+
+
+async def test_export_price_outage_preserves_confirmed_restrictions(gx, controller_hass, writes):
+    hass = controller_hass
+    feed = "settings/0/Settings/CGwacs/MaxFeedInPower"
+    dc_pv = "settings/0/Settings/CGwacs/OvervoltageFeedIn"
+    status = "sensor.victron_charge_control_grid_feed_in_status"
+
+    def export_price(value):
+        hass.states.async_set("sensor.sell", value, {"unit_of_measurement": "ct/kWh"})
+
+    export_price("5")
+    await start(hass, gx, epex_export_entity="sensor.sell")
+    await hass.services.async_call(
+        "number", "set_value",
+        {"entity_id": "number.victron_charge_control_reduced_max_grid_feed_in", "value": 400},
+        blocking=True,
+    )
+    await switch(hass, "grid_feed_in_control", True)
+    await switch(hass, "control_dc_coupled_feed_in", True)
+    await select_mode(hass, "force_discharge")
+    await wait_for_write(writes, feed, 5000)
+    await wait_for_write(writes, dc_pv, 1)
+    await wait_for_write(writes, RAM, -3000)
+
+    export_price("-1")
+    await wait_for_write(writes, feed, 400)
+    await wait_for_write(writes, dc_pv, 0)
+    await wait_for_write(writes, RAM, -400)
+    writes.clear()
+
+    # Import remains priced. The selected export source alone is unavailable.
+    export_price("unavailable")
+    await eventually(lambda: hass.states.is_state(status, "Price unavailable"))
+    await wait_for_write(writes, RAM, -400)
+    assert set(writes) == {(RAM, -400)}
+
+    export_price("5")
+    await wait_for_write(writes, feed, 5000)
+    await wait_for_write(writes, dc_pv, 1)
+    await wait_for_write(writes, RAM, -3000)
+    await eventually(lambda: hass.states.is_state(status, "default"))

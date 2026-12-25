@@ -174,26 +174,40 @@ The [controller replay](../../tests/test_gx_replay.py) uses Home Assistant
 python -m pytest -q tests/test_gx_replay.py
 ```
 
-For the v2.5.0 reference at `dc29262`, I ran the same mode, schedule and
-switch actions in the Home Assistant fixture from `tests/test_tariffs.py`.
-I supplied the readings as simulated entities, refreshed the coordinator
-after each step and recorded the desired action, RAM number service values,
-discharge override and History sensors. The table shows target transitions,
-omitting duplicate writes. The native tests use the HA platforms and
-observe the Hub's MQTT writes on a separate subscriber. No live hardware
-was involved.
+For the v2.5.0 reference at `dc29262`, the Home Assistant fixture from
+`tests/test_tariffs.py` supplied simulated meter and Victron entities.
+After each action we refreshed the coordinator and recorded the desired
+action, RAM number service values, discharge override and History sensors.
+The native replay drove HA selectors, switches and schedule actions and
+recorded Hub writes with a separate subscriber. These are simulated
+commands and observations. No live hardware was involved.
 
-| Input or HA action | v2.5.0 reference |
-| --- | --- |
-| Off, 8 ct/kWh, buy formula `price + 10`, sell formula `price / 2` | Meter changes from 100 to 101 kWh import and 20 to 21 kWh export added €0.18 cost and €0.04 revenue. |
-| Enable Disable Discharge, Force Charge at 65%, reach 95% Max SOC, then Off | Charge at 3,000 W, idle at 0 W with the hold still at 0 W, release to −1 on Off. |
-| Force Discharge with 1,000 W solar surplus, 65% → 10% Min SOC → 8% | −4,000 W, then solar only at −1,000 W, then idle at 0 W. |
-| Manual charge slot, disable and restore charge permission | 3,000 W → 0 W → 3,000 W with hold at 0 W throughout. |
-| Change to PV Charge, then Discharge, enable a 1,500 W Grid Consumer | 0 W and release to −1, then −4,000 W, then −3,500 W after the five-second load update. |
-| Select fixed plan 1 with a charge slot, then Auto | 3,000 W and hold at 0 W. |
-| Force Charge with battery feedback and measured import limiting | 3,000 W, then 3,800 W after settling with 2,500 W battery and 3,300 W grid. Missing grid returned to 0 W with the hold maintained. |
+The table shows RAM watts in order, omitting identical refreshes and Off
+cleanup. The native run started with permanent Idle at 50 W. On activation
+the Hub corrected it to 0 W once in each scenario.
 
-The native grid-loss scenario removes L2 while leaving the other phases
-and the separate meter online. Off additionally requires zero broker
-writes, including on initial setup. The legacy fixture sent a zero RAM
-command during initial setup.
+| Input or HA action | v2.5.0 | Native GX replay |
+| --- | --- | --- |
+| Off, 8 ct/kWh, buy formula `price + 10`, sell formula `price / 2`. Import 100 → 101 kWh, export 20 → 21 kWh | €0.18 cost, €0.04 revenue, 1 kWh each way. Initial RAM 0 W. | Same totals. Zero writes through setup, meter changes and plan edits. |
+| Force Charge at 65% with Disable Discharge, reach 95% Max SOC, then Off | 3,000 → 0. Hold at 0 W until Off released it with −1. | 3,000 → 0. The Hub refreshed the hold at 0 W during the pause and released it with −1 on Off. |
+| Force Discharge with 1,000 W solar surplus, 65% → 10% Min SOC → 8% | −4,000 → −1,000 → 0 | −4,000 → −1,000 → 0 |
+| Manual charge slot, disable and restore charge permission | 3,000 → 0 → 3,000 | 3,000 → 0 → 3,000. Hold stayed at 0 W. |
+| Change to PV Charge, then Discharge, enable a 1,500 W Grid Consumer | 0 → −4,000 → −3,500 | 0 → −4,000 → −3,500. PV Charge released the hold with −1. The load adjustment took five seconds. |
+| Select fixed plan 1 with a charge slot, then Auto | 3,000 with hold at 0 W | 3,000 with hold at 0 W |
+| Force Charge with measured import limiting, then settled battery 2,500 W and grid 3,300 W, then grid loss | 3,000 → 3,800 → 0 | 3,000 → 3,800 → 0. Removing L2 paused charging with the other phases and separate meter still online. |
+
+In one native feedback run the Hub refreshed RAM and the discharge hold
+5.01 seconds after initial dispatch. The 3,800 W correction followed
+0.13 seconds later. The unchanged refresh left the feedback settling
+period intact.
+
+### Effective export price loss
+
+With import still priced at 8 ct/kWh, the separate export price went from
+5 to −1 ct/kWh, then unavailable, then back to 5. In Force Discharge,
+the broker recorded a change from 5,000 W max feed-in, DC PV enabled
+and −3,000 W RAM to 400 W max feed-in, DC PV disabled and −400 W RAM.
+HA showed **Price unavailable** during the outage. The only write during
+that interval was the −400 W RAM refresh. Once the price returned with
+control still active, the Hub restored the 5,000 W limit, enabled DC PV
+and resumed −3,000 W RAM.
