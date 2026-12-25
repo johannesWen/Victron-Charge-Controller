@@ -29,7 +29,7 @@ from custom_components import victron_charge_control
 from custom_components.victron_charge_control.const import CONF_REPLAN_TARIFFS, DOMAIN
 from custom_components.victron_charge_control.sensor import GridEnergyCostSensor
 
-from .conftest import MOCK_CONFIG_DATA_WITH_COST
+from .policy_gx import PolicyGX
 
 BUY = "text.victron_charge_control_buy_price"
 SELL = "text.victron_charge_control_sell_price"
@@ -74,29 +74,32 @@ def start_hass(tmp_path, monkeypatch, unused_tcp_port):
         if sell_back is not None:
             hass.states.async_set("sensor.sell_back", sell_back, {"unit_of_measurement": "EUR/kWh"})
 
-        async def set_number(call):
-            hass.states.async_set(call.data["entity_id"], str(call.data["value"]))
+        monkeypatch.setattr(
+            "custom_components.victron_charge_control.victron.runtime.GXClient",
+            lambda data, on_report, **kw: PolicyGX(hass, data, on_report),
+        )
 
         assert await async_setup_component(hass, "http", {
             "http": {"server_host": "127.0.0.1", "server_port": unused_tcp_port},
         })
-        assert await async_setup_component(hass, "number", {})
-        hass.services.async_register("number", "set_value", set_number)
         entry = None
         try:
-            if pricing is not None:
-                flow = hass.config_entries.flow
-                form = await flow.async_init(DOMAIN, context={"source": "user"})
-                form = await flow.async_configure(form["flow_id"], {"next_step_id": "entities"})
-                result = await flow.async_configure(form["flow_id"], {
-                    **MOCK_CONFIG_DATA_WITH_COST, **pricing,
-                })
-                assert result["type"] == "create_entry"
-                entry = result["result"]
-            elif not hass.config_entries.async_entries(DOMAIN):
+            if not hass.config_entries.async_entries(DOMAIN):
+                data = {
+                    "installation_id": "aabbccddeeff",
+                    "security": "plaintext",
+                    "binding": {
+                        "settings": "0", "hub4": "0",
+                        "recovery": bool((pricing or {}).get("gx_minimum_soc_entity")),
+                    },
+                    "epex_spot_entity": "sensor.epex_spot",
+                    "grid_consumption_entity": "sensor.grid_consumption_kwh",
+                    "grid_feed_in_energy_entity": "sensor.grid_feed_in_kwh",
+                    **(pricing or {}),
+                }
                 entry = ConfigEntry(
                     domain=DOMAIN, title="Victron Charge Control",
-                    data=MOCK_CONFIG_DATA_WITH_COST, options={"use_solcast_forecast": False},
+                    data=data, options={"use_solcast_forecast": False},
                     version=1, minor_version=1, source="user", unique_id=DOMAIN,
                     discovery_keys=MappingProxyType({}), subentries_data=None,
                 )
@@ -271,8 +274,7 @@ async def test_history_tariffs_apply_to_new_deltas_and_survive_restart(start_has
         assert _history(hass) == pytest.approx((0.885, 0.60, 6, 4))
 
 
-@pytest.mark.parametrize("route", ["text", "options", "reconfigure"])
-async def test_tariff_edits_replan_auto_and_publish_rates(start_hass, route):
+async def test_tariff_edits_replan_auto_and_publish_rates(start_hass):
     initial = {"import_price_formula": "price + 20", "export_price_formula": "0"}
     async with start_hass(100, 20, "5", pricing=initial) as (hass, coordinator):
         publish_intervals(hass)
@@ -280,24 +282,8 @@ async def test_tariff_edits_replan_auto_and_publish_rates(start_hass, route):
         await coordinator.async_refresh()
         assert priced_actions(hass) == ["idle", "idle"]
         entry = coordinator.config_entry
-        updated = {"import_price_formula": "price", "export_price_formula": "price + 8"}
-        if route == "text":
-            await set_tariff(hass, BUY, "price")
-            await set_tariff(hass, SELL, "price + 8")
-            form = await hass.config_entries.options.async_init(entry.entry_id)
-            for field in form["data_schema"].schema:
-                if field.schema in updated:
-                    assert field.description["suggested_value"] == updated[field.schema]
-        else:
-            if route == "options":
-                flow = hass.config_entries.options
-                form = await flow.async_init(entry.entry_id)
-            else:
-                flow = hass.config_entries.flow
-                form = await flow.async_init(DOMAIN, context={"source": route, "entry_id": entry.entry_id})
-            result = await flow.async_configure(form["flow_id"], {**entry.data, **updated})
-            assert result["type"] == ("create_entry" if route == "options" else "abort")
-            await hass.async_block_till_done()
+        await set_tariff(hass, BUY, "price")
+        await set_tariff(hass, SELL, "price + 8")
         assert hass.states.get(BUY).state == entry.data["import_price_formula"] == "price"
         assert hass.states.get(SELL).state == entry.data["export_price_formula"] == "price + 8"
         assert CONF_REPLAN_TARIFFS not in entry.data
@@ -361,34 +347,16 @@ async def test_legacy_fixed_input_migrates_before_first_delta(start_hass, restar
 
 
 @pytest.mark.parametrize("already_pending", [False, True])
-async def test_options_save_during_inflight_refresh_prices_next_reading_once(start_hass, monkeypatch, already_pending):
+async def test_tariff_edit_before_new_reading_prices_delta_once(start_hass, already_pending):
     async with start_hass(100, 20, "5") as (hass, coordinator):
         if already_pending:
             await select_mode(hass, "auto")
             await set_tariff(hass, BUY, "10")
             assert coordinator.config_entry.data[CONF_REPLAN_TARIFFS]
-        entered, released = asyncio.Event(), asyncio.Event()
-
-        async def slow_write(**kwargs):
-            entered.set()
-            await released.wait()
-
-        monkeypatch.setattr(coordinator, "_apply_dc_coupled_feed_in", slow_write)
-        running = hass.async_create_task(coordinator.async_refresh())
-        await asyncio.wait_for(entered.wait(), 2)
-        entry = coordinator.config_entry
-        flow = hass.config_entries.options
-        try:
-            form = await flow.async_init(entry.entry_id)
-            result = await flow.async_configure(form["flow_id"], {
-                **MOCK_CONFIG_DATA_WITH_COST, "import_price_formula": "25",
-            })
-            assert result["type"] == "create_entry"
-            hass.states.async_set("sensor.grid_consumption_kwh", "101")
-        finally:
-            released.set()
-        await running
-        await hass.async_block_till_done()
+        await set_tariff(hass, BUY, "25")
+        hass.states.async_set("sensor.grid_consumption_kwh", "101")
+        await coordinator.async_refresh()
+        await coordinator.async_refresh()
         assert _history(hass) == pytest.approx((0.25, 0, 1, 0))
 
 
