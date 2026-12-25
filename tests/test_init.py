@@ -26,6 +26,7 @@ def mock_entry():
     entry = MagicMock()
     entry.entry_id = MOCK_ENTRY_ID
     entry.data = dict(MOCK_CONFIG_DATA)
+    entry.runtime_data.stop = AsyncMock()
     entry.add_update_listener = MagicMock(return_value=MagicMock())
     entry.async_on_unload = MagicMock()
     return entry

@@ -184,6 +184,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await coordinator.async_setup()
     except BaseException:
         hass.data[DOMAIN].pop(entry.entry_id, None)
+        await runtime.stop()
         await coordinator.async_shutdown()
         raise
 
@@ -211,10 +212,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
     if unload_ok:
-        entry.runtime_data.coordinator = None
         coordinator: VictronChargeControlCoordinator = hass.data[DOMAIN].pop(
             entry.entry_id
         )
+        # Stop active refreshes and reconcile overrides before waiting on any
+        # outstanding plan or tariff writes. The HA unload callback is idempotent.
+        await entry.runtime_data.stop()
         await coordinator.async_shutdown()
 
         # Unregister services if no config entries are left (the
