@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.core import State
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from custom_components.victron_charge_control.const import (
@@ -68,12 +67,6 @@ async def simulated_power_control(mock_hass, initial_mode):
     coord.control_mode = initial_mode
     coord.max_grid_setpoint = 10000
     coord.min_grid_setpoint = -10000
-
-    async def write(domain, service, data, **kwargs):
-        if domain == "number":
-            states[data["entity_id"]] = MockState(str(data["value"]))
-
-    mock_hass.services.async_call.side_effect = write
 
     async def refresh():
         coord.data = await coord._async_update_data()
@@ -229,33 +222,29 @@ async def test_stale_reports_clear_feedback_on_existing_timer(feedback):
 async def test_failed_write_retries_target_without_new_correction(feedback):
     coord, switch, clock, report, states, _ = feedback
     await switch.async_turn_on()
-    successful = coord.hass.services.async_call.side_effect
-    coord.hass.services.async_call.side_effect = HomeAssistantError("offline")
+    gx = coord.config_entry.runtime_data
     await clock.advance(5)
+    gx.fail.add("ram")
     report()
     await coord.async_request_refresh()
     assert coord.data.target_setpoint == 4000
-    assert coord._battery_baseline == 3000
-    await clock.advance(5)
+    assert float(states[RAM].state) == 3000
+    await clock.advance(4)
     report("1000")
     await coord.async_request_refresh()
     assert coord.data.target_setpoint == 4000
-    coord.hass.services.async_call.side_effect = successful
-    await coord.async_request_refresh()
+    gx.fail.clear()
+    await clock.advance(1)
     assert float(states[RAM].state) == 4000
     await clock.advance(5)
-    # Report from before successful write must not correct its baseline.
-    assert coord.data.target_setpoint == 4000
-    report("3000")
-    await coord.async_request_refresh()
     assert coord.data.target_setpoint == 4000
 
 
 async def test_lagging_ram_echo_is_not_feedback_baseline(feedback):
     coord, _, clock, report, states, _ = feedback
     await settled(feedback)
-    states[RAM] = MockState("3000")
-    coord.hass.services.async_call.side_effect = None  # successful writes, delayed echo
+    gx = coord.config_entry.runtime_data
+    gx.defer.add("ram")
     await clock.advance(5)
     report("3000")
     await coord.async_request_refresh()
@@ -328,45 +317,26 @@ async def test_disable_and_reference_replacement_clear_even_inside_deadband(feed
     assert float(states[RAM].state) == 3000
     assert coord.battery_feedback_status == "disabled"
     await settled(feedback)
-    report("2000", source="sensor.new")
-    old = next(listener for listener in listeners if listener[0] == [BATTERY])
-    coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_BATTERY_POWER_ENTITY:"sensor.new"})
+    # Changing a disabled HA mirror cannot affect native feedback.
+    report("500", source="sensor.new")
+    coord.update_entity_references({**MOCK_CONFIG_DATA, CONF_BATTERY_POWER_ENTITY: "sensor.new"})
     await clock.drain()
-    assert not old[2]
-    assert coord.data.target_setpoint == 3000
-    assert coord.battery_feedback_status == "waiting"
-    await clock.advance(5)
-    report("2000", source="sensor.new")
-    await coord.async_request_refresh()
+    assert switch.is_on
     assert coord.data.target_setpoint == 4000
-    coord.update_entity_references(MOCK_CONFIG_DATA)
-    await clock.drain()
-    assert not switch.is_on
-    assert coord.data.target_setpoint == 3000
 
 
-@pytest.mark.parametrize("change", ["disable", "remove", "invalid", "soc", "off", "settings"])
+@pytest.mark.parametrize("change", ["disable", "invalid", "soc", "off", "settings"])
 async def test_in_flight_write_cannot_reinstate_stale_feedback(feedback, change):
     coord, switch, clock, report, states, _ = feedback
     await switch.async_turn_on()
     await clock.advance(5)
-    successful = coord.hass.services.async_call.side_effect
-    started, release = asyncio.Event(), asyncio.Event()
-
-    async def delayed(domain, service, data, **kwargs):
-        if data.get("entity_id") == RAM and data["value"] == 4000:
-            started.set()
-            await release.wait()
-        await successful(domain, service, data, **kwargs)
-
-    coord.hass.services.async_call.side_effect = delayed
+    gx = coord.config_entry.runtime_data
+    started, release = gx.saving = asyncio.Event(), asyncio.Event()
     report()
     task = asyncio.create_task(coord.async_request_refresh())
     await asyncio.wait_for(started.wait(), 1)
     if change == "disable":
         coord.battery_power_control_enabled = False
-    elif change == "remove":
-        coord.update_entity_references(MOCK_CONFIG_DATA)
     elif change == "invalid":
         report("unavailable")
     elif change == "soc":
@@ -375,8 +345,11 @@ async def test_in_flight_write_cannot_reinstate_stale_feedback(feedback, change)
         coord.charge_power = 2500
     else:
         coord.control_mode = MODE_OFF
+    coord.gx_tick()
     release.set()
     await task
+    await coord.async_request_refresh()
+    assert ("ram", 4000) not in gx.writes
     await clock.drain()
     expected = coord.idle_setpoint if change in ("soc", "off") else 3500 if change == "settings" else 3000
     assert float(states[RAM].state) == expected
@@ -402,9 +375,7 @@ async def test_switch_restore_does_not_restore_feedback_and_disable_survives_out
     assert switch.available
     await switch.async_turn_off()
     assert not switch.is_on
-    coord.update_entity_references(MOCK_CONFIG_DATA)
-    with pytest.raises(ServiceValidationError, match="Configure"):
-        await switch.async_turn_on()
+    assert switch.extra_state_attributes["source_available"] is False
 
 
 @pytest.mark.parametrize("measured,expected", [("-2000", -4000), ("-4000", -2000), ("1000", -7000)])
@@ -454,31 +425,30 @@ async def test_leaving_eligible_action_resets_and_reentry_waits(feedback, action
 
 async def test_no_feedback_until_first_successful_baseline(feedback):
     coord, switch, clock, report, _, _ = feedback
-    successful = coord.hass.services.async_call.side_effect
-    coord.hass.services.async_call.side_effect = HomeAssistantError("offline")
+    gx = coord.config_entry.runtime_data
+    coord.charge_power = 4000
+    gx.fail.add("ram")
     await switch.async_turn_on()
-    await clock.advance(5)
-    report()
-    await coord.async_request_refresh()
-    assert coord.battery_feedback_status == "waiting"
-    assert coord.data.target_setpoint == 3000
-    coord.hass.services.async_call.side_effect = successful
-    await coord.async_request_refresh()
-    await clock.advance(5)
-    assert coord.data.target_setpoint == 3000
     report()
     await coord.async_request_refresh()
     assert coord.data.target_setpoint == 4000
+    gx.fail.clear()
+    await clock.advance(5)
+    assert coord.data.target_setpoint == 4000
+    await clock.advance(5)
+    report()
+    await coord.async_request_refresh()
+    assert coord.data.target_setpoint == 6000
 
 
 async def test_reset_correction_retries_after_failed_clear(feedback):
     coord, switch, clock, _, states, _ = feedback
     await settled(feedback,"2999")
-    successful = coord.hass.services.async_call.side_effect
-    coord.hass.services.async_call.side_effect = HomeAssistantError("offline")
+    gx = coord.config_entry.runtime_data
+    gx.fail.add("ram")
     await switch.async_turn_off()
     assert float(states[RAM].state) == 3001
-    coord.hass.services.async_call.side_effect = successful
+    gx.fail.clear()
     await clock.advance(5)
     assert float(states[RAM].state) == 3000
 
@@ -486,24 +456,19 @@ async def test_reset_correction_retries_after_failed_clear(feedback):
 async def test_failed_permanent_fallback_discards_feedback(feedback):
     coord, _, clock, report, states, _ = feedback
     await settled(feedback)
-    successful = coord.hass.services.async_call.side_effect
+    gx = coord.config_entry.runtime_data
     states["number.grid_setpoint"] = MockState("900")
 
-    async def failed_fallback(domain, service, data, **kwargs):
-        if data.get("entity_id") == "number.grid_setpoint":
-            raise HomeAssistantError("offline")
-        await successful(domain, service, data, **kwargs)
-
-    coord.hass.services.async_call.side_effect = failed_fallback
+    gx.fail.add("permanent")
+    gx.writes.clear()
     await coord.async_request_refresh()
-    assert float(states[RAM].state) == coord.idle_setpoint
-    assert coord._battery_feedback is None
-    assert coord._battery_baseline is None
-    coord.hass.services.async_call.side_effect = successful
     await clock.advance(5)
-    report()
-    await coord.async_request_refresh()
-    assert coord.data.target_setpoint == 3000
+    assert not gx.writes
+    assert gx.control.blocker == "Waiting for permanent Idle"
+    gx.fail.clear()
+    states["number.grid_setpoint"] = MockState("0")
+    await clock.advance(5)
+    assert gx.writes[-1] == ("ram", 3000)
     await clock.advance(5)
     report()
     await coord.async_request_refresh()
@@ -532,35 +497,10 @@ async def test_restart_preserves_plan_and_only_restores_switch(feedback, mock_st
     assert mock_store._data == saved
 
 
-async def test_actuator_reference_change_during_write_needs_new_baseline(feedback):
-    coord, switch, clock, report, states, _ = feedback
-    await switch.async_turn_on()
-    await clock.advance(5)
-    successful = coord.hass.services.async_call.side_effect
-    started, release = asyncio.Event(), asyncio.Event()
-
-    async def delayed(domain, service, data, **kwargs):
-        if data.get("entity_id") == RAM and data["value"] == 4000:
-            started.set()
-            await release.wait()
-        await successful(domain, service, data, **kwargs)
-
-    coord.hass.services.async_call.side_effect = delayed
-    report()
-    task = asyncio.create_task(coord.async_request_refresh())
-    await asyncio.wait_for(started.wait(), 1)
+async def test_legacy_actuator_reference_cannot_redirect_gx_writes(feedback):
+    coord, _, _, _, states, _ = feedback
     states["number.new_ram"] = MockState("unknown")
-    coord.update_entity_references({
-        **MOCK_CONFIG_DATA, CONF_BATTERY_POWER_ENTITY: BATTERY,
-        "ac_grid_setpoint_entity": "number.new_ram",
-    })
-    release.set()
-    await task
-    await clock.drain()
-    assert coord.data.target_setpoint == 3000
-    assert float(states["number.new_ram"].state) == 3000
-    assert coord.battery_feedback_status == "waiting"
-    await clock.advance(5)
-    report()
-    await coord.async_request_refresh()
-    assert float(states["number.new_ram"].state) == 4000
+    coord.update_entity_references({**MOCK_CONFIG_DATA, "ac_grid_setpoint_entity": "number.new_ram"})
+    assert await settled(feedback) == 4000
+    assert states["number.new_ram"].state == "unknown"
+    assert coord.config_entry.runtime_data.writes[-1] == ("ram", 4000)

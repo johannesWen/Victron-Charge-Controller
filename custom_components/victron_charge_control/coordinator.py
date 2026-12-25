@@ -562,7 +562,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._battery_last_report: datetime | None = None
         self._grid_last_report: datetime | None = None
         self._battery_next_sample: datetime | None = None
-        self._battery_target: float | None = None
 
         self._battery_clear_pending = False
         self._battery_unsub: Any = None
@@ -1088,7 +1087,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._battery_last_report = None
         self._grid_last_report = None
         self._battery_next_sample = None
-        self._battery_target = None
 
     def _sample_battery_feedback(self, action: str) -> None:
         eligible = self.battery_power_control_enabled and self.control_mode != MODE_OFF and (
@@ -1096,7 +1094,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             or (action == ACTION_DISCHARGE and not self._discharge_solar_only)
         )
         context = action if eligible else None
-        if context != self._battery_action:
+        if context != self._battery_action or self._control.waiting_for_idle:
             self._reset_battery_feedback()
             self._battery_action = context
         if not eligible:
@@ -1135,7 +1133,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 self._fall_back_battery_feedback()
                 return
         if (
-            self._battery_target not in (None, self._battery_baseline)
+            self._ram_write_uncertain
             or not new_reports or earliest < settled_at
             or (self._battery_next_sample is not None and now < self._battery_next_sample)
         ):
@@ -1167,7 +1165,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._battery_clear_pending |= self._battery_feedback is not None
 
             self._battery_feedback = None
-            self._battery_target = None
         else:
             action = self._battery_action
             self._reset_battery_feedback()
@@ -2875,7 +2872,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     def _ram_sent(self, previous: float | None, target: int, sent_at: float) -> None:
         """Only use actual bounded sends as the reference for measured feedback."""
-        action = self._ram_action
+        action = ACTION_IDLE if self._control.mode == MODE_OFF else self._ram_action
         now = self._report_time(sent_at)
         if previous is None:
             previous = self._last_applied_setpoint

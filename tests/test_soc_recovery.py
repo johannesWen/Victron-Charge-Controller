@@ -1346,9 +1346,8 @@ async def test_live_recovery_confirms_release_observed_between_control_ticks(sta
             assert float(hass.states.get(RAM).state) == 0
 
         # Both samples arrive while the control tick is correcting the permanent setpoint.
-        ram_writes = []
-
         client = coord.config_entry.runtime_data._client
+        client.writes.clear()
         client.defer.add("permanent")
         hass.states.async_set(PERMANENT, "25")
         await coord.async_refresh()
@@ -1576,6 +1575,7 @@ async def test_meter_pauses_recovery_without_losing_live_target_or_charge_permis
         extra_states={
             GX: ("20", {"unit_of_measurement": "%"}),
             grid: ("6000", {"unit_of_measurement": "W", "device_class": "power"}),
+            RAM: (str(idle), {}), PERMANENT: (str(idle), {}),
         },
     ) as (hass, coord):
         await number(coord, "idle_setpoint").async_set_native_value(idle)
@@ -1689,6 +1689,19 @@ async def test_recovery_uses_a_settled_pair_within_twelve_seconds(
     power = {"unit_of_measurement": "W", "device_class": "power"}
     now = dt_util.utcnow()
     monkeypatch.setattr(dt_util, "utcnow", lambda: now)
+    from .policy_gx import PolicyGX
+    from custom_components.victron_charge_control.victron.control import Control
+
+    # The GX and HA meter use different time bases on a shared deterministic clock.
+    origin = now
+    from itertools import count
+    sequence = count()
+
+    def clock():
+        return (now - origin).total_seconds() + next(sequence) * 1e-12
+    monkeypatch.setattr(PolicyGX, "clock", lambda self: clock() + self.now)
+    monkeypatch.setattr("custom_components.victron_charge_control.victron.runtime.Control",
+                        lambda *args, **kw: Control(*args, clock=clock, **kw))
     monkeypatch.setattr("homeassistant.core.time", Mock(wraps=time, time=lambda: now.timestamp()))
     async with start_hass(
         0, 0, "5", pricing={"gx_minimum_soc_entity": GX, "grid_power_entity": grid, "battery_power_entity": battery},
@@ -1708,6 +1721,9 @@ async def test_recovery_uses_a_settled_pair_within_twelve_seconds(
             readings.reverse()
         for delay, (entity, value) in zip((5, separation), readings, strict=True):
             now += timedelta(seconds=delay)
+            client = coord.config_entry.runtime_data._client
+            for role, name in (("ram", RAM), ("permanent", PERMANENT), ("soc", SOC), ("feed_in", "number.max_grid_feed_in")):
+                client._record(role, hass.states.get(name))
             hass.states.async_set(entity, value, power)
             await coord.async_refresh()
         assert hass.states.get(feedback).attributes["feedback_status"] == status
