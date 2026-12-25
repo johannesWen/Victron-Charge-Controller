@@ -23,6 +23,7 @@ from ..const import (
     CONF_SAFETY_STARTUP_GRACE_SECONDS, DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
     CONF_EPEX_SPOT_ENTITY, CONTROL_MODES, DOMAIN, MODE_OFF, RAM_REFRESH_SECONDS,
 )
+from . import is_gx_entry
 from .client import GXClient
 from .control import Control
 from .metrics import ROLES, RUNTIME_GUARD_PATHS, Reading, valid_instance
@@ -40,7 +41,7 @@ def _control_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
     return Store(hass, 1, key, atomic_writes=True)
 
 
-def _control_target(data) -> dict:
+def control_target(data) -> dict:
     binding = data.get("binding", {})
     return {
         "installation_id": data.get("installation_id"),
@@ -52,8 +53,8 @@ def _control_target(data) -> dict:
 async def prepare_replacement(hass: HomeAssistant, entry: ConfigEntry, new_data: dict, *, resolved: bool) -> bool:
     """Check the original GX even if unavailable. Keep its file intact on interruption."""
     original = entry.data
-    target = _control_target(original)
-    if target == _control_target(new_data):
+    target = control_target(original)
+    if target == control_target(new_data):
         return True
     coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     if coordinator:
@@ -101,15 +102,17 @@ class GXRuntime:
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.hass = hass
         self.entry = entry
+        self.migration_pending = not is_gx_entry(entry) or bool(entry.data.get("migration_pending"))
         self._client = GXClient(
             entry.data, on_report=self._report, on_auth_failed=lambda: entry.async_start_reauth(hass)
         )
         self._store = _control_store(hass, entry)
         binding = entry.data.get("binding", {})
-        self._target = _control_target(entry.data)
+        self._target = control_target(entry.data)
         source = entry.data.get(CONF_EPEX_SPOT_ENTITY)
         self.configured = (
-            isinstance(source, str) and source.startswith("sensor.") and valid_entity_id(source)
+            not self.migration_pending
+            and isinstance(source, str) and source.startswith("sensor.") and valid_entity_id(source)
             and all(valid_instance(binding.get(key)) for key in ("settings", "hub4"))
         )
         self.coordinator: VictronChargeControlCoordinator | None = None
@@ -182,6 +185,12 @@ class GXRuntime:
     async def start(self) -> None:
         hass = self.hass
         self.entry.async_on_unload(self.stop)
+        if self.migration_pending:
+            # Offline restoration has neither a live transport nor any authority
+            # to load, persist or discharge GX cleanup obligations.
+            self.control = Control(self._client, {}, self._save, self._notify, configured=False)
+            self._register_services()
+            return
         state = await self._load()
         try:
             await self._client.start()
@@ -204,6 +213,10 @@ class GXRuntime:
             self._notify()
         self._cancel_timer = async_track_time_interval(hass, self._tick, timedelta(milliseconds=100))
         self.entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self.stop))
+        self._register_services()
+
+    def _register_services(self) -> None:
+        hass = self.hass
         async_register_admin_service(
             hass, DOMAIN, "set_gx_mode", self._set_mode,
             vol.Schema({vol.Required("mode"): vol.In(CONTROL_MODES)}),
@@ -290,6 +303,8 @@ class GXRuntime:
         control = self.control
         return {
             "mode": control.mode,
+            "migration_pending": self.migration_pending,
+            "resume_mode": self.entry.data.get("previous_mode"),
             "latched": control.latched,
             "conflict": control.conflict,
             "reason": control.reason,
@@ -306,9 +321,10 @@ class GXRuntime:
         self._stopping = True
         self.coordinator = None
         try:
-            if self._cancel_timer:
+            if self._cancel_timer or self.migration_pending:
                 self.hass.services.async_remove(DOMAIN, "set_gx_mode")
                 self.hass.services.async_remove(DOMAIN, "gx_control_status")
+            if self._cancel_timer:
                 self._cancel_timer()
                 if self._ready:
                     await self.control.shutdown()
