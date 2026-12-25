@@ -303,7 +303,7 @@ class Control:
                 self.commands.block("ram", self._idle, self.blocker)
             return
         limit = self._setting(status, "feed_in", self._targets.feed_in)
-        if self._targets.dc_pv is not None:
+        if self._targets.dc_pv is not None and (not self._targets.dc_pv or limit is not None):
             self._setting(status, "dc_pv", int(self._targets.dc_pv))
         self._discharge(status, self._targets.hold)
         target = self._targets.ram

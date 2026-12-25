@@ -559,3 +559,19 @@ async def test_waiting_for_new_idle_confirmation_preserves_takeover_detection():
     await control.flush()
     assert control.conflict and control.latched
     assert gx.writes == [("ram", 1000), ("permanent", 0)]
+
+
+@pytest.mark.parametrize("enable", [False, True])
+async def test_dc_pv_enable_waits_for_confirmed_feed_in_but_disable_is_immediate(enable):
+    gx = GX()
+    gx.sample(dc_pv=int(not enable))
+    control = gx.control()
+    control.select("manual", Targets(feed_in=400, dc_pv=enable))
+    await control.flush()
+    assert ("feed_in", 400) in gx.writes
+    assert [w for w in gx.writes if w[0] == "dc_pv"] == ([] if enable else [("dc_pv", 0)])
+    gx.now = 1
+    gx.sample(feed_in=400, ram=0)
+    control.tick()
+    await control.flush()
+    assert gx.writes.count(("dc_pv", int(enable))) == 1
