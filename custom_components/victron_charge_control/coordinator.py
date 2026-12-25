@@ -2768,6 +2768,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         """Handle both the HA mode selector and the administrator action."""
         if not self._controls_ready or self._shutdown_requested and mode != MODE_OFF:
             raise ServiceValidationError("Controller not ready")
+        if mode != MODE_OFF and self._store_load_failed:
+            raise ServiceValidationError("Charge plan unavailable")
         if mode != MODE_OFF and (
             self._control.latched or self._control.cleanup
             or self._discharge_release_entity
