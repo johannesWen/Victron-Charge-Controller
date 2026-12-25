@@ -32,6 +32,7 @@ METERS = {"grid_consumption_entity": "sensor.import_kwh", "grid_feed_in_energy_e
 PRICES = {"epex_spot_entity": "sensor.epex_spot"}
 IMPORT = f"sensor.{DOMAIN}_grid_energy_import"
 V2 = {"seed", "select_off", "backup", "rollback"}
+RELEASE_VERSION = "3.0.0"
 
 
 def meters(hass, imported, exported):
@@ -215,7 +216,7 @@ async def verify_build(hass, entry):
     report = await async_get_config_entry_diagnostics(hass, entry)
     build = report["build"]
     expected = json.loads(await hass.async_add_executor_job((COMPONENT / "build.json").read_bytes))
-    assert build["version"] == "3.0.0"
+    assert build["version"] == RELEASE_VERSION
     assert (build["tag"], build["commit"]) == (expected["tag"], expected["commit"]), build
     name = "victron-charge-controller-card.js"
     card = await hass.async_add_executor_job((COMPONENT / "static" / name).read_bytes)
@@ -255,7 +256,7 @@ async def boot(step):
 
     config = Path.cwd()
     manifest = json.loads((COMPONENT / "manifest.json").read_text())
-    assert manifest["version"] == ("2.5.0" if step in V2 else "3.0.0")
+    assert manifest["version"] == ("2.5.0" if step in V2 else RELEASE_VERSION)
     hass = HomeAssistant(str(config))
     hass.config.skip_pip = True
     # Capture registered URLs on headless HA and avoid duplicate routes on stock v2.
@@ -322,7 +323,7 @@ async def launch(config, step, gx=None):
 
 def release_archives(root, args):
     """Prepare local ZIPs or verify a private copy of the exact download before any boot."""
-    tags = (args.tag,) if args.archive else ("v3.0.0-rc.0", "v3.0.0")
+    tags = (args.tag,) if args.archive else (f"v{RELEASE_VERSION}-rc.0", f"v{RELEASE_VERSION}")
     archives = {}
     for tag in tags:
         archive = root / f"{tag}.zip"
@@ -396,6 +397,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if (args.archive is None) != (args.tag is None):
         parser.error("--archive and --tag must be supplied together")
-    if args.tag is not None and not re.fullmatch(r"v3\.0\.0(?:-rc\.[0-9]+)?", args.tag):
-        parser.error("Expected v3.0.0 or a v3.0.0-rc.N tag")
+    if args.tag is not None and not re.fullmatch(rf"v{re.escape(RELEASE_VERSION)}(?:-rc\.[0-9]+)?", args.tag):
+        parser.error(f"Expected v{RELEASE_VERSION} or a v{RELEASE_VERSION}-rc.N tag")
     asyncio.run(main(args))

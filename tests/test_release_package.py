@@ -268,12 +268,17 @@ def test_untracked_license_cannot_substitute_checkout_files(tmp_path: Path) -> N
         package_module.package_release(tmp_path, tmp_path / "release.zip", "v2.0.2")
 
 
-def test_verify_download_checks_exact_tag_and_commit_without_replacing_zip(tmp_path: Path) -> None:
-    """A different candidate or a new commit with identical files must fail."""
+def _package_candidate(tmp_path: Path) -> Path:
     _create_integration(tmp_path, version="3.0.0")
     _commit_checkout(tmp_path)
     archive = tmp_path / "download.zip"
     package_module.package_release(tmp_path, archive, "v3.0.0-rc.0")
+    return archive
+
+
+def test_verify_download_checks_exact_tag_and_commit_without_replacing_zip(tmp_path: Path) -> None:
+    """A different candidate or a new commit with identical files must fail."""
+    archive = _package_candidate(tmp_path)
     with ZipFile(archive, "a") as download:
         download.comment = b"original download"
     original = archive.read_bytes()
@@ -297,10 +302,7 @@ def test_verify_download_checks_exact_tag_and_commit_without_replacing_zip(tmp_p
 
 def test_rehearsal_rejects_another_candidate_before_install(tmp_path: Path) -> None:
     """The upgrade rehearsal verifies the supplied ZIP against the release checkout."""
-    _create_integration(tmp_path, version="3.0.0")
-    _commit_checkout(tmp_path)
-    archive = tmp_path / "download.zip"
-    package_module.package_release(tmp_path, archive, "v3.0.0-rc.0")
+    archive = _package_candidate(tmp_path)
     original = archive.read_bytes()
     result = subprocess.run(
         [sys.executable, "-m", "dev.gx.rehearse_upgrade", "--repository-root", tmp_path,
