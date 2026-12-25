@@ -311,3 +311,48 @@ async def test_offline_reload_retains_target_matched_watchdog_and_cleanup(instal
     })
     replaced = await async_get_config_entry_diagnostics(hass, installation)
     assert not replaced["status"] or not replaced["status"]["last_watchdog"]
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_failed_ram_command_survives_cleanup_and_reload(installation, controller_hass, gx):
+    from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
+
+    hass = controller_hass
+    await set_mode(hass, "manual")
+    await eventually(lambda: websocket_status(hass)["result"]["observed"]["ram"] == 0)
+    await gx.control(write_mode="reject")
+    await set_mode(hass, "force_charge")
+    async with asyncio.timeout(12):
+        while not (await status(hass))["latched"]:
+            await asyncio.sleep(0.1)
+    stopped = await status(hass)
+    assert stopped["commands"]["ram"]["value"] == 0
+    event = stopped["last_watchdog"]
+    failed = event["command"]
+    assert failed["role"] == "ram"
+    assert failed["state"] == "mismatch"
+    assert failed["requested"] == failed["value"] == 3000
+    assert failed["observation"]["value"] == 0
+    assert failed["observation"]["state"] == "valid"
+    assert 0 <= failed["observation"]["age"] < 3
+    assert websocket_status(hass)["result"]["last_watchdog"] == event
+    await gx.control(write_mode="normal")
+    assert await hass.config_entries.async_reload(installation.entry_id)
+    report = await async_get_config_entry_diagnostics(hass, installation)
+    assert report["status"]["last_watchdog"] == event
+    assert_redacted(report, installation)
+
+    # A hand-edited history must never turn into raw diagnostic output.
+    from homeassistant.helpers.storage import Store
+    from custom_components.victron_charge_control.const import DOMAIN
+
+    assert await hass.config_entries.async_unload(installation.entry_id)
+    store = Store(hass, 1, f"{DOMAIN}.gx_control.{installation.entry_id}")
+    record = await store.async_load()
+    record["state"]["last_watchdog"]["command"]["observation"]["value"] = "sensor.private_tariff_27b"
+    await store.async_save(record)
+    assert await hass.config_entries.async_setup(installation.entry_id)
+    sanitized = websocket_status(hass)["result"]
+    assert sanitized["last_watchdog"]["reason"] == event["reason"]
+    assert "command" not in sanitized["last_watchdog"]
+    assert_redacted(sanitized, installation)

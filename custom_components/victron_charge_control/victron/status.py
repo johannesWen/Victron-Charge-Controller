@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import TYPE_CHECKING
 
 from homeassistant.util import dt as dt_util
@@ -47,7 +48,7 @@ def gx_status(runtime: GXRuntime, *, admin: bool = False) -> dict:
         "stop_id": control.stop_id if admin and control.latched else None,
         "conflict": control.conflict,
         "reason": control.reason,
-        "last_watchdog": control.last_watchdog.copy() if control.last_watchdog else None,
+        "last_watchdog": deepcopy(control.last_watchdog),
         "previous_mode": control.previous_mode,
         "cleanup": list(control.cleanup),
         "blocker": "Complete GX setup in Repairs" if runtime.migration_pending else control.blocker,
@@ -59,21 +60,7 @@ def gx_status(runtime: GXRuntime, *, admin: bool = False) -> dict:
             "min_grid_setpoint": coordinator.min_grid_setpoint,
             "max_grid_setpoint": coordinator.max_grid_setpoint,
         } if coordinator else {},
-        "commands": {
-            key: {
-                "requested": cmd.requested,
-                "value": cmd.value,
-                "state": cmd.state,
-                "reason": cmd.reason,
-                "reads": cmd.reads,
-                "observation": {
-                    "value": cmd.observation.value,
-                    "state": cmd.observation.state,
-                    "age": now - cmd.observation.received_at,
-                } if cmd.observation else None,
-            }
-            for key, cmd in control.commands.latest.items()
-        },
+        "commands": {key: cmd.evidence(now) for key, cmd in control.commands.latest.items()},
         "observed": {
             key: readings[key].value
             for key in ("permanent", "ram", "feed_in", "hold", "dc_pv", "minimum_soc", "active_limit")

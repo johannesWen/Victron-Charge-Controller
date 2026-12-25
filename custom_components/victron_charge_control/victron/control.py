@@ -14,7 +14,7 @@ from ..const import (
     MODE_OFF, RAM_REFRESH_SECONDS,
 )
 from .client import GXClient
-from .commands import Commands
+from .commands import Command, Commands
 from .metrics import ROLES, Reading, Status
 
 
@@ -31,9 +31,10 @@ class Targets:
 
 
 _STORAGE_ERROR = "Uncertain GX control storage"
+_RAM_FAILURE = "Two consecutive RAM verification failures"
 _STOP_REASONS = {
     _STORAGE_ERROR, "GX connection lost", "GX disconnected", "Incomplete GX configuration",
-    "Two consecutive RAM verification failures", "Unexpected RAM setpoint confirmed by reread",
+    _RAM_FAILURE, "Unexpected RAM setpoint confirmed by reread",
     "RAM setpoint ownership uncertain", "External control", "Unknown Hub4 mode",
     "Keep batteries charged", "Unknown BatteryLife state", "Dynamic ESS enabled",
     "Unknown Dynamic ESS mode",
@@ -54,6 +55,32 @@ def _stop_reason(reason: str) -> str:
     return "Unknown GX safety stop"
 
 
+def _valid_ram_failure(command) -> bool:
+    """Never re-publish arbitrary fields from stored command or observation data."""
+    def number(value) -> bool:
+        return type(value) in (float, int) and -math.inf < value < math.inf
+
+    if not (
+        isinstance(command, dict)
+        and command.keys() == {"role", "state", "requested", "value", "reads", "reason", "observation"}
+        and command["role"] == "ram" and command["state"] in ("failed", "timeout", "mismatch")
+        and command["reason"] in (
+            None, "Lost GX session", "Lost GX session or target", "GX read failed", "GX write failed",
+        )
+        and number(command["requested"])
+        and (command["value"] is None or type(command["value"]) is int)
+        and type(command["reads"]) is int and 0 <= command["reads"] <= 2
+    ):
+        return False
+    seen = command["observation"]
+    return seen is None or (
+        isinstance(seen, dict) and seen.keys() == {"value", "state", "age"}
+        and (seen["value"] is None or number(seen["value"]))
+        and seen["state"] in ("valid", "inactive", "malformed", "removed", "invalid", "stale")
+        and number(seen["age"]) and seen["age"] >= 0
+    )
+
+
 def _watchdog_event(event) -> dict | None:
     """Keep only recognized fields and canonical UTC times in published history."""
     if (
@@ -67,7 +94,10 @@ def _watchdog_event(event) -> dict | None:
             timestamp = datetime.fromisoformat(timestamp).astimezone(UTC).isoformat()
         except (ValueError, TypeError, OverflowError):
             timestamp = None
-    return dict(reason=_stop_reason(event["reason"]), previous_mode=event["previous_mode"], timestamp=timestamp)
+    restored = dict(reason=_stop_reason(event["reason"]), previous_mode=event["previous_mode"], timestamp=timestamp)
+    if restored["reason"] == _RAM_FAILURE and _valid_ram_failure(event.get("command")):
+        restored["command"] = event["command"]
+    return restored
 
 
 def _cap_export(target: int | float, limit: int | float | None) -> int | float:
@@ -306,7 +336,7 @@ class Control:
         while self._saving:
             await asyncio.shield(self._saving)
 
-    def _stop(self, reason: str | None = None) -> None:
+    def _stop(self, reason: str | None = None, *, failure: Command | None = None) -> None:
         # A safety event can interrupt the store before publication.
         if self._saved is not None:
             self._hold = self._issued_hold
@@ -321,6 +351,8 @@ class Control:
             self.last_watchdog = dict(
                 reason=reason, previous_mode=self.mode, timestamp=datetime.now(UTC).isoformat(),
             )
+            if failure:
+                self.last_watchdog["command"] = {"role": failure.role, **failure.evidence(self._clock())}
         self.mode = MODE_OFF
 
     def _verified_setting(self, role: str, reading: Reading) -> bool:
@@ -380,7 +412,7 @@ class Control:
             self._last_failure = ram.sequence
             self._failed_ram += 1
             if self._failed_ram >= 2:
-                self._stop("Two consecutive RAM verification failures")
+                self._stop(_RAM_FAILURE, failure=ram)
 
     def _ownership(self, status: Status) -> bool:
         """A single out-of-order report suspends dispatch until a fresh read."""
