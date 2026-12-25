@@ -151,7 +151,7 @@ class PolicyGX(GX):
         for role, name in self.sources.items():
             if state := self.hass.states.get(name):
                 reading = self._record(role, state)
-                if self.startup_peak is not None:
+                if self.startup_peak is not None or role == "battery_power":
                     self.on_report(ROLES[role].path.format("0"), reading)
 
         @callback

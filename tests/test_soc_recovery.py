@@ -1720,6 +1720,8 @@ async def test_recovery_uses_a_settled_pair_within_twelve_seconds(
         extra_states={GX: ("20", {"unit_of_measurement": "%"}), grid: ("2000", power), battery: ("0", power)},
     ) as (hass, coord):
         await number(coord, "max_grid_setpoint").async_set_native_value(5000)
+        assert hass.states.is_state(feedback, "off")
+        assert hass.states.get(feedback).attributes["source_available"]
         for switch in ("switch.victron_charge_control_measured_grid_import_limit", feedback):
             await hass.services.async_call("switch", "turn_on", {"entity_id": switch}, blocking=True)
         await select_mode(hass, "manual")
