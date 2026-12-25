@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
@@ -35,23 +36,30 @@ def slot_hour(monkeypatch):
     return now.hour
 
 
-@pytest.fixture
-async def writes(gx):
-    """Observe every command including identical refreshes and unexpected targets."""
+@asynccontextmanager
+async def record_gx(gx, topics, frame):
+    """Subscribe before the controller starts and collect frames in broker order."""
     records = []
     subscribed = asyncio.Event()
     loop = asyncio.get_running_loop()
 
     def record(client, userdata, message):
-        path = message.topic.split("/", 2)[2]
+        op, _, path = message.topic.split("/", 2)
         value = json.loads(message.payload)["value"]
-        loop.call_soon_threadsafe(records.append, (path, value))
+        loop.call_soon_threadsafe(records.append, frame(op, path, value))
 
     async with connection(gx, "replay") as recorder:
         recorder.on_subscribe = lambda *_: loop.call_soon_threadsafe(subscribed.set)
         recorder.on_message = record
-        recorder.subscribe("W/#")
+        recorder.subscribe([(topic, 0) for topic in topics])
         await asyncio.wait_for(subscribed.wait(), 2)
+        yield records
+
+
+@pytest.fixture
+async def writes(gx):
+    """Observe every command including identical refreshes and unexpected targets."""
+    async with record_gx(gx, ["W/#"], lambda op, path, value: (path, value)) as records:
         yield records
 
 

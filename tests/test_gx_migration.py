@@ -166,26 +166,25 @@ async def test_old_review_cannot_clear_a_different_restored_override(controller_
     hass = controller_hass
     entry, plan, legacy, manager, form = await review_old_override(hass, gx)
     assert form["description_placeholders"]["entity"] == legacy
+
+    async def assert_review_rejected(expected_entity):
+        retry = await manager.async_configure(form["flow_id"], {"resolved": True})
+        assert retry["errors"] == {"base": "verification_failed"}
+        assert (await plan.async_load())["discharge_release_entity"] == expected_entity
+
     # Firmware can change after the wizard inspected the GX.
-    resolution = {"resolved": True}
     await gx.control(firmware="v3.49")
-    retry = await manager.async_configure(form["flow_id"], resolution)
-    assert retry["errors"] == {"base": "verification_failed"}
-    assert (await plan.async_load())["discharge_release_entity"] == legacy
+    await assert_review_rejected(legacy)
     await gx.control(firmware="v3.85")
 
     assert await hass.config_entries.async_unload(entry.entry_id)
-    retry = await manager.async_configure(form["flow_id"], resolution)
-    assert retry["errors"] == {"base": "verification_failed"}
-    assert (await plan.async_load())["discharge_release_entity"] == legacy
+    await assert_review_rejected(legacy)
 
     # A backup restored while the form was open refers to a different actuator.
     replacement = "number.other_old_override"
     await plan.async_save({"discharge_release_entity": replacement})
     assert await hass.config_entries.async_setup(entry.entry_id)
-    retry = await manager.async_configure(form["flow_id"], resolution)
-    assert retry["errors"] == {"base": "verification_failed"}
-    assert (await plan.async_load())["discharge_release_entity"] == replacement
+    await assert_review_rejected(replacement)
     assert entry.data["migration_pending"]
     assert hass.states.is_state(MODE, "off")
     assert writes == []
