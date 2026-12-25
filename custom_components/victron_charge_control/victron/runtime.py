@@ -148,6 +148,7 @@ class GXRuntime:
         self._minimum_path = ROLES["minimum_soc"].path.format(binding.get("settings"))
         self._ready = False
         self._next_update = 0.0
+        self._generation: str | None = None
         self.control: Control | None = None
         self._stopping = False
         self._cancel_timer = None
@@ -274,9 +275,15 @@ class GXRuntime:
     def _tick(self, _now) -> None:
         if not self._ready:
             return
-        if self.coordinator and (now := monotonic()) >= self._next_update:
-            self._next_update = now + RAM_REFRESH_SECONDS
-            self.coordinator.gx_tick()
+        if self.coordinator:
+            generation = self._client.generation
+            if (now := monotonic()) >= self._next_update:
+                self._next_update = now + RAM_REFRESH_SECONDS
+                self.coordinator.gx_tick()
+            elif generation != self._generation:
+                # A dropped channel invalidates the mirrors even while Off.
+                self.coordinator.async_update_listeners()
+            self._generation = generation
         self.control.tick()
 
     def _notify(self) -> None:

@@ -247,7 +247,39 @@
     }
   },
   "entity": {
+    "binary_sensor": {
+      "gx_connection": {
+        "name": "GX connection"
+      }
+    },
     "sensor": {
+      "battery_soc": {
+        "name": "Battery SOC"
+      },
+      "battery_power": {
+        "name": "Battery power"
+      },
+      "grid_power": {
+        "name": "Grid power"
+      },
+      "configured_minimum_soc": {
+        "name": "Configured minimum SOC"
+      },
+      "active_soc_limit": {
+        "name": "Active SOC limit"
+      },
+      "observed_permanent_setpoint": {
+        "name": "Observed permanent setpoint"
+      },
+      "observed_ram_setpoint": {
+        "name": "Observed RAM setpoint"
+      },
+      "observed_maximum_feed_in": {
+        "name": "Observed maximum feed-in"
+      },
+      "observed_discharge_hold": {
+        "name": "Observed discharge hold"
+      },
       "desired_action": {
         "name": "Desired Action"
       },
