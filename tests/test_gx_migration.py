@@ -1,8 +1,14 @@
 """Upgrade an existing HA controller through Repairs, with real GX broker traffic."""
 
+import json
+from unittest.mock import MagicMock, patch
+
 import pytest
 from homeassistant.components.repairs import repairs_flow_manager
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.components.websocket_api import ActiveConnection
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.config_entries import ConfigEntryState, ConfigEntryStore
+from homeassistant.core import Context
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.helpers.storage import Store
@@ -13,7 +19,7 @@ from dev.gx.tests.test_protocol import eventually, traffic
 
 from .conftest import MOCK_CONFIG_DATA
 from .test_gx_actions import MODE, OPTIMIZED, set_mode, status
-from .test_gx_flow import controller_hass as controller_hass, gx as gx, gx_entry
+from .test_gx_flow import controller_hass as controller_hass, gx as gx, gx_entry, connect_gx, finish_review
 from .test_gx_replay import HOLD, writes as writes
 from .test_tariffs import BUY, priced_actions, publish_intervals, set_tariff
 
@@ -91,11 +97,16 @@ async def test_repair_hands_off_to_entry_wizard_without_closing_issue(controller
     assert not any(path.startswith("W/") for _, path in traffic(gx))
 
 
-async def bind(hass, gx, entry):
-    from custom_components.victron_charge_control.migration import async_bind_entry
-
-    data = gx_entry(gx, binding={"settings": "0", "hub4": "0"}, epex_spot_entity="sensor.epex_spot").data
-    assert await async_bind_entry(hass, entry, {**entry.data, **data}, entry.options)
+async def bind(hass, gx, entry, *, failure=False):
+    manager = repairs_flow_manager(hass)
+    form = await manager.async_init(DOMAIN, context={"issue_id": f"gx_migration_{entry.entry_id}"})
+    result = await manager.async_configure(form["flow_id"], {})
+    kind, flow_id = result["next_flow"]
+    assert kind == "config_flow"
+    review = await connect_gx(hass, gx, flow_id)
+    assert review["step_id"] == "review"
+    result = await finish_review(hass, flow_id)
+    assert (result["reason"] == "migration_failed") is failure
     await hass.async_block_till_done()
 
 
@@ -236,8 +247,70 @@ async def test_resume_cannot_override_a_new_choice(controller_hass, gx):
     manager = repairs_flow_manager(hass)
     form = await manager.async_init(DOMAIN, context={"issue_id": f"gx_resume_{entry.entry_id}"})
     form = await manager.async_configure(form["flow_id"], {"resume": True})
-    await set_mode(hass, "manual")
+    user = await hass.auth.async_create_user("Operator")
+    await hass.services.async_call(
+        DOMAIN, "set_gx_mode", {"mode": "manual"}, blocking=True, context=Context(user_id=user.id),
+    )
     await set_mode(hass, "off")
     result = await manager.async_configure(form["flow_id"], {"confirm": True})
     assert result["type"] == "abort"
     assert (await status(hass))["mode"] == "off"
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_stay_off_rejects_automations_until_user_selects_auto(controller_hass, gx, writes):
+    hass = controller_hass
+    entry = await upgrade(hass, gx)
+    publish_intervals(hass)
+    await bind(hass, gx, entry)
+    manager = repairs_flow_manager(hass)
+    issue_id = f"gx_resume_{entry.entry_id}"
+    form = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
+    result = await manager.async_configure(form["flow_id"], {"resume": False})
+    assert result["type"] == "create_entry"
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert not ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    await set_mode(hass, "off")
+    with pytest.raises(ServiceValidationError):
+        await set_mode(hass, "force_discharge")
+    user = await hass.auth.async_create_user("Operator")
+    select_auto = {"entity_id": MODE, "option": "auto"}
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(
+            "select", "select_option", select_auto, blocking=True,
+            context=Context(user_id=user.id, parent_id="automation"),
+        )
+    assert writes == []
+    await hass.services.async_call(
+        "select", "select_option", select_auto, blocking=True, context=Context(user_id=user.id),
+    )
+    await eventually(lambda: priced_actions(hass) == ["charge", "idle"])
+    assert (await status(hass))["mode"] == "auto"
+    await set_mode(hass, "off")
+    assert (await status(hass))["mode"] == "off"
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_failed_mapping_readback_stays_off_through_websocket_and_shutdown(controller_hass, gx, writes):
+    hass = controller_hass
+    entry = await upgrade(hass, gx)
+    with patch.object(ConfigEntryStore, "async_load", side_effect=OSError("I/O failure")):
+        await bind(hass, gx, entry, failure=True)
+    assert entry.data.get("migration_pending")
+    assert entry.data["grid_setpoint_entity"] == "number.grid_setpoint"
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    user = await hass.auth.async_create_user("Operator")
+    replies = []
+    connection = ActiveConnection(MagicMock(), hass, replies.append, user, None, None)
+    connection.async_handle({
+        "id": 1, "type": "call_service", "domain": DOMAIN,
+        "service": "set_gx_mode", "service_data": {"mode": "force_charge"},
+    })
+    await eventually(lambda: replies)
+    response = replies[0] if isinstance(replies[0], dict) else json.loads(replies[0])
+    assert not response["success"]
+    assert "migration" in response["error"]["message"]
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+    await hass.async_block_till_done()
+    assert not hass.services.has_service(DOMAIN, "set_gx_mode")
+    assert writes == []

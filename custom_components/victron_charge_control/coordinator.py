@@ -18,7 +18,7 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
-from homeassistant.core import CoreState, HomeAssistant, callback
+from homeassistant.core import Context, CoreState, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.event import (
@@ -2804,12 +2804,25 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     # Setpoint application
     # ------------------------------------------------------------------
 
-    async def async_set_mode(self, mode: str, *, resume: bool = False) -> None:
+    async def async_set_mode(
+        self, mode: str, *, context: Context | None = None, resume: bool = False,
+    ) -> None:
         """Handle both the HA mode selector and the administrator action."""
         if self.migration_pending:
             if mode != MODE_OFF:
                 raise ServiceValidationError("Complete the GX migration in Repairs before selecting a mode")
             return
+        if mode != MODE_OFF and "previous_mode" in self.config_entry.data:
+            if not resume:
+                user = (
+                    await self.hass.auth.async_get_user(context.user_id)
+                    if context and context.user_id and not context.parent_id else None
+                )
+                if not user or not user.is_active or user.system_generated:
+                    raise ServiceValidationError("Select the first mode directly after GX setup")
+            status = self._gx.status
+            if not status or not status.guards.clear or status.blockers:
+                raise ServiceValidationError("GX is not ready to resume")
         if not self._controls_ready or self._shutdown_requested and mode != MODE_OFF:
             raise ServiceValidationError("Controller not ready")
         if mode != MODE_OFF and self._store_load_failed:
@@ -3226,7 +3239,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             await self.async_shutdown()
 
         self._unsub_listeners.append(
-            self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _stop)
+            self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, _stop)
         )
 
         # Restore the plan before enabling saves or applying a tariff edit.

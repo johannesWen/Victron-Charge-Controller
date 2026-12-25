@@ -158,9 +158,11 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Victron Charge Control from a config entry."""
-    runtime = GXRuntime(hass, entry)
-    if not runtime.migration_pending:
+    if not is_gx_entry(entry) and not entry.data.get("migration_pending"):
+        hass.config_entries.async_update_entry(entry, data={**entry.data, "migration_pending": True})
+    if not entry.data.get("migration_pending"):
         await watch_addresses(hass, entry)
+    runtime = GXRuntime(hass, entry)
     try:
         await runtime.start()
     except (AuthenticationError, TrustError):

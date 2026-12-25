@@ -54,7 +54,7 @@ async def watch_addresses(hass: HomeAssistant, entry: ConfigEntry) -> None:
         """Learning an additional runtime guard does not change the connection."""
         return {
             key: value for key, value in entry.data.items()
-            if key not in ("runtime_guards", "gx_control_initialized")
+            if key not in ("runtime_guards", "gx_control_initialized", "previous_mode")
         }
 
     original = configuration()
