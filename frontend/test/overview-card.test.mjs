@@ -347,7 +347,7 @@ for (const state of ['on', 'off', 'unknown', 'unavailable', null]) {
     assert.equal(binding(toggle, '.checked'), state === 'on');
     assert.equal(binding(toggle, '.disabled'), !['on', 'off'].includes(state));
     assert.equal(binding(toggle, 'title'), ['on', 'off'].includes(state) ? ''
-      : 'Configure a Maximum discharge power entity in the integration options to enable Disable Discharge.');
+      : 'Disable Discharge requires the GX maximum discharge power override.');
     assert.equal(binding(toggle, 'tabindex'), ['on', 'off'].includes(state) ? '' : '0');
     const pair = templates.find(node => node.strings.join('').includes('class="control-row toggle-pair"')
       && node.rendered.includes('aria-label=Disable Discharge'));
@@ -389,7 +389,7 @@ test('Disable Discharge opens its existing accessible help dialog with behavior 
   assert.equal(card._helpTopic.key, 'disable_discharge');
   const rendered = card._renderHelpDialog('settings', 'Settings');
   assert.match(rendered, /role="dialog" aria-modal="true" aria-label=Disable Discharge/);
-  for (const text of ['0 W', '5 seconds', 'regular Charge periods and Force Charge', 'Max SOC',
+  for (const text of ['GX maximum discharge power override', '0 W', '5 seconds', 'regular Charge periods and Force Charge', 'Max SOC',
     'Charge Power is 0 W', 'Charge Allowed is off', 'PV Charge is not included', '−1 W', 'watchdog safety check',
     'does not put back the previous limit', 'starts off', 'logged and retried',
     'remembered after a restart or configuration change', 'normal shutdown', 'crash or outage', 'Example:']) {
@@ -564,11 +564,52 @@ for (const view of ['settings', 'overview']) for (const state of ['on', 'off', '
   });
 }
 
+test('Overview and Plan show Price unavailable for a missing sell rate without losing a valid buy rate', () => {
+  const { card, states, prefix } = relativeSetup();
+  const sensor = states[`sensor.${prefix}_current_price`];
+  sensor.attributes = { import_price_eur_per_kwh: 0.12, export_price_eur_per_kwh: null };
+  for (const view of ['overview', 'plan']) {
+    card.setConfig({ ...card.config, view });
+    assert.ok(card.render().includes('Buy 12.00 ct/kWh · Sell Price unavailable'), view);
+  }
+  sensor.attributes.export_price_eur_per_kwh = 0;
+  assert.ok(card.render().includes('Buy 12.00 ct/kWh · Sell 0.00 ct/kWh'));
+  sensor.state = 'unavailable';
+  const outage = card.render();
+  assert.ok(outage.includes('Price unavailable'));
+  assert.ok(!outage.includes('Buy 12.00 ct/kWh'));
+});
+
+test('Overview uses the GX battery input without an HA power mirror and keeps Off available during an outage', () => {
+  const { card, templates, calls, states, prefix } = setup();
+  const entityId = `switch.${prefix}_battery_power_control`;
+  const attributes = { source_type: 'gx', source_configured: true, source_available: true, power_w: 400 };
+  states[entityId] = { state: 'off', attributes };
+  const toggle = () => switches(templates).find(node => binding(node, 'aria-label') === 'Battery Power Control');
+  card.render();
+  assert.equal(binding(toggle(), '.disabled'), false);
+  assert.match(toggle().rendered, /GX battery · available/);
+  binding(toggle(), '@change')();
+
+  states[entityId] = { state: 'on', attributes: {
+    ...attributes, source_available: false, power_w: null, feedback_status: 'fallback',
+  } };
+  templates.length = 0;
+  card.render();
+  assert.match(toggle().rendered, /GX battery · unavailable/);
+  assert.equal(binding(toggle(), '.disabled'), false);
+  binding(toggle(), '@change')();
+  assert.deepEqual(plain(calls), [
+    ['switch', 'turn_on', { entity_id: entityId }],
+    ['switch', 'turn_off', { entity_id: entityId }],
+  ]);
+});
+
 test('Battery Power Control explains missing configuration and permits off during sensor outage', () => {
   const { card, templates, calls, states, prefix } = setup();
   const entityId = `switch.${prefix}_battery_power_control`;
   states[entityId] = { state: 'off', attributes: { source_entity: null } };
-  assert.match(card._renderBatteryPowerControl(), /Configure a Battery power sensor/);
+  assert.match(card.render(), /GX battery power is unavailable/);
   const disabled = switches(templates).find(node => binding(node, 'aria-label') === 'Battery Power Control');
   assert.equal(binding(disabled, '.disabled'), true);
   binding(disabled, '@change')();
@@ -679,7 +720,7 @@ test('Battery Power Control help explains configuration, sampling, coexistence a
   card._openHelp = topic => { card._helpOpen = true; card._helpTopic = topic; };
   binding(label, '@click')({ currentTarget: {} });
   const rendered = card._renderHelpDialog('settings', 'Settings');
-  for (const text of ['W or kW', 'positive when charging', 'negative when discharging', 'starts off',
+  for (const text of ['directly from the GX', 'positive when charging', 'negative when discharging', 'starts off',
     'keeps your choice after a restart', 'report timestamps must be at most 12 seconds apart', 'PV Charge',
     'solar-only discharge', 'each new reading once', '5 seconds after changing the grid target before adjusting again',
     '120 seconds', 'solar surplus and Grid Consumer adjustments',
@@ -742,6 +783,75 @@ for (const [state, gridSource, service] of [
   });
 }
 
+test('Settings uses GX grid power without a mirror and keeps the selected source visible after phase loss', () => {
+  const { card, templates, calls, states, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  const entityId = `switch.${prefix}_measured_grid_import_limit`;
+  const attributes = { grid_source_type: 'gx', grid_source_configured: true, grid_source_available: true, grid_power_w: 600 };
+  states[entityId] = { state: 'off', attributes };
+  const toggle = () => templates.find(node => node.rendered.includes('aria-label=Measured Grid Import Limit'));
+  card.render();
+  assert.equal(binding(toggle(), '.disabled'), false);
+  assert.match(toggle().rendered, /GX grid · available/);
+  binding(toggle(), '@change')();
+
+  states[entityId] = { state: 'on', attributes: {
+    ...attributes, grid_source_available: false, grid_power_w: null, limit_status: 'grid_meter_unavailable',
+  } };
+  templates.length = 0;
+  card.render();
+  assert.match(toggle().rendered, /GX grid · unavailable/);
+  assert.equal(binding(toggle(), '.disabled'), false);
+  binding(toggle(), '@change')();
+  assert.deepEqual(plain(calls), [
+    ['switch', 'turn_on', { entity_id: entityId }],
+    ['switch', 'turn_off', { entity_id: entityId }],
+  ]);
+});
+
+test('Settings preserves legacy external references without inventing their availability', () => {
+  const { card, states, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  states[`switch.${prefix}_measured_grid_import_limit`] = {
+    state: 'off', attributes: { grid_source_entity: 'sensor.external' },
+  };
+  const rendered = card.render();
+  assert.ok(rendered.includes('>sensor.external<'));
+  assert.ok(rendered.includes('>sensor.ev_power<'));
+});
+
+test('Settings keeps the actual external grid and consumer sensor IDs visible through an outage', () => {
+  const { card, calls, states, templates, prefix } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  const limit = `switch.${prefix}_measured_grid_import_limit`;
+  const consumer = `switch.${prefix}_grid_consumer`;
+  states[limit] = { state: 'on', attributes: {
+    grid_source_type: 'ha', grid_source_entity: 'sensor.external', grid_source_configured: true,
+    grid_source_available: true, grid_power_w: -200,
+  } };
+  states[consumer] = { state: 'on', attributes: {
+    source_type: 'ha', source_entity: 'sensor.load', source_configured: true, source_available: true, power_w: 50,
+  } };
+  const ready = card.render();
+  assert.ok(ready.includes('sensor.external · available'));
+  assert.ok(ready.includes('sensor.load · available'));
+  Object.assign(states[limit].attributes, { grid_source_available: false, grid_power_w: null });
+  Object.assign(states[consumer].attributes, { source_available: false, power_w: null });
+  templates.length = 0;
+  const outage = card.render();
+  assert.ok(outage.includes('sensor.external · unavailable'));
+  assert.ok(outage.includes('sensor.load · unavailable'));
+  assert.match(outage, /zero offset is applied/);
+  for (const label of ['Measured Grid Import Limit', 'Grid Consumer']) {
+    const toggle = templates.find(node => node.rendered.includes(`aria-label=${label}`));
+    binding(toggle, '@change')();
+  }
+  assert.deepEqual(plain(calls), [
+    ['switch', 'turn_off', { entity_id: limit }],
+    ['switch', 'turn_off', { entity_id: consumer }],
+  ]);
+});
+
 test('Settings Measured Grid Import Limit help opens while the toggle is disabled', () => {
   const { card, templates, states, prefix } = setup();
   states[`switch.${prefix}_measured_grid_import_limit`] = { state: 'off', attributes: {} };
@@ -755,7 +865,8 @@ test('Settings Measured Grid Import Limit help opens while the toggle is disable
   assert.equal(card._helpTopic.key, 'measured_grid_import_limit');
   const rendered = card._renderHelpDialog('settings', 'Settings');
   assert.match(rendered, /role="dialog" aria-modal="true" aria-label=Measured Grid Import Limit/);
-  assert.match(rendered, /Grid power sensor/i);
+  assert.match(rendered, /GX meter/);
+  assert.match(rendered, /external Home Assistant sensor/);
   assert.match(rendered, /Max Grid Setpoint/);
   assert.match(rendered, /Grid charging pauses/);
 });
@@ -873,6 +984,10 @@ for (const relative of ['off', 'on']) test(`every Settings help dialog has an ex
     if (key === 'price_formulas') {
       assert.match(binding(button, 'title'), /Import and Export price formulas.*effective prices/);
       assert.match(rendered, /\(price \+ 10\) \* 1\.21/);
+    }
+    if (key === 'grid_feed_in_control' || key === 'control_dc_coupled_feed_in') {
+      assert.match(rendered, /Price unavailable/);
+      assert.match(rendered, /last confirmed/);
     }
     if (key === 'control_mode' || key === 'schedule_actions') {
       assert.equal((rendered.match(/Example:/g) || []).length, key === 'control_mode' ? 5 : 2);
