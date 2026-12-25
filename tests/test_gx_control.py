@@ -783,3 +783,32 @@ async def test_owned_hold_refresh_and_release_do_not_wait_for_idle_verification(
     control.select("manual", Targets(ram=1000))
     await control.flush()
     assert gx.writes == [("hold", 0), ("hold", -1)]
+
+
+async def test_price_outage_cannot_relax_an_export_clamp_across_off_and_restart():
+    gx = GX()
+    gx.sample(feed_in=400)
+    control = gx.control()
+    control.select("force_discharge", Targets(ram=-3000, feed_in=400))
+    await control.flush()
+    assert gx.writes == [("ram", -400)]
+    gx.now = 1
+    gx.sample(ram=-400, feed_in=5000)
+    outage = Targets(ram=-3000, price_unavailable=True)
+    control.select("force_discharge", outage)
+    control.select("off")
+    gx.now = 2
+    gx.sample(ram=0)
+    control.tick()
+    await control.flush()
+    assert not control.cleanup
+    gx.writes.clear()
+    resumed = gx.control()
+    assert resumed.select("force_discharge", outage)
+    await resumed.flush()
+    assert gx.writes == [("ram", -400)]
+    gx.now = 3
+    gx.sample(ram=-400)
+    resumed.select("force_discharge", Targets(ram=-3000, feed_in=5000))
+    await resumed.flush()
+    assert gx.writes[-1] == ("ram", -3000)

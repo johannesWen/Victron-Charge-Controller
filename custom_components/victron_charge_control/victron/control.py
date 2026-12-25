@@ -1,6 +1,7 @@
 """Event-loop owner of direct GX control, watchdog and cleanup."""
 
 import asyncio
+import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from time import monotonic
@@ -84,8 +85,16 @@ class Control:
         self.warnings: dict[str, str] = {}
         self.blocker: str | None = None
         if state != {}:
+            # Records predating price control contain only safety obligations.
+            if isinstance(state, dict):
+                state = {"confirmed_limit": None, **state}
             if (
                 isinstance(state, dict) and state.keys() == self._record().keys()
+                and (
+                    state["confirmed_limit"] is None
+                    or type(state["confirmed_limit"]) in (int, float)
+                    and (state["confirmed_limit"] == -1 or 0 <= state["confirmed_limit"] < math.inf)
+                )
                 and (
                     state["reason"] is None and state["previous_mode"] is None
                     and not state["conflict"]
@@ -106,6 +115,7 @@ class Control:
                 self._hold = self._issued_hold = self._releasing = state["hold"]
                 self._permanent = state["permanent"]
                 self._feed_unverified = state["feed_unverified"]
+                self._confirmed_limit = state["confirmed_limit"]
                 if self._permanent:
                     # Monotonic retry deadlines cannot cross a restart.
                     self._flash_after = clock() + 60
@@ -157,7 +167,7 @@ class Control:
         return dict(
             reason=self.reason, previous_mode=self.previous_mode,
             permanent=self._permanent, conflict=self.conflict, ram=self._ram, hold=self._hold,
-            feed_unverified=self._feed_unverified,
+            feed_unverified=self._feed_unverified, confirmed_limit=self._confirmed_limit,
             recheck_ram=self._deviation is not None and not self.conflict,
         )
 
@@ -369,7 +379,10 @@ class Control:
     def _active(self, status: Status) -> None:
         limit = self._setting(status, "feed_in", self._targets.feed_in)
         self._feed_unverified = limit is None
-        if limit is not None and (not self._targets.price_unavailable or self._confirmed_limit is None):
+        if limit is not None and (
+            self._targets.feed_in is not None
+            or self._targets.price_unavailable and self._confirmed_limit is None
+        ):
             self._confirmed_limit = limit
         idle = self._ensure_idle(status)
         # An owned hold still needs refresh or release while Idle is being corrected.
@@ -465,7 +478,7 @@ class Control:
                 elif not self.blocker:
                     self._active(status)
         outstanding = self.latched or self._hold or self._ram is not None or self._permanent
-        record = self._record() if outstanding else {}
+        record = self._record() if outstanding or self._confirmed_limit is not None else {}
         if self._saved is not None and not self._saving and record != self._saved:
             self._saving = asyncio.create_task(self._store(record))
         notice = (self.mode, self.reason, self.conflict, self.cleanup, self.blocker, self.warnings.copy())
