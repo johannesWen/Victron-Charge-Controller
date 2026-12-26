@@ -1,3 +1,4 @@
+import { gxLabel, gxEvidence } from './gx-evidence.mjs';
 import { html, nothing } from 'lit';
 import { live } from 'lit/directives/live.js';
 import { WebSocketPoller } from './websocket-poller.mjs';
@@ -150,6 +151,7 @@ function decisionEvidence(page, index) {
 function evidence({ kind, data }) {
   if (kind === 'decision') return nothing;
   if (kind === 'settings') return settingsEvidence(data);
+  if (kind === 'command' || kind === 'safety') return gxEvidence({ kind, data }, timestamp);
   if (kind === 'gap') return html`
     ${data.reason === 'restart' ? 'Home Assistant restart or reload' : nothing}
     <strong>Gap from ${data.from_seconds} s to ${data.to_seconds} s</strong>
@@ -325,7 +327,7 @@ export class DiagnosticsView {
           this.requestUpdate();
         }}>
           ${page.rows.map((item, i) => html`
-            <option value=${i} ?selected=${index === i}>#${item.sequence} · ${item.kind} · +${item.elapsed_seconds} s</option>`)}
+            <option value=${i} ?selected=${index === i}>#${item.sequence} · ${gxLabel(item) ?? item.kind} · +${item.elapsed_seconds} s</option>`)}
         </select>
       </label>
       <p>${timestamp(row.timestamp)} · Local UTC${row.local_offset}</p>

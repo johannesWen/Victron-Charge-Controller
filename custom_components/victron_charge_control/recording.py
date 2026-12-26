@@ -261,9 +261,8 @@ class Recorder:
         self.source = None
         self.decisions = None
         try:
-            self.source = Measurements(self.coordinator, self._change)
-            baseline = self.source.snapshot()
-            self._row("baseline", baseline, elapsed, now)
+            self.source = Measurements(self.coordinator, self._change, self._event)
+            self._row("baseline", self.source.snapshot(), elapsed, now)
             self.decisions = DecisionRecorder(self.coordinator, self._event)
             self.decisions.start()
             self.source.start()
