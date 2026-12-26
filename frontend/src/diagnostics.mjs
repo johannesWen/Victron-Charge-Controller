@@ -10,7 +10,7 @@ const RECORDING_ERRORS = new Map([
   ['recording_shutting_down', 'Controller is shutting down'],
   ['recording_not_found', 'Recording not found'],
   ['recording_already_running', 'A recording is already running'],
-  ['recording_limit_reached', 'Recording limit reached'],
+  ['recording_protected_limit', 'Protected recordings prevent cleanup. Unprotect a recording or raise the limits.'],
   ['recording_invalid_settings', 'Settings require configure or start'],
   ['recording_inactive', 'No active recording'],
   ['recording_start_failed', 'Could not start recording'],
@@ -58,6 +58,7 @@ function reading([key, item]) {
 
 function evidence({ kind, data }) {
   if (kind === 'gap') return html`
+    ${data.reason === 'restart' ? 'Home Assistant restart or reload' : nothing}
     <strong>Gap from ${data.from_seconds} s to ${data.to_seconds} s</strong>
     ${losses(data)}
   `;
@@ -67,6 +68,7 @@ function evidence({ kind, data }) {
 function counts(row) {
   return html`
     <div>Samples <strong>${row.samples} / ${row.expected_samples}</strong></div>
+    ${row.expected_samples ? html`<div>Complete <strong>${(100 * row.samples / row.expected_samples).toFixed(1)}%</strong></div>` : nothing}
     ${losses(row)}
   `;
 }
@@ -78,7 +80,10 @@ export class DiagnosticsView {
     this.poller = new WebSocketPoller(
       () => callWS({ type: RECORDING_TYPE, action: 'status' }),
       state => {
-        if (!state) this.pending = null;
+        if (!state) {
+          this.pending = null;
+          this.deleting = null;
+        }
         if (!state?.recordings.some(session => session.session_id === this.detail?.id)) this.detail = null;
         if (!this.pending) this.state = state;
         requestUpdate();
@@ -101,7 +106,8 @@ export class DiagnosticsView {
     const pending = this.pending = { action };
     this.requestUpdate();
     try {
-      const result = await this.callWS({ type: RECORDING_TYPE, action, ...fields });
+      const type = ['protect', 'unprotect', 'delete'].includes(action) ? RECORDING_TYPE + '_manage' : RECORDING_TYPE;
+      const result = await this.callWS({ type, action, ...fields });
       if (this.pending !== pending) return;
       this.state = result;
     } catch (error) {
@@ -234,9 +240,61 @@ export class DiagnosticsView {
     `;
   }
 
+  retention(settings) {
+    return html`
+      <details>
+        <summary>Recording storage limits</summary>
+        <p>Changes apply to all cards immediately and can delete older unprotected recordings.</p>
+        ${[
+          ['retention_days', 'Retention days', 1, 30],
+          ['storage_limit_mb', 'Storage limit (MB)', 100, 2000],
+          ['recording_limit', 'Recording limit', 1, 100],
+        ].map(([key, label, min, max]) => html`
+          <label>${label} (${min}–${max})
+            <input type="number" inputmode="numeric" min=${min} max=${max}
+              .value=${String(settings[key])} ?disabled=${!!this.pending}
+              @change=${event => {
+                const value = Number(event.target.value);
+                event.target.value = settings[key];
+                if (Number.isInteger(value) && value >= min && value <= max) {
+                  return this.command('configure', { [key]: value });
+                }
+                this.error = `Choose a whole number from ${min} to ${max} for ${label}.`;
+                this.requestUpdate();
+              }}>
+          </label>
+        `)}
+      </details>
+    `;
+  }
+
+  management({ session_id, protected: protectedRecording }) {
+    const confirm = this.deleting === session_id;
+    const setConfirm = value => {
+      this.deleting = value;
+      this.requestUpdate();
+    };
+    const button = (label, handler) => html`
+      <button ?disabled=${!!this.pending} @click=${handler}>${label}</button>`;
+    return html`
+      <div class="record-presets">
+        ${button(protectedRecording ? 'Unprotect' : 'Protect Recording',
+          () => this.command(protectedRecording ? 'unprotect' : 'protect', { session_id }))}
+        ${confirm ? html`
+          <span>Permanently delete this recording?</span>
+          ${button('Confirm deletion', () => {
+            setConfirm(null);
+            return this.command('delete', { session_id, confirm: true });
+          })}
+          ${button('Cancel deletion', () => setConfirm(null))}
+        ` : button('Delete recording', () => setConfirm(session_id))}
+      </div>
+    `;
+  }
+
   saved(session) {
     const open = this.detail?.id === session.session_id;
-    const reasons = { completed: 'Completed', stopped: 'Stopped early', interrupted: 'Interrupted', error: 'Recording error' };
+    const reasons = { completed: 'Completed', stopped: 'Stopped early', interrupted: 'Interrupted · Partial', error: 'Recording error' };
     return html`
       <article>
         <div class="record-title">
@@ -248,7 +306,8 @@ export class DiagnosticsView {
           }}>${open ? 'Close' : 'Inspect'}</button>
         </div>
         <div>${reasons[session.reason]} · ${duration(session.duration_seconds)} · ${size(session.size_bytes)}</div>
-        <div>${PROFILES[session.profile]}</div>
+        <div>${PROFILES[session.profile]} · ${session.protected ? 'Protected' : 'Unprotected'}</div>
+        ${this.management(session)}
         <div class="record-stats">${counts(session)}</div>
         ${open ? this.details(session.total_rows, this.detail) : nothing}
       </article>
@@ -264,6 +323,7 @@ export class DiagnosticsView {
       <section class="recording section">
         ${this.state.status.active ? this.active(this.state.status) : this.idle(this.state.settings)}
         ${message ? html`<p role="alert">${message}</p>` : nothing}
+        ${this.retention(this.state.settings)}
         <div class="section-header">Saved recordings <span>${size(this.state.status.storage_bytes)} used</span></div>
         ${this.state.recordings.length ? this.state.recordings.map(session => this.saved(session))
           : html`<span>No saved recordings</span>`}
