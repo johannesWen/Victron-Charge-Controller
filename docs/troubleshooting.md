@@ -68,6 +68,29 @@ A **valid** zero counts as a reading. Other states have a null measurement. **Mi
 
 GX times are UTC receipt times from the local observer. The GX supplies no separate source timestamp for these readings. For HA inputs, the HA report time is also the receipt time. Forecast age uses the source update time when available. Derived values may have no independent timestamp. A sample with unavailable inputs still counts as a received row. A gap indicates missing evidence. Check dropped samples and events separately before drawing conclusions.
 
+### Interpret recording findings
+
+Select a finding in **Diagnostics** and use its UTC timestamp and sequence number to locate the supporting evidence. Compare decisions, effective commands and readbacks before drawing conclusions. A successful readback confirms an observed setting. Load, solar production and response delays can all affect measured power. A difference between power and target alone never establishes a fault, and a setting change cannot identify a writer.
+
+Home Assistant checks saved evidence locally, including for manual recordings with automatic recording disabled. Reviewing findings sends no commands or requests to the GX. [Automatic triggers](dashboard-card.md#automatic-recording) decide when to capture evidence. The following **version 1** rules apply when reviewing it.
+
+| Severity | Finding | Rule |
+| --- | --- | --- |
+| Critical | Watchdog stop | First recorded active safety latch, then each new activation after release. Check the recorded stop reason. A latch can already be active at the start of the interval. |
+| Warning | Verification mismatch | A command ended in mismatch. Compare the valid readback with the effective device target after limits and rounding. An intermediate readback can still change before the verification deadline. |
+| Warning | Command failed or timed out | One failed command or expired verification deadline. The second and subsequent consecutive timeouts for the same role show as **Repeated timeouts**. Confirmation, a verified recheck, mismatch, failure, cancellation or supersession breaks the run. |
+| Warning | Possible competing writer | The recorded RAM ownership check flagged a conflict after a reread. The writer remains unknown. Review other controllers and the GX safety rows. |
+| Warning | Stale or unavailable sensor | First occurrence and each change into stale, missing, unavailable, removed, invalid or disconnected status for SOC, battery power, selected grid power, solar surplus or Grid Consumer power. Inactive inputs and valid zeroes are excluded. Staleness uses the recorded source check. |
+| Warning | Action oscillation | Six switches back and forth between the same two Desired Actions within 120 seconds. |
+| Warning | Target oscillation | Six successive target changes of at least 500 W each, alternating direction within 120 seconds. A smaller change breaks the run. |
+| Observation | Large target changes | Four changes of at least 1,000 W each within 120 seconds, in any direction. Check schedule and setting changes. |
+| Observation | Frequent SOC protection | Three entries into Min SOC, Max SOC or solar-only protection within 600 seconds. Each must follow an unprotected decision. Holding a limit or switching between protective stages counts only once. |
+| Warning or observation | Recording gap | Each recorded interruption shows its included span, known drops and whether loss is uncertain. Planned periods without samples during cooldown are observations. Other gaps are warnings. |
+
+Time limits run from the first counted change to the last, inclusive. Repeated equal decisions add no changes. Each completed group starts a fresh count for that rule. A decision without dispatch, including Off, resets the decision patterns. SOC protection also resets action and target patterns. For example, [solar-only discharge](dashboard-card.md#explain-a-setpoint) can reduce export by 3,000 W while Desired Action stays Discharge.
+
+The card, copied report and ZIP use the same rules. Choose the same interval for comparison. **Preceding seconds** expands the interval. Linked rows marked as earlier context do not contribute to findings. A gap resets all comparisons. Severity totals cover the entire included interval, with details for the first 50 findings in sequence order. Narrow the interval to investigate later events, allowing enough earlier time to include the first change in a group.
+
 ### Follow GX commands and safety stops
 
 In **Diagnostics → Inspect**, use **Recorded row** to follow the sequence between samples. A recording keeps collecting while control is Off, a stop is latched or the GX is disconnected. The first GX health row shows the starting state. An **existing** command predates the recording and may lack its decision or original limits.

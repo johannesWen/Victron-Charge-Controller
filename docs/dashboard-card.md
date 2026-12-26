@@ -192,7 +192,7 @@ Version 1 ZIPs include the following files.
 | `commands.jsonl` | Match transitions by command ID, then follow the decision ID. A matching readback confirms an observed setting only. |
 | `events.jsonl` | Read safety, marker, settings, incident, input and gap events in sequence. Follow the incident ID through trigger, repeat and recovery. |
 | `diagnostics.json` | Check the last available technical status, capabilities, interval counters and watchdog evidence. |
-| `report.md` | Review the environment, settings, losses, first 50 findings and first 200 relevant events before sharing. |
+| `report.md` | Review the environment, settings, losses, first 50 [findings and thresholds](troubleshooting.md#interpret-recording-findings) and first 200 relevant events before sharing. |
 
 The exporter reads version 1 and older unversioned recordings. Older recordings may lack capture environment details. For unsupported formats, **Download Personal original** saves the entire private recording without filtering, including any notes. Keep this archive private. It contains the original catalog record in `summary.json` and the stored blocks in `evidence.bin`. Each block starts with two unsigned 64-bit big-endian integers giving the final sequence and byte length, followed by its unchanged bytes. Use a compatible release to interpret it.
 
