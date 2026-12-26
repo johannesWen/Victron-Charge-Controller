@@ -13,7 +13,7 @@ import voluptuous as vol
 
 from homeassistant.util import dt as dt_util
 
-from .incidents import AUTOMATIC, TRIGGERS, needs_history
+from .incidents import AUTOMATIC, TIMELINE_LIMIT, TRIGGERS, needs_history
 
 INTERVALS = {"high_detail": 1, "standard": 5, "long_term": 30}
 RETENTION = {"retention_days": 7, "storage_limit_mb": 500, "recording_limit": 20}
@@ -84,8 +84,22 @@ def valid_checkpoint(session):
     try:
         start = datetime.fromisoformat(session["started_at"])
         duration = session["duration_seconds"]
+        maximum = 86400
+        if "incidents" in session:
+            events = session["incidents"]
+            if not (isinstance(events, list) and 0 < len(events) <= TIMELINE_LIMIT
+                    and events[0]["phase"] == "trigger" and all(
+                        datetime.fromisoformat(event["timestamp"]).tzinfo is not None
+                        and "trigger_" + event["fault"] in TRIGGERS
+                        and type(event["incident_id"]) is str
+                        and event["phase"] in ("trigger", "repeat", "recovered")
+                        and 60 <= event["cooldown_seconds"] <= 86400
+                        and 0 <= event["requested_after_seconds"] <= 1800 for event in events
+                    )):
+                return False
+            maximum += 3600 + 1800 + 86400  # Ring, extension, then follow-up events.
         if not (
-            start.tzinfo is not None and type(duration) in (int, float) and 0 <= duration <= 2 * 86400 + 5400
+            start.tzinfo is not None and type(duration) in (int, float) and 0 <= duration <= maximum
             and type(session["unknown_loss"]) is bool
             and all(counter(session[key]) for key in (
                 "expected_samples", "samples", "dropped_samples", "dropped_events", "size_bytes",
@@ -99,9 +113,15 @@ def valid_checkpoint(session):
         if session.get("incidents"):
             history = session.get("history_seconds", 0)
             limit = 3600 if session.get("automatic") else minutes * 60 + 1800
+            if not session.get("automatic"):
+                original = datetime.fromisoformat(session.get("manual_deadline", session["deadline"]))
+                if original != start + timedelta(seconds=history, minutes=minutes):
+                    return False
             return (
                 session["total_rows"] > 0 and type(minutes) is int and 15 <= minutes <= 1440
                 and 0 <= history <= 3600 and session["profile"] in INTERVALS
+                and counter(session.get("history_expected_samples", 0))
+                and session.get("history_expected_samples", 0) <= session["expected_samples"]
                 and duration <= limit + history
                 and start <= datetime.fromisoformat(session["deadline"]) <= start + timedelta(seconds=limit + history)
             )
@@ -280,6 +300,8 @@ class RecordingStore:
                 samples=samples, expected_samples=expected, dropped_samples=expected - samples,
                 dropped_events=session.get("dropped_events", 0),
             )
+            # Keep damaged metadata out of the scheduler and incident timeline.
+            session.pop("incidents", None)
             # Preserve the original bytes. Page requests can only see the valid prefix.
             db.execute("UPDATE sessions SET summary = ? WHERE id = ?", (json.dumps(session), session_id))
 
@@ -348,10 +370,11 @@ class RecordingStore:
                 db.execute("INSERT INTO evidence VALUES (?, ?, ?)", (session_id, block[-1]["sequence"], payload))
                 index_context(db, session_id, block)
                 summary["size_bytes"] += len(payload)
-            db.execute(
-                "INSERT INTO sessions VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET summary=excluded.summary",
-                (session_id, json.dumps(summary)),
-            )
+            if "sampling_seconds" in summary:
+                # A cooldown event never moves an older capture to the top.
+                db.execute("UPDATE sessions SET summary = ? WHERE id = ?", (json.dumps(summary), session_id))
+            else:
+                db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?)", (session_id, json.dumps(summary)))
         return summary
 
     def page(self, session_id: str, offset: int, limit: int) -> dict:

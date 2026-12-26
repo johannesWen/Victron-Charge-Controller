@@ -32,7 +32,9 @@ from .incidents import AUTOMATIC, TIMELINE_LIMIT, Cooldowns, IncidentRules, need
 from .measurements import Measurements
 from .recent_history import Ring, frame, preceding, remember
 from .recorded_decisions import DecisionRecorder
-from .recording_store import INTERVALS, OPTIONS, RETENTION, ProtectedLimitError, RecordingStore, include_history, shift, whole_number
+from .recording_store import (
+    INTERVALS, OPTIONS, RETENTION, ProtectedLimitError, RecordingStore, include_history, shift, whole_number,
+)
 
 if TYPE_CHECKING:
     from .coordinator import VictronChargeControlCoordinator
@@ -335,9 +337,8 @@ class Recorder:
         status.pop("incidents", None)
         return status
 
-    async def _start(self, settings: dict, resume: dict | None = None, faults=()) -> None:
-        now = dt_util.utcnow()
-        self.start_time = self.hass.loop.time()
+    async def _start(self, settings: dict, resume: dict | None = None, occurrence=None) -> None:
+        faults, self.start_time, now = occurrence or ((), self.hass.loop.time(), dt_util.utcnow())
         self.duration = settings["after_minutes" if faults else "duration_minutes"] * 60
         self.interval = INTERVALS[settings["profile"]]
         self.error_code = None
@@ -393,7 +394,7 @@ class Recorder:
         if faults:
             self.current["automatic"] = True
             for fault, phase in faults:
-                self._incident(fault, phase, now)
+                self._incident(fault, phase, self.start_time, now)
             if not self.duration:
                 await self._finish("completed")
                 return
@@ -408,7 +409,7 @@ class Recorder:
                 self.latest = {}
                 self.source = Measurements(self.coordinator, self._change, self._event)
                 self.decisions = DecisionRecorder(self.coordinator, self._event)
-            baseline = self.source.snapshot() if ring is not None else None
+            baseline = self.source.snapshot()
             if ring:
                 self.ring = Ring(self.hass.loop.time(), self.zone, baseline, self.settings["ring_minutes"], self.latest)
             elif ring is False:
@@ -438,15 +439,17 @@ class Recorder:
             self._attach(None, 0, dt_util.utcnow())
         self.rules = IncidentRules(self.source.trace.previous_safety, self.coordinator)
 
-    def _incident(self, fault, phase, now):
+    def _incident(self, fault, phase, at, now):
         before = self.settings["before_minutes"] * 60
         after = self.settings["after_minutes"] * 60
-        elapsed = min(self.duration, self._elapsed())
+        elapsed = max(0, min(self.duration, at - self.start_time))
         start = datetime.fromisoformat(self.current["started_at"])
-        if self.ring and before > elapsed and not self.current.get("incidents") and self.ring.start < self.start_time:
-            self.history = self.ring.snapshot(self.start_time, start, (before - elapsed) / 60, prefix=True)
         automatic = self.current.get("automatic")
-        if elapsed + after > self.duration and not (automatic and not self.current.get("incidents")):
+        if self.ring and before > elapsed and not self.current.get("incidents") and self.ring.start < self.start_time:
+            self.history = self.ring.snapshot(
+                self.start_time, start, (before - elapsed) / 60, prefix=True, include_trigger=automatic,
+            )
+        if elapsed + after > self.duration:
             if not automatic:
                 self.current.setdefault("manual_deadline", self.current["deadline"])
             maximum = (3600 if automatic else self.current["duration_minutes"] * 60 + 1800)
@@ -457,14 +460,15 @@ class Recorder:
             self.current["deadline"] = (start + timedelta(seconds=self.duration)).isoformat(timespec="microseconds")
         data = {
             "version": 1, "incident_id": uuid4().hex, "fault": fault, "phase": phase,
-            "requested_before_seconds": self.settings["before_minutes"] * 60,
-            "requested_after_seconds": self.settings["after_minutes"] * 60,
+            "requested_before_seconds": before, "requested_after_seconds": after,
             "cooldown_seconds": self.settings["cooldown_minutes"] * 60,
             "before_seconds": min(before, elapsed + (self.history[0]["duration_seconds"] if self.history else 0)),
         }
-        self._row("incident", data, elapsed, now)
+        # Keep sequence time monotonic when other evidence arrived while the worker waited.
+        order = min(self.duration, self._elapsed()) if at > self.start_time else 0
+        self._row("incident", data, order, now)
         remember_incident(self.current, data, now)
-        self.cooldowns.add(self.current, data, self.hass.loop.time())
+        self.cooldowns.add(self.current, data, at)
 
     async def _capture(self):
         """One bounded worker, independent of the report and control callbacks."""
@@ -504,10 +508,10 @@ class Recorder:
         if not triggers:
             return
         if not self.current:
-            await self._start(self.settings, faults=triggers)
+            await self._start(self.settings, occurrence=(triggers, at, now))
         elif not self.current["reason"]:
             for fault, phase in triggers:
-                self._incident(fault, phase, now)
+                self._incident(fault, phase, at, now)
             await self._write()
 
     async def _follow_up(self, session_id, marker, now):
@@ -629,7 +633,7 @@ class Recorder:
                 if len(self.occurrences) == 1:
                     self.hass.async_create_task(self._capture(), eager_start=False)
         if not self.current or self.current["reason"]:
-            return self.ring is not None and data is not None or bool(self.rules and data)
+            return data is not None and (self.ring is not None or kind == "settings")
         elapsed = self._elapsed()
         if elapsed >= self.duration:
             return self.ring is not None

@@ -1,6 +1,9 @@
 """Automatic recordings through HA and the isolated GX simulator."""
 
 import asyncio
+import shutil
+import sqlite3
+from threading import Event
 
 import pytest
 
@@ -375,3 +378,60 @@ async def test_entities_follow_automatic_session(controller_hass, gx):
         assert hass.states.is_state(REMAINING, "300")
         await action(hass, "stop_recording")
         assert hass.states.is_state(ACTIVE, "off") and hass.states.is_state(COUNT, "1")
+
+
+@pytest.mark.parametrize("damage", ["$.incidents[0].timestamp", "$.manual_deadline", "$.history_expected_samples"])
+async def test_damaged_incident_metadata_cannot_restart_a_timer(controller_hass, gx, tmp_path, damage):
+    hass = controller_hass
+    async with bound_entry(hass, gx) as entry:
+        await configure(hass, automatic_enabled=True, ring_enabled=True, after_minutes=30)
+        started = await action(hass, "start_recording", duration_minutes=15)
+        await gx.control(lost_soc=True)
+        await wait_for_status(hass, lambda s: "soc" in s["required_unavailable"])
+        await hass.async_block_till_done()
+        await hass.config_entries.async_unload(entry.entry_id)
+
+        def damage_media():
+            path = next((tmp_path / ".victron_charge_control").glob("*.sqlite"))
+            with sqlite3.connect(path) as db:
+                db.execute("UPDATE sessions SET summary = json_set(summary, ?, 'broken')", (damage,))
+            db.close()
+
+        await asyncio.to_thread(damage_media)
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        restored = await action(hass, "recording_status")
+        assert restored["reason"] == "interrupted" and restored["unknown_loss"]
+        assert not restored["active"] and await recording_rows(hass, started["session_id"])
+
+
+async def test_slow_save_cannot_move_the_first_occurrence_or_restart_cooldown(controller_hass, gx, monkeypatch):
+    hass = controller_hass
+    async with bound_entry(hass, gx):
+        await configure(hass, ring_enabled=True, automatic_enabled=True, cooldown_minutes=1, after_minutes=0)
+        clock, jump = hass.loop.time, 0
+        monkeypatch.setattr(hass.loop, "time", lambda: clock() + jump)
+        started, resume = Event(), Event()
+        disk_usage = shutil.disk_usage
+
+        def slow_disk(path):
+            started.set()
+            resume.wait(5)
+            return disk_usage(path)
+
+        monkeypatch.setattr(shutil, "disk_usage", slow_disk)
+        saving = asyncio.create_task(action(hass, "save_ring_buffer"))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            for active in (True, False, True):
+                if not active:
+                    jump = 61
+                await gx.control(dess=active)
+                await wait_for_status(hass, lambda s: bool(s["conflicts"]) == active)
+        finally:
+            resume.set()
+            await saving
+        await hass.async_block_till_done()
+        sessions = (await websocket(hass))["result"]["recordings"]
+        assert len(sessions) == 3  # Ring save and two incidents over a minute apart.
+        for session in sessions[:2]:
+            assert session["incidents"][0]["phase"] == "trigger"
