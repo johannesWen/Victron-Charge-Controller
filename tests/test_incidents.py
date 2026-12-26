@@ -1,9 +1,11 @@
 """Automatic recordings through HA and the isolated GX simulator."""
 
 import asyncio
+from datetime import datetime, timedelta
 import shutil
 import sqlite3
 from threading import Event
+from unittest.mock import patch
 
 import pytest
 
@@ -436,3 +438,21 @@ async def test_slow_save_cannot_move_the_first_occurrence_or_restart_cooldown(co
         assert len(sessions) == 3  # Ring save and two incidents over a minute apart.
         for session in sessions[:2]:
             assert session["incidents"][0]["phase"] == "trigger"
+
+
+async def test_restart_after_auto_deadline_excludes_downtime_from_sampled_coverage(controller_hass, gx):
+    hass = controller_hass
+    async with bound_entry(hass, gx) as entry:
+        await configure(hass, automatic_enabled=True, before_minutes=0)
+        await gx.control(lost_soc=True)
+        await wait_for_status(hass, lambda s: "soc" in s["required_unavailable"])
+        await hass.async_block_till_done()
+        started = await action(hass, "recording_status")
+        await hass.config_entries.async_unload(entry.entry_id)
+        later = datetime.fromisoformat(started["deadline"]) + timedelta(seconds=60)
+        with patch("homeassistant.util.dt.utcnow", return_value=later):
+            assert await hass.config_entries.async_setup(entry.entry_id)
+            session = await saved(hass)
+            assert session["reason"] == "interrupted" and session["duration_seconds"] == 300
+            assert session["sampling_seconds"] < 10
+            assert session["expected_samples"] == 300 and session["unknown_loss"]
