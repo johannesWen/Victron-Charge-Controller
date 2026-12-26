@@ -164,15 +164,23 @@ async def test_filter_range_with_linked_start_context_and_explicit_notes(control
     assert rows == await recording_rows(hass, session["session_id"])
 
 
-async def test_legacy_and_unsupported_personal_original(controller_hass, gx, marker_api, tmp_path):
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_legacy_and_unsupported_personal_original(controller_hass, gx, marker_api, tmp_path, notifications):
     """Simulate a store retained across upgrades, then a downgrade to this release."""
     import sqlite3
     import zlib
+
+    from .test_incidents import configure
 
     hass = controller_hass
     entry = await setup(hass, gx)
     await action(hass, "start_recording")
     await action(hass, "mark_event", comment="personal note")
+    await configure(hass, automatic_enabled=True, before_minutes=0, after_minutes=0)
+    for conflict in (True, False):
+        await gx.control(dess=conflict)
+        await wait_for_status(hass, lambda s: bool(s["conflicts"]) == conflict)
+        await hass.async_block_till_done()
     session = await action(hass, "stop_recording")
     options = {"session_id": session["session_id"]}
     async with marker_api.post(EXPORT, json={**options, "action": "original"}) as reply:
@@ -214,6 +222,11 @@ async def test_legacy_and_unsupported_personal_original(controller_hass, gx, mar
     assert not (await websocket(hass, "recording_details", **options))["success"]
     original = await download(marker_api, session, action="original")
     assert original["summary.json"] == summary and block in original["evidence.bin"]
+    await gx.control(dess=True)
+    await wait_for_status(hass, lambda s: s["conflicts"])
+    await hass.async_block_till_done()
+    assert await download(marker_api, session, action="original") == original
+    assert (await action(hass, "recording_status"))["recording_count"] == 2
 
 
 async def test_invalid_ranges_and_storage_failure_leave_original_intact(controller_hass, gx, marker_api, monkeypatch):

@@ -207,7 +207,8 @@ class Recorder:
             await self._prepare_capture()
         if self.settings["ring_enabled"] and not self.closed:
             self._enable_ring()
-        self.cooldowns.restore(reversed(self.recordings), self.hass.loop.time(), dt_util.utcnow())
+        eligible = (s for s in reversed(self.recordings) if supported(s))
+        self.cooldowns.restore(eligible, self.hass.loop.time(), dt_util.utcnow())
         if self.settings["automatic_enabled"] and not self.closed:
             self._arm()
         if interrupted and not self.closed:
@@ -535,7 +536,7 @@ class Recorder:
 
     async def _follow_up(self, session_id, marker, now):
         saved = next((s for s in self.recordings if s["session_id"] == session_id), None)
-        if not saved or saved.get("timeline_limited"):
+        if not saved or not supported(saved) or saved.get("timeline_limited"):
             return
         session = saved.copy()
         remember_incident(session, marker, now)
