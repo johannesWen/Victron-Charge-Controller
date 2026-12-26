@@ -100,8 +100,10 @@ class Archive:
         """The gap row may be flushed well after the missed observations."""
         data = row["data"]
         start, end = data["from_seconds"], data["to_seconds"]
-        low = max(start, (self.start - self.origin).total_seconds())
-        high = min(end, (self.end - self.origin).total_seconds())
+        # UTC bounds are inclusive and have microsecond precision. A ring
+        # prefix can otherwise place the last missed sample just past the gap.
+        low = max(round(start, 6), (self.start - self.origin).total_seconds())
+        high = min(round(end, 6), (self.end - self.origin).total_seconds())
         if high < low:
             return None
         if data["dropped_samples"]:
@@ -111,11 +113,10 @@ class Archive:
             if data.get("reason") == "restart":
                 # Live sampling starts at the end of the prepended ring history.
                 first = history + (math.floor((start - history) / interval) + 1) * interval
-            # Match the microsecond precision of the inclusive UTC range.
             skipped = max(0, math.ceil(round(low - first, 6) / interval))
             through = min(data["dropped_samples"], math.floor(round(high - first, 6) / interval) + 1)
             data["dropped_samples"] = max(0, through - skipped)
-        if data["dropped_events"] and (low > start or high < end):
+        if data["dropped_events"] and (low > round(start, 6) or high < round(end, 6)):
             data.update(unknown_loss=True, dropped_events=0)
         data.update(from_seconds=low, to_seconds=high)
         stamp = self.origin + timedelta(seconds=high)

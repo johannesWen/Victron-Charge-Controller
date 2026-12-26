@@ -458,7 +458,10 @@ async def test_export_grouped_automatic_incident_and_sampling_intervals(
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
-async def test_restart_gap_matches_live_profile_after_ring_history(controller_hass, gx, marker_api, monkeypatch):
+@pytest.mark.parametrize("history", [4.1234567, 4.1234568])
+async def test_restart_gap_matches_live_profile_after_ring_history(
+    controller_hass, gx, marker_api, monkeypatch, history,
+):
     from datetime import datetime, timedelta
     from unittest.mock import patch
 
@@ -466,19 +469,24 @@ async def test_restart_gap_matches_live_profile_after_ring_history(controller_ha
 
     hass = controller_hass
     entry = await setup(hass, gx)
-    await configure(hass, ring_enabled=True, automatic_enabled=True, after_minutes=0)
     clock = hass.loop.time
-    monkeypatch.setattr(hass.loop, "time", lambda: clock() + 4)
-    started = await action(hass, "start_recording", profile="standard")
+    # Fix the fractional ring prefix independently of the host's monotonic clock.
+    monkeypatch.setattr(hass.loop, "time", lambda: 10)
+    await configure(hass, ring_enabled=True, automatic_enabled=True, after_minutes=0)
+    monkeypatch.setattr(hass.loop, "time", lambda: 10 + history)
+    started = await action(hass, "start_recording", duration_minutes=15, profile="standard")
+    start = clock()
+    monkeypatch.setattr(hass.loop, "time", lambda: 10 + history + (clock() - start))
     await gx.control(dess=True)
     await wait_for_status(hass, lambda s: s["conflicts"])
     await hass.async_block_till_done()
     assert await hass.config_entries.async_unload(entry.entry_id)
+    monkeypatch.setattr(hass.loop, "time", clock)
     live = datetime.fromisoformat(started["started_at"])
-    with patch("homeassistant.util.dt.utcnow", return_value=live + timedelta(seconds=11)):
+    with patch("homeassistant.util.dt.utcnow", return_value=live + timedelta(seconds=10)):
         assert await hass.config_entries.async_setup(entry.entry_id)
         session = await action(hass, "stop_recording")
-    assert 4 <= session["history_seconds"] < 5
+    assert session["history_seconds"] == pytest.approx(history)
     for low, high, expected in ((5, 5, 1), (10, 10, 1), (5, 10, 2), (5.000001, 9.999999, 0)):
         bounds = {"start": (live + timedelta(seconds=low)).isoformat(),
                   "end": (live + timedelta(seconds=high)).isoformat()}
