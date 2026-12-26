@@ -1,0 +1,36 @@
+# Dashboard card architecture
+
+Read this when adding a view, tracking a stale render or investigating why a newly built card is missing. The [dashboard guide](../../docs/dashboard-card.md) describes the user-facing options.
+
+## One card, five views
+
+[VictronChargeControllerCard](../../frontend/src/victron-charge-controller-card.js) and its editor share a module. `setConfig` calls [normalizeView](../../frontend/src/view.mjs), which tolerates whitespace and case and falls back to Settings for old or unknown values. Keep the editor's `config-changed` event, routing in `render`, help topics and normalization in sync. All five views share GX status.
+
+| View | Where to change behavior | Boundary to preserve |
+| --- | --- | --- |
+| Settings | `_renderControlsView` and shared control helpers | Recheck availability in handlers and preserve drafts after failed saves. |
+| Overview | `_renderOverviewView` and [GX evidence](../../frontend/src/gx-evidence.mjs) | Render the controller's calculation. A requested target, a measured wattage and a confirmed setting have different meanings. |
+| Plan | `_renderPlanView`, automatic and fixed pages, [forecast helpers](../../frontend/src/solar-forecast.mjs) | Price and PV share period edits. Switching charts must cancel unfinished drags and close the picker. |
+| History | `_renderHistoryView` and `_ensureCostStatsLoaded` | Bind replies to the selected statistics window and series. |
+| Diagnostics | [DiagnosticsView](../../frontend/src/diagnostics.mjs), [RecordingChart](../../frontend/src/recording-chart.mjs) and [RecordingExport](../../frontend/src/recording-export.mjs) | Only instantiate the recording UI for active administrators viewing Diagnostics. |
+
+For a Settings control start with `_renderToggle` or `_renderSlider`. Check
+`SETTINGS_HELP` and `RELATIVE_SETTINGS_HELP`. The [Settings help tests](../../frontend/test/overview-card.test.mjs)
+exercise examples with Relative mode both on and off and count reachable
+topics. Update the count only after checking that the new topic opens.
+
+## Rendering and lifetime
+
+The `hass` setter always keeps the latest object. Plan avoids redrawing large charts for unrelated entity updates by comparing matching entity identities and HA context. New dependencies outside this snapshot need explicit invalidation. Retain the minute refresh for current period boundaries and the independent pending-edit expiry so neither depends on another state push.
+
+Pair work started by `connectedCallback`, `updated` and visibility changes with cleanup in `disconnectedCallback`. [WebSocketPoller](../../frontend/src/websocket-poller.mjs) invalidates earlier requests by generation on refresh or cancellation. Hidden cards must drop stale control evidence. Forecast polling belongs to the automatic Plan page, while GX status spans all views. See [backend interfaces](backend-interfaces.md) for what each request can prove.
+
+## Build and registration
+
+Edit the sources under [frontend/src](../../frontend/src/). [Rollup](../../frontend/rollup.config.mjs) takes the displayed version from the [integration manifest](../../custom_components/victron_charge_control/manifest.json) and writes the tracked [ES module](../../custom_components/victron_charge_control/static/victron-charge-controller-card.js). Include the production build with source changes. Watch mode enables source maps and skips minification.
+
+[Integration registration](../../custom_components/victron_charge_control/__init__.py) serves the file and adds a content-versioned URL to HA. If the file loads but Lovelace cannot find the element, inspect `registerCard` before changing the URL. HA can replace the custom element registry during startup. The card waits for the HA root and re-reads the current registry before defining the elements.
+
+## Verification
+
+Run `npm test` and `npm run build` from [frontend](../../frontend/package.json). The Node suite covers [view fallback](../../frontend/test/view.test.mjs), [routing and controls](../../frontend/test/overview-card.test.mjs) and [render scheduling](../../frontend/test/plan-performance.test.mjs). The [threshold drag](../../frontend/test/threshold-drag.browser.html) and [chart](../../frontend/test/recording-chart.browser.html) browser fixtures are separate from that suite. For loading issues check [test_url_changes_when_card_content_changes](../../tests/test_card_registration.py) and the missing-file path.
