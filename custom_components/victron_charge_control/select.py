@@ -126,5 +126,6 @@ class ActiveFixedPlanSelect(CoordinatorEntity[VictronChargeControlCoordinator], 
             if plan not in self.coordinator.fixed_plans:
                 return
         self.coordinator.set_active_fixed_plan(plan)
+        self.coordinator.record_settings(self._context)
         await self.coordinator.async_request_refresh()
         self.async_write_ha_state()

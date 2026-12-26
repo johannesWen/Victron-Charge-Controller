@@ -2035,3 +2035,39 @@ test('Diagnostics waits for a custom duration when Start immediately follows the
   await Promise.all([changing, starting]);
   assert.match(read(), /Remaining 00:38:00/);
 });
+
+test('A selected reading explains its previous decision with the original settings and time', async t => {
+  const decision = {
+    ...baseline, sequence: 10, kind: 'decision',
+    data: {
+      decision_id: 'd1', revision: 'r1', soc: 20.1, provisional_action: 'discharge',
+      confirmed_action: 'discharge', desired_action: 'discharge', dispatch: 'discharge',
+      reasons: ['solar_only'], demand: { discharge: true, min_soc: 20, hysteresis: 2 },
+      previous_latches: { discharge_solar_only: true }, latches: { discharge_solar_only: true },
+      calculation: { setting_w: 0, surplus_w: -1500, limits_w: 0 },
+      unconstrained_w: -1500, target_setpoint_w: -1500, sell_ct_per_kwh: 3,
+    },
+  };
+  const page = {
+    preceding_decision: decision,
+    revisions: { r1: { revision: 'r1', origin: 'user', values: { min_soc: 20, charge_allowed: true } } },
+    rows: [
+      { ...gap, sequence: 11, kind: 'sample', data: baseline.data },
+      { ...gap, sequence: 12, kind: 'settings', data: {
+        revision: 'r2', values: { min_soc: 25 }, origin: 'automation', changes: { min_soc: { old: 20, new: 25 } },
+      } },
+      { ...decision, sequence: 13, data: { ...decision.data, revision: null } },
+    ],
+  };
+  const { read, control } = await diagnostics(t, message => message.type === recordingType ? catalog : page);
+  await control('Inspect')();
+  for (const text of ['Last decision', '01:02:03.123456 UTC', '01:02:08.123456 UTC', 'Solar only',
+    'Desired Action discharge', 'Target Setpoint -1500 W', 'Base power 0 W', 'Solar surplus -1500 W',
+    'Min SOC 20%', 'Sell 3 ct/kWh']) assert.ok(read().includes(text), text);
+  assert.doesNotMatch(read(), /Min SOC 25%/);
+  await control('Recorded row', '@change')({ target: { value: '1' } });
+  assert.match(read(), /automation.*Min SOC.*20%.*25%/);
+  assert.match(read(), /Settings at decision.*Min SOC 20%/);
+  await control('Recorded row', '@change')({ target: { value: '2' } });
+  assert.match(read(), /Settings unavailable/);
+});

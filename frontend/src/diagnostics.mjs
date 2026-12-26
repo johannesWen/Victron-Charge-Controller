@@ -56,7 +56,100 @@ function reading([key, item]) {
   `;
 }
 
+const TERM_LABELS = {
+  setting_w: 'Base power', pv_charge_w: 'PV charge', surplus_w: 'Solar surplus',
+  grid_consumer_w: 'Grid Consumer', battery_feedback_w: 'Battery feedback',
+  site_load_w: 'Site load', meter_fallback_w: 'Meter fallback', limits_w: 'Limits',
+  sell_ct_per_kwh: 'Sell', buy_ct_per_kwh: 'Buy',
+  buy_eur_per_kwh: 'Buy', sell_eur_per_kwh: 'Sell',
+  target_setpoint_w: 'Target Setpoint', desired_action: 'Desired Action',
+  confirmed_action: 'After confirmation', provisional_action: 'Provisional action',
+  previous_latches: 'Previous SOC latches', latches: 'SOC latches',
+};
+const REASONS = {
+  solar_only: 'Solar only · The Min SOC latch removes battery discharge while surplus can still be exported.',
+  min_soc: 'Min SOC protection blocks discharge.',
+  max_soc: 'Max SOC protection blocks charging until SOC falls below the release threshold.',
+  grid_meter_unavailable: 'Grid meter unavailable · Grid charging paused.',
+  import_limit_reached: 'Import ceiling reached · Grid charging paused.',
+  awaiting_confirmation: 'Awaiting confirmation before changing the published action.',
+  sell_price_unavailable: 'Sell price unavailable · No new feed-in limit requested.',
+  battery_feedback: 'Battery feedback replaces solar and Grid Consumer adjustments.',
+  feedback_unavailable: 'Battery feedback unavailable · Using fallback control.',
+};
+
+function fieldName(key) {
+  const name = key.replace(/_(w|kw|pct|ct_per_kwh|eur_per_kwh)$/, '')
+    .replaceAll('_', ' ').replace(/\b(soc|gx|pv|dc)\b/g, match => match.toUpperCase());
+  return TERM_LABELS[key] ?? name[0].toUpperCase() + name.slice(1);
+}
+
+function fieldValue(key, value) {
+  if (value == null) return 'Unavailable';
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+  if (typeof value === 'object') {
+    if (Array.isArray(value) && !value.length) return 'None';
+    if (!Array.isArray(value)) return fields(value);
+    if (value.every(item => typeof item !== 'object')) return value.join(' · ') + (key.endsWith('_w') ? ' W' : '');
+    return html`<details><summary>${value.length} intervals</summary>
+      ${value.map(item => html`<div>${fieldValue('', item)}</div>`)}</details>`;
+  }
+  if (key.endsWith('_ct_per_kwh') || key.endsWith('price_threshold')) return value + ' ct/kWh';
+  if (key.endsWith('_eur_per_kwh')) return value + ' EUR/kWh';
+  if (key.endsWith('_kw')) return value + ' kW';
+  if (key.endsWith('_w') || /_(power|setpoint|feed_in|deadband)$/.test(key)) return value + ' W';
+  if (key.endsWith('_seconds')) return value + ' s';
+  if (/(^soc$|_soc$|_pct$|hysteresis$|_share$|_offset$|recovery_target$)/.test(key)) return value + '%';
+  return value;
+}
+
+function fields(data) {
+  return html`<div class="record-stats">${Object.entries(data).map(([key, value]) => html`
+    <div><span>${fieldName(key)}</span> <strong>${fieldValue(key, value)}</strong></div>`)}</div>`;
+}
+
+function settingsEvidence({ origin, revision, values, changes = {} }) {
+  return html`
+    <strong>Settings · ${origin}</strong>
+    ${Object.entries(changes).map(([key, change]) => html`
+      <div>${fieldName(key)} ${fieldValue(key, change.old)} → ${fieldValue(key, change.new)}</div>`)}
+    <details><summary>Revision ${revision}</summary>${fields(values)}</details>
+  `;
+}
+
+function decisionEvidence(page, index) {
+  let decision = page.preceding_decision;
+  const revisions = new Map(Object.entries(page.revisions ?? {}));
+  for (const row of page.rows.slice(0, index + 1)) {
+    if (row.kind === 'decision') decision = row;
+    if (row.kind === 'settings') revisions.set(row.data.revision, row.data);
+  }
+  if (!decision) return html`<p>No decision recorded at or before this point.</p>`;
+  const { decision_id, revision, reasons = [], calculation, desired_action, dispatch, provisional_action,
+    confirmed_action, target_setpoint_w, unconstrained_w, demand, previous_latches, latches, ...inputs } = decision.data;
+  const settings = revisions.get(revision);
+  return html`
+    <div class="section-header">Last decision <span>#${decision.sequence}</span></div>
+    <div>${timestamp(decision.timestamp)} · Local UTC${decision.local_offset}</div>
+    ${fields({ desired_action, dispatch: dispatch ?? 'None', target_setpoint_w })}
+    ${reasons.map(reason => html`<div>${REASONS[reason] ?? fieldName(reason)}</div>`)}
+    <details><summary>Demand and SOC protection</summary>
+      ${fields({ provisional_action, confirmed_action, demand, previous_latches, latches })}
+    </details>
+    <details><summary>Setpoint calculation</summary>
+      ${calculation ? fields({ ...calculation, unconstrained_w, target_setpoint_w }) : 'Calculation unavailable'}
+    </details>
+    <details><summary>Decision inputs and timers</summary>${fields(inputs)}</details>
+    ${settings ? html`<details><summary>Settings at decision</summary>
+      ${fields(settings.values)}<div>Revision ${revision} · ${settings.origin}</div></details>`
+      : html`<p>Settings unavailable for this decision.</p>`}
+    <div>Decision ${decision_id}</div>
+  `;
+}
+
 function evidence({ kind, data }) {
+  if (kind === 'decision') return nothing;
+  if (kind === 'settings') return settingsEvidence(data);
   if (kind === 'gap') return html`
     <strong>Gap from ${data.from_seconds} s to ${data.to_seconds} s</strong>
     ${losses(data)}
@@ -230,6 +323,7 @@ export class DiagnosticsView {
         </select>
       </label>
       <p>${timestamp(row.timestamp)} · Local UTC${row.local_offset}</p>
+      ${decisionEvidence(page, index)}
       ${evidence(row)}
     `;
   }

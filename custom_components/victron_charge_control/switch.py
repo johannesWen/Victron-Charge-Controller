@@ -213,6 +213,7 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
     async def _async_set_enabled(self, enabled: bool) -> None:
         key = self.entity_description.key
         setattr(self.coordinator, self.entity_description.coordinator_attr, enabled)
+        self.coordinator.record_settings(self._context)
         if key in ("charge_allowed", "discharge_allowed"):
             # Publish the permission even if the refresh has to wait on a device.
             self.async_write_ha_state()
@@ -222,6 +223,7 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
             return
         if key == "relative_auto_mode" and self.coordinator.control_mode == MODE_AUTO:
             self.coordinator.calculate_auto_schedule()
+            self.coordinator.record_settings(origin="schedule")
         await self.coordinator.async_request_refresh()
         self.async_write_ha_state()
 

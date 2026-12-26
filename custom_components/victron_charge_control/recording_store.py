@@ -43,6 +43,12 @@ class RecordingStore:
                 "CREATE TABLE IF NOT EXISTS evidence "
                 "(id TEXT, last_row INTEGER, payload BLOB, PRIMARY KEY(id, last_row))"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS context_blocks "
+                "(id TEXT, reference TEXT, first_row INTEGER, last_row INTEGER, "
+                "PRIMARY KEY(id, reference, first_row), "
+                "FOREIGN KEY(id, last_row) REFERENCES evidence(id, last_row) ON DELETE CASCADE)"
+            )
             yield db
             self.size = db.execute("PRAGMA page_count").fetchone()[0] * page_size
 
@@ -74,6 +80,7 @@ class RecordingStore:
                     raise ValueError
                 payload = zlib.compress(raw, 3)
                 db.execute("INSERT INTO evidence VALUES (?, ?, ?)", (session_id, block[-1]["sequence"], payload))
+                index_context(db, session_id, block)
                 summary["size_bytes"] += len(payload)
             db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?)", (session_id, json.dumps(summary)))
         return summary
@@ -86,11 +93,59 @@ class RecordingStore:
                 "SELECT payload FROM evidence WHERE id = ? AND last_row >= ? ORDER BY last_row LIMIT ?",
                 (session_id, offset, limit + 1),
             ):
-                decoder = zlib.decompressobj()
-                raw = decoder.decompress(payload, BLOCK_BYTES)
-                if not decoder.eof:
-                    raise ValueError
-                rows.extend(row for row in json.loads(raw) if row["sequence"] >= offset)
+                rows.extend(row for row in decode_block(payload) if row["sequence"] >= offset)
                 if len(rows) > limit:
                     break
-        return {"rows": rows[:limit], "next_offset": offset + limit if len(rows) > limit else None}
+            result = {"rows": rows[:limit], "next_offset": offset + limit if len(rows) > limit else None}
+            if offset and rows and db.execute("SELECT 1 FROM sqlite_master WHERE name='context_blocks'").fetchone():
+                result.update(page_context(db, session_id, offset, result["rows"]))
+            return result
+
+
+def decode_block(payload):
+    decoder = zlib.decompressobj()
+    raw = decoder.decompress(payload, BLOCK_BYTES)
+    if not decoder.eof:
+        raise ValueError
+    return json.loads(raw)
+
+
+def index_context(db, session_id, block):
+    """Index each revision and just the first decision of each compressed block."""
+    references = {}
+    for row in block:
+        if row["kind"] == "decision":
+            references.setdefault("decision", row["sequence"])
+        elif row["kind"] == "settings":
+            references[row["data"]["revision"]] = row["sequence"]
+    if references:
+        db.executemany("INSERT INTO context_blocks VALUES (?, ?, ?, ?)", (
+            (session_id, ref, first, block[-1]["sequence"]) for ref, first in references.items()
+        ))
+
+
+def page_context(db, session_id, offset, rows):
+    """Resolve the last known decision and its settings without scanning earlier pages."""
+    def preceding(reference, kind):
+        block = db.execute(
+            "SELECT payload FROM context_blocks JOIN evidence USING (id, last_row) "
+            "WHERE id=? AND reference=? AND first_row<? ORDER BY first_row DESC LIMIT 1",
+            (session_id, reference, offset),
+        ).fetchone()
+        if block:
+            for row in reversed(decode_block(block[0])):
+                if row["sequence"] < offset and row["kind"] == kind and (
+                    kind == "decision" or row["data"]["revision"] == reference
+                ):
+                    return row
+        return None
+
+    decision = preceding("decision", "decision")
+    revisions = {}
+    available = {row["data"]["revision"] for row in rows if row["kind"] == "settings"}
+    for row in [decision, *rows]:
+        if row and row["kind"] == "decision" and (ref := row["data"].get("revision")) and ref not in available:
+            available.add(ref)
+            if revision := preceding(ref, "settings"):
+                revisions[ref] = revision["data"]
+    return {"preceding_decision": decision, "revisions": revisions}
