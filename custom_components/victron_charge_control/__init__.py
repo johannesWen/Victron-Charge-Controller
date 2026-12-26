@@ -23,6 +23,7 @@ from .const import (
 )
 from .coordinator import VictronChargeControlCoordinator
 from .migration import offer_resume, publish_migration_issue, requires_manual_activation
+from .recording import Recorder
 from .services import async_setup_services, async_unload_services
 from .tariffs import legacy_fixed_formula
 from .websocket_api import async_register_commands
@@ -186,6 +187,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         runtime.attach(coordinator)
         await coordinator.async_setup()
+        coordinator.recorder = Recorder(coordinator)
         if runtime.migration_pending:
             publish_migration_issue(hass, entry)
         elif requires_manual_activation(entry):

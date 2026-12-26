@@ -7,6 +7,8 @@ import { normalizeView } from '../src/view.mjs';
 import * as forecast from '../src/solar-forecast.mjs';
 
 // Capture real Lit bindings so tests can invoke the rendered control handlers.
+const diagnosticsSource = readFileSync(new URL('../src/diagnostics.mjs', import.meta.url), 'utf8')
+  .replace(/^import .*;\r?\n/gm, '').replace('export class', 'class');
 const source = readFileSync(new URL('../src/victron-charge-controller-card.js', import.meta.url), 'utf8')
   .replace(/^import .*;\r?\n/gm, '')
   .replace(/registerCard\(\);\s*$/, 'globalThis.Card = VictronChargeControllerCard; globalThis.Editor = VictronChargeControllerCardEditor;');
@@ -14,7 +16,7 @@ const source = readFileSync(new URL('../src/victron-charge-controller-card.js', 
 function setup({ mode = 'auto', charge = 'on', discharge = 'off', prefix = 'garage_victron' } = {}) {
   const templates = [], calls = [];
   const template = (strings, ...values) => {
-    const rendered = strings.reduce((text, string, i) => text + string + (values[i] ?? ''), '');
+    const rendered = strings.reduce((text, string, i) => text + string + (typeof values[i] === 'function' ? '' : values[i] ?? ''), '');
     templates.push({ strings, values, rendered });
     return rendered;
   };
@@ -30,6 +32,7 @@ function setup({ mode = 'auto', charge = 'on', discharge = 'off', prefix = 'gara
     document: { addEventListener() {}, removeEventListener() {} },
     window: { removeEventListener() {} }, setTimeout, clearTimeout,
   });
+  vm.runInContext(diagnosticsSource, context);
   vm.runInContext(source, context);
   const card = new context.Card();
   card.setConfig({ view: ' Overview ', entity_prefix: prefix });
@@ -75,9 +78,9 @@ async function connectGx(t, status) {
   return fixture;
 }
 
-test('All four views show live GX connection and control next to existing card content', async t => {
+test('All five views show live GX connection and control next to existing card content', async t => {
   const { card, calls } = await connectGx(t, { connected: true, mode: 'auto', latched: false, blocker: null });
-  for (const view of ['Overview', 'Plan', 'History', 'Settings']) {
+  for (const view of ['Overview', 'Plan', 'History', 'Settings', 'Diagnostics']) {
     card.setConfig({ ...card.config, view });
     const output = card.render();
     assert.ok(output.includes(`<span>${view}</span>`));
@@ -1769,4 +1772,266 @@ test('Mode help explains Off, separate stop release and one-time Auto resume', (
   assert.match(output, /stops refreshing/i);
   assert.match(output, /Clear stop to Off/);
   assert.match(output, /Resume previous Auto/);
+});
+
+test('Diagnostics is the fifth editor view and keeps Settings as the default', () => {
+  const { card, editor, templates } = setup();
+  editor.setConfig(card.constructor.getStubConfig());
+  assert.match(editor.render(), /value="settings" \?selected=true[\s\S]*value="diagnostics"/);
+  const select = templates.find(node => node.strings.join('').includes('<select id="view"'));
+  binding(select, '@change')({ target: { value: 'diagnostics' } });
+  card.setConfig(editor.lastEvent.detail.config);
+  assert.match(card.render(), /<span>Diagnostics<\/span>/);
+  assert.match(card.render(), /administrator/i);
+});
+
+const recordingType = 'victron_charge_control/recording';
+const idle = () => ({
+  settings: { profile: 'high_detail', duration_minutes: 60 },
+  status: { active: false, last_error: null, storage_bytes: 0, recording_count: 0 },
+  recordings: [],
+});
+
+async function diagnostics(t, reply, admin = true) {
+  const { card, templates } = setup({ mode: null });
+  const connection = new EventTarget();
+  const messages = [];
+  card.setConfig({ view: 'diagnostics' });
+  card.hass = { ...card.hass, user: { is_admin: admin }, connection, callWS: async message => {
+    if (message.type === 'victron_charge_control/gx_control_status') return { connected: false, mode: 'off' };
+    messages.push({ ...message });
+    return reply(message);
+  } };
+  card.connectedCallback();
+  t.after(() => card.disconnectedCallback());
+  await new Promise(setImmediate);
+  const read = () => {
+    templates.length = 0;
+    return card.render().replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
+  };
+  function control(label, event = '@click') {
+    read();
+    const template = templates.find(node => node.rendered.includes(label) && node.strings.some(s => s.endsWith(event + '=')));
+    assert.ok(template, label);
+    return binding(template, event);
+  }
+  return { card, read, control, messages, connection };
+}
+
+test('Diagnostics only requests recording data for an administrator in this view', async t => {
+  const ordinary = await diagnostics(t, idle, false);
+  assert.match(ordinary.read(), /administrator/);
+  assert.deepEqual(ordinary.messages, []);
+  const { card, read, messages } = await diagnostics(t, idle);
+  assert.match(read(), /GX offline/);
+  assert.match(read(), /Start recording/);
+  assert.deepEqual(messages, [{ type: recordingType, action: 'status' }]);
+  card.setConfig({ view: 'settings' });
+  card.updated();
+  assert.doesNotMatch(read(), /Start recording/);
+});
+
+test('Diagnostics shares presets, custom durations and all three sampling profiles across cards', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const shared = idle();
+  function reply({ action, type, ...settings }) {
+    if (action === 'configure') Object.assign(shared.settings, settings);
+    return structuredClone(shared);
+  }
+  const first = await diagnostics(t, reply);
+  const second = await diagnostics(t, reply);
+  const text = first.read();
+  for (const label of ['15 min', '1 h', '6 h', '24 h', 'High Detail · 1 s', 'Standard · 5 s', 'Long Term · 30 s']) {
+    assert.ok(text.includes(label), label);
+  }
+  await first.control('>6 h<')();
+  await first.control('Measurement profile', '@change')({ target: { value: 'standard' } });
+  assert.deepEqual(shared.settings, { duration_minutes: 360, profile: 'standard' });
+  await first.control('Duration in minutes', '@change')({ target: { value: '47' } });
+  await first.control('Measurement profile', '@change')({ target: { value: 'long_term' } });
+  assert.deepEqual(shared.settings, { duration_minutes: 47, profile: 'long_term' });
+  t.mock.timers.tick(5000);
+  await new Promise(setImmediate);
+  assert.match(second.card.render(), /\.value=47/);
+  assert.match(second.card.render(), /\.value=long_term/);
+});
+
+const activeRecording = {
+  active: true, profile: 'standard', duration_minutes: 15, started_at: '2026-10-25T01:02:03.123Z',
+  elapsed_seconds: 31, remaining_seconds: 869, size_bytes: 4321, storage_bytes: 4321,
+  samples: 5, expected_samples: 6, dropped_samples: 1, dropped_events: 2, unknown_loss: true,
+  session_id: '0123456789abcdef0123456789abcdef', last_error: null, recording_count: 0,
+};
+
+test('Recording starts once, shows progress during a GX outage and can stop early after reopening', async t => {
+  const recorder = idle();
+  function reply({ action }) {
+    if (action === 'start') recorder.status = activeRecording;
+    if (action === 'stop') recorder.status = idle().status;
+    return structuredClone(recorder);
+  }
+  const first = await diagnostics(t, reply);
+  const start = first.control('Start recording');
+  await Promise.all([start(), start()]);
+  assert.equal(first.messages.filter(m => m.action === 'start').length, 1);
+  first.card.disconnectedCallback();
+  const next = await diagnostics(t, reply);
+  const output = next.read();
+  for (const label of ['GX offline', 'Standard · 5 s', 'Elapsed 00:00:31', 'Remaining 00:14:29',
+    'Samples 5 / 6', 'Dropped samples 1', 'Dropped events 2', 'Unknown loss', '4.3 kB']) {
+    assert.ok(output.includes(label), label);
+  }
+  assert.doesNotMatch(output, /Start recording/);
+  await next.control('Stop & Save')();
+  assert.match(next.read(), /Start recording/);
+});
+
+const completed = {
+  session_id: '0123456789abcdef0123456789abcdef', started_at: '2026-10-25T01:02:03.123456+00:00',
+  reason: 'completed', duration_seconds: 900, profile: 'standard', size_bytes: 1230000,
+  samples: 179, expected_samples: 180, dropped_samples: 1, dropped_events: 0, unknown_loss: false,
+  total_rows: 300,
+};
+
+test('Recording catalog shows time, outcome, duration, profile, size and sample coverage after timed completion', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const session = idle();
+  session.status = activeRecording;
+  const { read, messages } = await diagnostics(t, () => structuredClone(session));
+  assert.match(read(), /Stop & Save/);
+  session.status = { ...idle().status, recording_count: 1, storage_bytes: 1230000 };
+  session.recordings = [completed];
+  t.mock.timers.tick(5000);
+  await new Promise(setImmediate);
+  const output = read();
+  for (const label of ['2026-10-25', 'Completed', '00:15:00', 'Standard · 5 s', '1.2 MB', '179 / 180', 'Inspect']) {
+    assert.ok(output.includes(label), label);
+  }
+  assert.ok(messages.every(m => m.action === 'status'));
+});
+
+const catalog = { ...idle(), recordings: [completed] };
+const baseline = {
+  sequence: 0, timestamp: '2026-10-25T01:02:03.123456+00:00', local_offset: '+01:00',
+  kind: 'baseline', elapsed_seconds: 0, data: {
+    grid_power: { value: 0, unit: 'W', state: 'valid', source: 'gx', reported_at: null,
+      received_at: '2026-10-25T01:02:02.923456+00:00', age_seconds: 0.2 },
+    soc: { value: null, unit: '%', state: 'unavailable', source: 'gx', reported_at: null,
+      received_at: null, age_seconds: null },
+  },
+};
+const gap = {
+  sequence: 1, timestamp: '2026-10-25T01:02:08.123456+00:00', local_offset: '+01:00',
+  kind: 'gap', elapsed_seconds: 5, data: {
+    from_seconds: 0, to_seconds: 5, dropped_samples: 1, dropped_events: 2, unknown_loss: true,
+  },
+};
+
+test('Recording inspection distinguishes a true zero, an unavailable source and a missed row', async t => {
+  const { read, control, messages } = await diagnostics(t, message =>
+    message.type === recordingType ? catalog : { rows: [baseline, gap], next_offset: null });
+  await control('Inspect')();
+  assert.equal(messages.at(-1).type, recordingType + '_details');
+  assert.equal(messages.at(-1).session_id, completed.session_id);
+  const output = read();
+  for (const label of ['Grid power 0 W', 'SOC unavailable', 'UTC+01:00', '01:02:02.923456 UTC', '0.2 s']) {
+    assert.ok(output.includes(label), label);
+  }
+  assert.doesNotMatch(output, /SOC 0/);
+  await control('Recorded row', '@change')({ target: { value: '1' } });
+  assert.match(read(), /Gap.*0 s.*5 s.*Dropped samples 1.*Dropped events 2.*Unknown loss/);
+  assert.doesNotMatch(read(), /Grid power 0 W/);
+});
+
+test('Recording pages load on demand and late details stay hidden after a disconnect', async t => {
+  let resolveLast;
+  const { read, control, messages, connection } = await diagnostics(t, message => {
+    if (message.type === recordingType) return catalog;
+    if (message.offset === 0) return { rows: [baseline], next_offset: message.limit };
+    return new Promise(resolve => { resolveLast = resolve; });
+  });
+  await control('Inspect')();
+  const limit = messages.at(-1).limit;
+  assert.ok(limit > 0 && limit <= 100);
+  const pending = control('Page number', '@change')({ target: { value: '3' } });
+  assert.equal(messages.at(-1).offset, limit * 2);
+  connection.dispatchEvent(new Event('disconnected'));
+  resolveLast({ rows: [baseline], next_offset: null });
+  await pending;
+  assert.doesNotMatch(read(), /Grid power 0 W|Inspect|Start recording/);
+  connection.dispatchEvent(new Event('ready'));
+  await new Promise(setImmediate);
+  assert.match(read(), /Inspect/);
+  assert.doesNotMatch(read(), /Grid power 0 W/);
+});
+
+test('Diagnostics reports a duplicate start without losing the running session or exposing private errors', async t => {
+  const recorder = idle();
+  const { control, read } = await diagnostics(t, ({ action }) => {
+    if (action === 'start') {
+      recorder.status = activeRecording;
+      throw { code: 'recording_already_running', message: 'private-error' };
+    }
+    if (action === 'stop') throw new Error('private-error');
+    return structuredClone(recorder);
+  });
+  await control('Start recording')();
+  await new Promise(setImmediate);
+  assert.match(read(), /already running/);
+  await control('Stop & Save')();
+  assert.match(read(), /Recording request failed/);
+  assert.doesNotMatch(read(), /private-error/);
+});
+
+test('Diagnostics reports storage errors separately from GX status and rejects invalid durations locally', async t => {
+  const recorder = idle();
+  recorder.status.last_error_code = 'recording_insufficient_space';
+  recorder.status.last_error = 'private-error';
+  const { control, read, messages } = await diagnostics(t, () => recorder);
+  assert.match(read(), /GX offline.*Insufficient recording space/);
+  assert.doesNotMatch(read(), /private-error/);
+  recorder.status.last_error_code = 'private-error-code';
+  assert.match(read(), /Recording failed/);
+  assert.doesNotMatch(read(), /private-error/);
+  const duration = control('Duration in minutes', '@change');
+  for (const value of ['14', '1441', '120.5', '']) {
+    await duration({ target: { value } });
+    await control('Start recording')();
+    assert.match(read(), /15 to 1440/);
+  }
+  assert.ok(messages.every(m => m.action === 'status'));
+});
+
+test('Diagnostics hides cached evidence immediately when access is revoked or the HA connection changes', async t => {
+  const { card, control, read } = await diagnostics(t, message =>
+    message.type === recordingType ? catalog : { rows: [baseline], next_offset: null });
+  await control('Inspect')();
+  assert.match(read(), /Grid power 0 W/);
+  const hass = card.hass;
+  card.hass = { ...hass, connection: new EventTarget() };
+  assert.doesNotMatch(read(), /Grid power 0 W|Inspect|Start recording/);
+  card.hass = { ...hass, user: { is_admin: true, is_active: false } };
+  assert.doesNotMatch(read(), /Grid power 0 W|Inspect|Start recording/);
+});
+
+test('Diagnostics waits for a custom duration when Start immediately follows the edit', async t => {
+  const recorder = idle();
+  let save;
+  const { control, read } = await diagnostics(t, message => {
+    if (message.action === 'configure') return new Promise(resolve => {
+      save = () => {
+        recorder.settings.duration_minutes = message.duration_minutes;
+        resolve(recorder);
+      };
+    });
+    if (message.action === 'start') {
+      recorder.status = { ...activeRecording, remaining_seconds: recorder.settings.duration_minutes * 60 };
+    }
+    return structuredClone(recorder);
+  });
+  const changing = control('Duration in minutes', '@change')({ target: { value: '38' } });
+  const starting = control('Start recording')();
+  save();
+  await Promise.all([changing, starting]);
+  assert.match(read(), /Remaining 00:38:00/);
 });
