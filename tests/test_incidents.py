@@ -360,6 +360,7 @@ async def test_cooldown_history_bounded_and_protected_limit_blocks_new_incidents
         rows = await recording_rows(hass, first["session_id"])
         assert len([r for r in rows if r["kind"] == "incident"]) == 64
         await websocket(hass, "recording_manage", action="protect", session_id=first["session_id"])
+        await configure(hass, after_minutes=1)
         await gx.control(lost_soc=True)
         await wait_for_status(hass, lambda s: "soc" in s["required_unavailable"])
         await hass.async_block_till_done()
@@ -383,8 +384,11 @@ async def test_entities_follow_automatic_session(controller_hass, gx):
         assert hass.states.is_state(ACTIVE, "off") and hass.states.is_state(COUNT, "1")
 
 
-@pytest.mark.parametrize("damage", ["$.incidents[0].timestamp", "$.manual_deadline", "$.history_expected_samples"])
-async def test_damaged_incident_metadata_cannot_restart_a_timer(controller_hass, gx, tmp_path, damage):
+@pytest.mark.parametrize("field,damage", [
+    ("$.incidents[0].timestamp", "broken"), ("$.incidents[0].fault", "unknown"),
+    ("$.manual_deadline", "2020-01-01T10:00:00+00:00"), ("$.history_expected_samples", "broken"),
+])
+async def test_damaged_incident_metadata_cannot_restart_a_timer(controller_hass, gx, tmp_path, field, damage):
     hass = controller_hass
     async with bound_entry(hass, gx) as entry:
         await configure(hass, automatic_enabled=True, ring_enabled=True, after_minutes=30)
@@ -397,7 +401,7 @@ async def test_damaged_incident_metadata_cannot_restart_a_timer(controller_hass,
         def damage_media():
             path = next((tmp_path / ".victron_charge_control").glob("*.sqlite"))
             with sqlite3.connect(path) as db:
-                db.execute("UPDATE sessions SET summary = json_set(summary, ?, 'broken')", (damage,))
+                db.execute("UPDATE sessions SET summary = json_set(summary, ?, ?)", (field, damage))
             db.close()
 
         await asyncio.to_thread(damage_media)
@@ -456,3 +460,28 @@ async def test_restart_after_auto_deadline_excludes_downtime_from_sampled_covera
             assert session["reason"] == "interrupted" and session["duration_seconds"] == 300
             assert session["sampling_seconds"] < 10
             assert session["expected_samples"] == 300 and session["unknown_loss"]
+
+
+async def test_live_gap_moves_with_its_sample_when_history_is_prepended(controller_hass, gx, monkeypatch):
+    hass = controller_hass
+    async with bound_entry(hass, gx):
+        clock, jump = hass.loop.time, 0
+        monkeypatch.setattr(hass.loop, "time", lambda: clock() + jump)
+        await configure(hass, ring_enabled=True, automatic_enabled=True, after_minutes=0)
+        jump = 4
+        await asyncio.sleep(.05)
+        started = await action(hass, "start_recording", profile="standard")
+        jump = 20
+        await asyncio.sleep(.05)
+        await gx.control(lost_soc=True)
+        await wait_for_status(hass, lambda s: "soc" in s["required_unavailable"])
+        await gx.control(lost_soc=False)
+        await wait_for_status(hass, lambda s: not s["required_unavailable"])
+        await hass.async_block_till_done()
+        result = await action(hass, "stop_recording")
+        assert "early_stop" not in result and result["expected_samples"] == 7
+        rows = await recording_rows(hass, started["session_id"])
+        [history, live] = [row["data"] for row in rows if row["kind"] == "gap"]
+        assert history["dropped_samples"] == 3 and live["dropped_samples"] == 2
+        assert live["from_seconds"] == pytest.approx(9, abs=.5)
+        assert live["to_seconds"] == pytest.approx(14, abs=.5)
