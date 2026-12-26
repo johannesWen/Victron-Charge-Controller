@@ -14,7 +14,7 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EntityCategory, PERCENTAGE, UnitOfEnergy, UnitOfPower, UnitOfTime
+from homeassistant.const import EntityCategory, PERCENTAGE, UnitOfEnergy, UnitOfInformation, UnitOfPower, UnitOfTime
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -25,6 +25,7 @@ from .const import DOMAIN
 from .coordinator import ChargeControlData, VictronChargeControlCoordinator
 from .forecast import SolcastForecastCoordinator
 from .epex import normalize_price_eur_per_kwh, parse_epex_start_time
+from .recording_entity import RecordingEntity
 from .schedule import active_slot
 from .victron.metrics import Reading
 
@@ -52,6 +53,11 @@ async def async_setup_entry(
         [
             *(GXObservationSensor(coordinator, entry, role) for role in _GX_SENSORS),
             LastGXCommunicationSensor(coordinator, entry),
+            RecordingSensor(entry, "recording_remaining", "remaining_seconds"),
+            RecordingSensor(entry, "recordings_count", "recording_count"),
+            RecordingSensor(entry, "recording_storage_used", "storage_bytes"),
+            RecordingSensor(entry, "last_recording", "last_recording"),
+            RecordingSensor(entry, "dropped_samples", "dropped_samples"),
             DesiredActionSensor(coordinator, entry),
             TargetSetpointSensor(coordinator, entry),
             CurrentPriceSensor(coordinator, entry),
@@ -75,6 +81,31 @@ async def async_setup_entry(
             SolarForecastCoverageSensor(coordinator.forecast_coordinator, entry),
         ]
     )
+
+
+class RecordingSensor(RecordingEntity, SensorEntity):
+    """An optional recorder metric."""
+
+    def __init__(self, entry: ConfigEntry, key: str, field: str) -> None:
+        super().__init__(entry, key, field)
+        if key == "recording_remaining":
+            self._attr_device_class = SensorDeviceClass.DURATION
+            self._attr_native_unit_of_measurement = UnitOfTime.SECONDS
+        elif key == "recording_storage_used":
+            self._attr_device_class = SensorDeviceClass.DATA_SIZE
+            self._attr_native_unit_of_measurement = UnitOfInformation.MEGABYTES
+        elif key == "last_recording":
+            self._attr_device_class = SensorDeviceClass.TIMESTAMP
+
+    @property
+    def native_value(self) -> int | float | datetime | None:
+        if self._value is None:
+            return None
+        if self.translation_key == "recording_storage_used":
+            return self._value / 1_000_000
+        if self.translation_key == "last_recording":
+            return datetime.fromisoformat(self._value)
+        return self._value
 
 
 class VictronCCBaseSensor(CoordinatorEntity[VictronChargeControlCoordinator], SensorEntity):
