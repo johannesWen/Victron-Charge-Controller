@@ -11,7 +11,7 @@ Read this before changing when settings take effect, how reports trigger a decis
 | Trigger | Path and responsibility |
 | --- | --- |
 | SOC or bound minimum report | `gx_report` observes transitions even during startup. Once ready, `gx_tick` makes a synchronous decision before the runtime advances control again. |
-| Battery or grid report | Reevaluate promptly when import limiting or battery control uses feedback. Cumulative energy reports request a full refresh. |
+| Battery or grid report | Reevaluate promptly when import limiting or battery control uses feedback. [Three-phase batching](../domain/grid-setpoints.md#trace-asynchronous-charge-reports) affects the control total while the individual GX readings remain observable. Cumulative energy reports request a full refresh. |
 | Runtime timer | `GXRuntime._tick` calls `gx_tick` every five seconds. This remains independent of the HA refresh debounce and the more frequent safety checks. |
 | Watched HA state or minute boundary | The state listener calls `gx_tick` and requests a refresh. The minute listener requests a refresh. `_async_control_update` samples solar, dispatches when ready, loads prices for display, expires slots and updates accounting. |
 | Mode selection | `async_set_mode` checks readiness, unresolved stops, migration and restoration. Entering Auto normally recalculates the plan. `async_refresh_operator_control` observes SOC and dispatches before awaiting persistence and a refresh. |

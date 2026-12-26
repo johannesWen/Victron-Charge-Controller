@@ -52,7 +52,11 @@ write. Repeating a RAM command at the same setpoint leaves the settling interval
 Repeated reports of the same value count as fresh readings.
 
 In paired mode the grid and battery report timestamps must be at most 12 seconds apart.
-Either meter can report first. With **Measured Grid Import Limit** enabled during charging, a new grid reading updates the allowance immediately. If the battery report is delayed, invalid or stale, the grid meter continues to limit charging until a fresh, settled pair arrives. Loss of the grid reading pauses grid charging. See [Measured grid import limit](../reference/grid-setpoints.md#measured-grid-import-limit).
+Either meter can report first. With a native three-phase grid source, the controller waits up to 100 ms for the other phases before using a new sum for feedback. A battery reading arriving between phases can then be paired with the completed sum. Missing phases and readings at or above the measured import ceiling are evaluated immediately.
+
+During measured charging, the controller can retain recent household demand while the inverter responds. For up to 12 seconds from the older reading in a settled pair, a small change within Setpoint Deadband can leave the positive RAM command unchanged even at its five-second refresh. This gives both sensors time to report after settling. The calculated Target Setpoint can differ from the refreshed command during that interval.
+
+With **Measured Grid Import Limit** enabled during charging, each accepted grid total updates the allowance. If the battery report is delayed, invalid or stale, the grid meter continues to limit charging until a fresh, settled pair arrives. Loss of the grid reading pauses grid charging. See [Measured grid import limit](../reference/grid-setpoints.md#measured-grid-import-limit).
 
 With measured limiting off, paired feedback holds its last fresh correction while waiting for the second meter within the pairing window. Stale, invalid or mismatched readings restore the normal grid target, including solar and Grid Consumer adjustments.
 The switch tooltip shows the current status. You can turn the switch off during a sensor outage.

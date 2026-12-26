@@ -22,7 +22,7 @@ If charging stopped at Max SOC, a sensor-driven restart still requires 30 second
 
 Setpoint Deadband ignores small changes during normal power updates.
 Editing a power setting or grid limit sends the new effective target once, even when the change is within the deadband.
-The five-second refresh and safety corrections also bypass this limit.
+Safety corrections bypass the deadband. The five-second refresh normally sends the latest target. While waiting for [paired charging feedback](../operating-guides/battery-power-control.md#feedback-status), it can repeat the confirmed positive target for a change within the deadband.
 Do not rely on a fixed return time to the permanent target after a connection loss.
 
 ## Grid and feed-in limits
@@ -51,13 +51,17 @@ When charging starts with unknown site load, the limiter can continue an existin
 
 A quick off/on keeps a recent load estimate when the meter, actuator and net command stay the same. A conflicting RAM readback, a changed write with a lost acknowledgement, or a meter movement that could belong to an earlier command can make the contribution unknown again. The **Meter fallback** row in Overview shows the adjustment to Charge Power when site load is uncertain or the meter is unavailable.
 
-Lowering a 3 kW request to 2 kW while import is rising can produce readings of 2, 2.5 and 3 kW as the inverter finishes its earlier response. The first 2 kW reading alone cannot confirm the revised command took effect. During an ambiguous ramp the limiter retains both a site-load change with steady battery power and an inverter response with steady site load. The newer reading can fit either explanation. If it departs from the latest target's expected path, the controller checks the previous load adjustment against the steady-battery explanation. When that adjustment could cause discharge or charging above **Charge Power**, the controller moves toward the configured charge request within the estimated site and grid bounds.
+Lowering a 3 kW request to 2 kW while import is rising can produce readings of 2, 2.5 and 3 kW as the inverter finishes its earlier response. The first 2 kW reading alone cannot confirm the revised command took effect. During an ambiguous ramp the limiter retains both a site-load change with steady battery power and an inverter response with steady site load. The newer reading can fit either explanation. If it departs from the latest target's expected path, the controller checks the previous load adjustment against the steady-battery explanation. For a meter-only estimate, the controller moves toward the configured charge request within the estimated site and grid bounds if the adjustment could cause discharge or charging above **Charge Power**.
 
 For example, suppose 4 kW of PV is available and the battery is ramping from 1.5 kW toward 3 kW when Charge Power drops to 2 kW. The revised grid target is −2 kW. If the meter suddenly reports 1.5 kW of import, the estimated site load excluding the battery is now between −1.5 kW and zero. With 2 kW of requested charge, the lowest plausible grid target is +0.5 kW, so the limiter leaves export. An 8.5 kW reading instead implies at least 5.5 kW of site demand. A 5 kW ceiling then leaves zero allowance for charging.
 
 While paused, a single falling reading can reflect the inverter moving toward the Idle Setpoint even if the 7 kW load remains. Charging can resume when the meter establishes headroom, including when repeated below-ceiling readings settle away from the idle target, or when a settled battery and grid pair resolves the ambiguity. If Victron holds net power at its idle target as household demand changes, a grid meter alone may not reveal the change.
 
-The switch exposes the current meter reading in `grid_power_w` and the estimated **requested allowance** in `estimated_charge_w`. The GX battery power reading measures actual charging. With **Battery Power Control** enabled, a fresh, settled pair of grid and battery reports establishes the net site load during any grid charge. A new meter reading updates the allowance even if the matching battery report has yet to arrive. During an ambiguous ramp, `estimated_site_load_range_w` gives the lower and upper estimates of site load excluding the battery. When even the lowest plausible site load exhausts the ceiling, the reported allowance is zero. When different allowances fit the readings, `estimated_charge_w` is empty.
+The switch exposes the current meter reading in `grid_power_w` and the estimated **requested allowance** in `estimated_charge_w`. The GX battery power reading measures actual charging.
+
+With **Battery Power Control** enabled, a fresh, settled pair of grid and battery reports establishes the net site load during any grid charge. A new meter total updates the allowance even if the matching battery report has yet to arrive. During an ambiguous ramp the controller can retain a positive load adjustment for up to 12 seconds from the older reading in the last settled pair. It limits this adjustment to the previously requested compensation and measured load, then applies the current site-load bounds. Missing power, a failed RAM write or reaching the import ceiling ends this temporary compensation.
+
+During an ambiguous ramp, `estimated_site_load_range_w` gives the lower and upper estimates of site load excluding the battery. When even the lowest plausible site load exhausts the ceiling, the reported allowance is zero. When different allowances fit the readings, `estimated_charge_w` is empty.
 
 | `limit_status` | Meaning |
 | --- | --- |
