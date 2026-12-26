@@ -1,6 +1,7 @@
 import { LitElement, html, svg, css, nothing } from 'lit';
 import { live } from 'lit/directives/live.js';
 import { CARD_VERSION } from 'virtual:integration-version';
+import { DiagnosticsView } from './diagnostics.mjs';
 import { normalizeView } from './view.mjs';
 import { WebSocketPoller } from './websocket-poller.mjs';
 import { ForecastPoller, buildForecastCharts, forecastAreas, forecastTime, normalizePlan } from './solar-forecast.mjs';
@@ -113,6 +114,13 @@ function gxTarget(key, value) {
 }
 
 const HELP_TEXT = {
+  diagnostics: [
+    { heading: 'Timed recordings', items: [
+      'Administrators share one recorder per integration. Duration and profile changes apply to the next recording.',
+      'Home Assistant keeps recording when you close the dashboard, switch to Off or lose the GX connection. Stop & Save finishes early.',
+      'Samples include unavailable readings. A gap means rows or events were lost. Positive grid and battery power mean import and charging respectively.',
+    ] },
+  ],
   overview: [
     { heading: 'Mode and permissions', items: [
       'Select Off, Auto, Manual, Force Charge or Force Discharge. The question mark beside Mode explains each mode.',
@@ -612,6 +620,14 @@ class VictronChargeControllerCard extends LitElement {
     const canRead = visible && this.hass.connected !== false && !!(this.hass.callWS || connection?.sendMessagePromise);
     if (!canRead || connection !== this._gxPoller.connection) this._gxStatus = null;
     this._gxPoller.setActive(canRead, connection);
+    const diagnostics = canRead && this.config?.view === 'diagnostics' && this._diagnosticsAdmin();
+    if (!diagnostics || this._diagnostics?.poller.connection !== connection) {
+      this._diagnostics?.poller.stop();
+      this._diagnostics = null;
+    }
+    if (diagnostics && !this._diagnostics) {
+      this._diagnostics = new DiagnosticsView(message => this._callWS(message), () => this.requestUpdate(), connection);
+    }
   }
 
   _syncPlanTimers() {
@@ -642,6 +658,8 @@ class VictronChargeControllerCard extends LitElement {
     super.disconnectedCallback();
     this._forecastPoller.stop();
     this._gxPoller.stop();
+    this._diagnostics?.poller.stop();
+    this._diagnostics = null;
     this._gxStatus = null;
     clearTimeout(this._planRefreshTimer);
     this._planRefreshTimer = null;
@@ -3726,7 +3744,8 @@ class VictronChargeControllerCard extends LitElement {
     this._clearStalePendings();
 
     const modeEntity = this._state('select', 'control_mode');
-    if (!modeEntity) {
+    const view = normalizeView(this.config.view);
+    if (!modeEntity && view !== 'diagnostics') {
       return html`
         <ha-card>
           <div class="card-content">
@@ -3744,7 +3763,7 @@ class VictronChargeControllerCard extends LitElement {
 
     const actionSensor = this._state('sensor', 'desired_action');
     const action = Object.hasOwn(ACTION_META, actionSensor?.state) ? actionSensor.state : 'unavailable';
-    const recovery = ['auto', 'manual'].includes(modeEntity.state) ? actionSensor?.attributes : undefined;
+    const recovery = ['auto', 'manual'].includes(modeEntity?.state) ? actionSensor?.attributes : undefined;
     const recoveryTarget = recovery?.soc_recovery_target;
     const recoveryPauseReason = RECOVERY_PAUSE_REASONS.get(recovery?.soc_recovery_pause_reason);
     const actMeta = ACTION_META[action];
@@ -3761,11 +3780,11 @@ class VictronChargeControllerCard extends LitElement {
     const feedIn = this._val('sensor', 'grid_feed_in_status');
     const feedInStatus = Object.hasOwn(FEED_IN_META, feedIn) ? feedIn : 'unavailable';
     const feedInMeta = FEED_IN_META[feedInStatus];
-    const view = normalizeView(this.config.view);
-    const viewTitle = view === 'overview' ? 'Overview' : (view === 'plan' ? 'Plan' : (view === 'history' ? 'History' : 'Settings'));
-    const viewIcon = view === 'plan'
-      ? 'mdi:calendar'
-      : (view === 'history' ? 'mdi:chart-bar' : (view === 'overview' ? 'mdi:view-dashboard' : 'mdi:battery-charging-wireless'));
+    const viewTitle = view[0].toUpperCase() + view.slice(1);
+    const viewIcon = {
+      settings: 'mdi:battery-charging-wireless', overview: 'mdi:view-dashboard',
+      plan: 'mdi:calendar', history: 'mdi:chart-bar', diagnostics: 'mdi:stethoscope',
+    }[view];
 
     return html`
       <ha-card>
@@ -3807,7 +3826,8 @@ class VictronChargeControllerCard extends LitElement {
         </div>
         <div class="card-content">
           ${this._renderGxStatus()}
-          ${view === 'overview' ? this._renderOverviewView() : view === 'plan'
+          ${view === 'diagnostics' ? this._renderDiagnosticsView()
+            : view === 'overview' ? this._renderOverviewView() : view === 'plan'
             ? this._renderPlanView()
             : (view === 'history' ? this._renderHistoryView() : this._renderControlsView())}
         </div>
@@ -3815,6 +3835,19 @@ class VictronChargeControllerCard extends LitElement {
       ${this._renderHelpDialog(view, viewTitle)}
       ${this._renderPlanPicker()}
     `;
+  }
+
+  _diagnosticsAdmin() {
+    const user = this.hass?.user;
+    return user?.is_admin && user.is_active !== false;
+  }
+
+  _renderDiagnosticsView() {
+    if (!this._diagnosticsAdmin()) return html`<p>Diagnostics requires administrator access.</p>`;
+    if (!this._diagnostics || this.hass.connected === false || this._diagnostics.poller.connection !== this.hass.connection) {
+      return html`<p>Waiting for Home Assistant…</p>`;
+    }
+    return this._diagnostics.render();
   }
 
   _renderHelpDialog(view, viewTitle) {
@@ -4071,6 +4104,49 @@ class VictronChargeControllerCard extends LitElement {
       }
       .section-header ha-icon { --mdc-icon-size: 16px; }
       .section-content { display: flex; flex-direction: column; gap: 0px; }
+
+      /* ── Diagnostics ──────────────────────────── */
+      .recording {
+        font-size: 0.9em; color: var(--vcc-text); line-height: 1.5;
+        overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+      }
+      .recording label, .record-title, .record-pages, .record-presets {
+        display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+        justify-content: space-between; margin: 8px 0;
+      }
+      .recording input, .recording button, .recording select {
+        box-sizing: border-box; min-height: 44px; min-width: 0; max-width: 100%; padding: 6px 10px;
+        border: 1px solid var(--vcc-border); border-radius: 8px;
+        background: var(--vcc-bg); color: inherit; font: inherit;
+      }
+      .recording input { width: 7em; }
+      .recording button { font-weight: 500; cursor: pointer; }
+      .recording button:hover { border-color: var(--vcc-accent); }
+      .recording button:disabled { opacity: 0.5; cursor: default; }
+      .recording button[aria-pressed=true], .recording .record-action {
+        color: var(--text-primary-color, white); background: var(--vcc-accent); border-color: var(--vcc-accent);
+      }
+      .recording .record-action { width: 100%; margin: 8px 0 16px; }
+      .record-presets button { flex: 1 0 auto; }
+      .record-pages button { min-width: 44px; font-size: 1.3em; }
+      .record-pages { display: grid; grid-template-columns: auto 1fr auto; gap: 4px; }
+      .record-pages label { flex-wrap: nowrap; gap: 4px; justify-content: center; min-width: 0; }
+      .record-pages input { width: 5.2em; padding: 2px; }
+      .recording .section-header { justify-content: space-between; flex-wrap: wrap; }
+      .recording .section-header span { text-transform: none; letter-spacing: normal; color: var(--vcc-text2); }
+      .recording article { border-bottom: 1px solid var(--vcc-border); padding-bottom: 10px; }
+      .record-title strong { flex: 1 1 12em; }
+      .record-stats {
+        display: grid; gap: 6px 16px; margin: 8px 0;
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 12em), 1fr));
+      }
+      .record-stats div { display: flex; flex-wrap: wrap; gap: 4px; justify-content: space-between; }
+      .recording details { border-top: 1px solid var(--vcc-border); padding: 2px 0; }
+      .recording summary { display: flex; padding: 10px 0; gap: 6px; cursor: pointer; }
+      .recording summary::before { content: '▸'; }
+      .recording details[open] summary::before { content: '▾'; }
+      .recording summary strong { margin-left: auto; text-align: right; }
+      .recording [role=alert] { color: var(--vcc-error); }
 
       /* ── Control rows ──────────────────────────── */
       .control-row {
@@ -4966,6 +5042,7 @@ class VictronChargeControllerCardEditor extends LitElement {
             <option value="settings" ?selected=${(this.config.view || 'settings') === 'settings'}>Settings</option>
             <option value="plan" ?selected=${this.config.view === 'plan'}>Plan</option>
             <option value="history" ?selected=${this.config.view === 'history'}>History</option>
+            <option value="diagnostics" ?selected=${this.config.view === 'diagnostics'}>Diagnostics</option>
           </select>
           <small>Choose which view this card displays</small>
         </div>
