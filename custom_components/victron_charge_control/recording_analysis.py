@@ -7,7 +7,8 @@ def _first_step(window, row, seconds):
     """Return the first sequence of each complete, non-overlapping group."""
     at = row["elapsed_seconds"]
     window.append((at, row["sequence"]))
-    if len(window) == window.maxlen and at - window[0][0] <= seconds:
+    # Restore recorded microsecond precision after float subtraction.
+    if len(window) == window.maxlen and round(at - window[0][0], 6) <= seconds:
         first = window[0][1]
         window.clear()
         return first
@@ -22,13 +23,13 @@ class Findings:
     def __init__(self):
         self.severity = Counter()
         self.findings = []
+        self.grid_configured = None
         self._reset()
 
     def _reset(self):
         self.latched = self.conflict = False
         self.timeouts = {}
         self.quality = {}
-        self.grid_configured = None
         self.protected = None
         self.entries = deque(maxlen=3)
         self._reset_steps()
@@ -110,9 +111,13 @@ class Findings:
             self._add(row, "warning", "Target oscillation", "6 alternating steps ≥500 W in 120 s",
                       f"first step #{first} · latest {old:g} → {self.target:g} W")
 
-    def _readings(self, row, data):
+    def grid_source(self, data):
+        """Keep source configuration across gaps and clipped snapshots."""
         if "grid_source" in data:
             self.grid_configured = data["grid_source"].get("value") in ("meter", "phases", "external")
+
+    def _readings(self, row, data):
+        self.grid_source(data)
         for role in ("soc", "grid_power", "battery_power", "grid_consumer_power", "solar_surplus"):
             if role not in data or (role == "grid_power" and self.grid_configured is False):
                 continue

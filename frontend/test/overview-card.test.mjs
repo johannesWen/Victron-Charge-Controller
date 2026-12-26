@@ -1,3 +1,4 @@
+import { createRef, ref } from 'lit/directives/ref.js';
 import { WebSocketPoller } from '../src/websocket-poller.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -27,7 +28,7 @@ function setup({ mode = 'auto', charge = 'on', discharge = 'off', prefix = 'gara
     return rendered;
   };
   const context = vm.createContext({
-    ...forecast, WebSocketPoller, live: value => value, normalizeView, html: template, svg: template, css: template, nothing: '',
+    ...forecast, WebSocketPoller, createRef, ref, live: value => value, normalizeView, html: template, svg: template, css: template, nothing: '',
     LitElement: class {
       connectedCallback() { this.isConnected = true; }
       disconnectedCallback() { this.isConnected = false; }
@@ -2439,7 +2440,7 @@ const chart = {
     grid_power: [[baseline.timestamp, 0], [gap.timestamp, null], ['2026-10-25T01:02:09+00:00', 17500]],
     soc: [[baseline.timestamp, 20.1]], sent: [[baseline.timestamp, -1500]],
     mode: [[baseline.timestamp, 'auto']], desired_action: [[baseline.timestamp, 'discharge']],
-    plan: [[baseline.timestamp, 3]], buy_price: [[baseline.timestamp, 0.18]],
+    scheduled: [[baseline.timestamp, 'pv_charge']], plan: [[baseline.timestamp, 3]], buy_price: [[baseline.timestamp, 0.18]],
   },
   markers: [], severity: {}, findings: [],
 };
@@ -2455,7 +2456,7 @@ test('Inspect loads bounded synchronized plots on demand and retains access to o
   await control('Charts & findings')();
   assert.deepEqual(messages.at(-1), { type: recordingType + '_chart', session_id: completed.session_id });
   for (const label of ['Power', '17500', 'Grid', 'Battery', 'Solar', 'SOC', 'Setpoint', 'Sent', 'Observed',
-    'Mode', 'auto', 'Desired Action', 'discharge', 'Plan', '3', 'EUR/kWh', '01:17:03', 'UTC']) {
+    'Mode', 'auto', 'Desired Action', 'discharge', 'Scheduled demand', 'pv_charge', 'Fixed plan', '3', 'EUR/kWh', '01:17:03', 'UTC']) {
     assert.ok(read().includes(label), label);
   }
   const grid = card.render().match(/<path aria-label=Grid[^>]* d=([^>]+)/)[1];
@@ -2680,4 +2681,48 @@ test('A delayed range response cannot replace a newer timeline or expose a reque
   await pending;
   assert.match(read(), /Observation 0/);
   assert.doesNotMatch(read(), /Frequent SOC protection/);
+});
+
+test('Nearby gaps have separate shading and cursor warnings with zoom for dense groups', async t => {
+  const time = seconds => new Date(Date.UTC(2026, 9, 25, 1, 0, seconds)).toISOString();
+  const markers = [
+    { kind: 'gap', sequence: 10, count: 1, gap_start: time(1), gap_end: time(3), timestamp: time(4) },
+    { kind: 'gap', sequence: 14, count: 2, gap_start: time(5), gap_end: time(7), timestamp: time(8), group_end: time(11) },
+  ];
+  const { card, control, read, messages } = await diagnostics(t, message => {
+    if (message.type === recordingType) return catalog;
+    if (message.type === recordingType + '_chart') return { ...chart, start: time(0), end: time(100), markers };
+    if (message.type === recordingType + '_point') return eventPoint;
+    return { rows: [] };
+  });
+  await control('Inspect')();
+  await control('Charts & findings')();
+  assert.equal(card.render().match(/class="plot-gap"/g).length, 2);
+  const slide = value => control('Chart cursor', '@change')({ target: { value } });
+  await slide(40);
+  assert.doesNotMatch(read(), /Cursor inside a gap/);
+  await slide(60);
+  assert.match(read(), /Cursor inside a gap/);
+  await slide(100);
+  assert.match(read(), /Some gaps are grouped/);
+  await control('Zoom to grouped gaps')();
+  assert.equal(messages.at(-1).start, time(5));
+  assert.equal(messages.at(-1).end, time(11));
+});
+
+test('Linked command truncation is visible only when transitions were omitted', async t => {
+  const { control, read } = await diagnostics(t, message => {
+    if (message.type === recordingType) return catalog;
+    if (message.type === recordingType + '_chart') return chart;
+    if (message.type === recordingType + '_point') return {
+      ...eventPoint, commands: Array(100).fill(eventPoint.commands[0]), commands_truncated: message.at === chart.end,
+    };
+    return { rows: [] };
+  });
+  await control('Inspect')();
+  await control('Charts & findings')();
+  await control('Chart cursor', '@change')({ target: { value: '1000' } });
+  assert.match(read(), /Showing 100 command transitions.*Narrow the range/);
+  await control('Chart cursor', '@change')({ target: { value: '0' } });
+  assert.doesNotMatch(read(), /Showing 100 command transitions/);
 });

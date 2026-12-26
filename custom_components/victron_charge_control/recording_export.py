@@ -129,11 +129,18 @@ class Archive:
             row["local_offset"] = stamp.astimezone(ZoneInfo(zone)).isoformat()[-6:]
         return row
 
+    def linked_evidence(self, row):
+        """Apply the same context filter to links resolved by a direct seek."""
+        if row.get("context") or datetime.fromisoformat(row["timestamp"]) < self.start:
+            return _context(row) | {"context": True}
+        return evidence(row)
+
     def remember(self, row):
         """Fold prior changes into a baseline. Never copy an earlier marker or change log."""
         kind, data = row["kind"], row["data"]
         if kind in ("baseline", "sample", "change"):
             self.baseline.update(data)
+            self.analysis.grid_source(data)
             self.readings.update(data)
         elif kind == "safety":
             self.status = data

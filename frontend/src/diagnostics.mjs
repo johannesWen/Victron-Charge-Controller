@@ -190,7 +190,7 @@ function evidence({ kind, data, has_note }, note) {
   return Object.entries(data).map(reading);
 }
 
-function pointEvidence({ row, decision, settings, commands }, note) {
+function pointEvidence({ row, decision, settings, commands, commands_truncated }, note) {
   return html`
     ${row ? html`
       <div class="section-header">Recorded row #${row.sequence} <span>${gxLabel(row) ?? row.kind}</span></div>
@@ -201,6 +201,7 @@ function pointEvidence({ row, decision, settings, commands }, note) {
       : html`<p>Decision unavailable for this point.</p>`}
     ${commands.length ? html`
       <div class="section-header">GX commands in range</div>
+      ${commands_truncated ? html`<p>Showing ${commands.length} command transitions. Narrow the range to see omitted transitions.</p>` : nothing}
       ${commands.map(item => html`
         <div>#${item.sequence} · ${timestamp(item.timestamp)}</div>
         ${gxEvidence(item, timestamp)}

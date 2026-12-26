@@ -1,5 +1,6 @@
 """Review findings from completed Home Assistant recordings against simulated GX evidence."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 import json
 from time import time
@@ -14,7 +15,7 @@ from .test_gx_flow import controller_hass as controller_hass, gx as gx
 from .test_gx_stop_rehearsal import wait_for_status
 from .test_measurements import setup
 from .test_recent_history import marker_api as marker_api
-from .test_recording import action
+from .test_recording import action, recording_rows, websocket
 from .test_recording_export import download, preview
 
 pytestmark = pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
@@ -237,3 +238,81 @@ async def test_unconfigured_grid_and_inactive_inputs_are_not_missing_sensors(con
         await action(hass, "start_recording")
         session = await action(hass, "stop_recording")
         assert not (await preview(marker_api, session))["severity"]
+
+
+async def test_zoom_uses_prior_grid_source_without_counting_out_of_range_events(controller_hass, gx, marker_api):
+    hass = controller_hass
+    async with bound_entry(hass, gx):
+        await action(hass, "start_recording", profile="long_term")
+        for outage in (True, False):
+            await gx.control(mqtt_outage=outage)
+            await wait_for_status(hass, lambda s: s["connected"] != outage)
+        saved = await action(hass, "stop_recording")
+        rows = await recording_rows(hass, saved["session_id"])
+        changes = [r for r in rows if r["kind"] == "change" and "grid_power" in r["data"]]
+        assert {r["data"]["grid_power"]["state"] for r in changes} >= {"disconnected", "missing"}
+        for row in changes:
+            bounds = {"start": row["timestamp"], "end": row["timestamp"]}
+            chart = (await websocket(hass, "recording_chart", session_id=saved["session_id"], **bounds))["result"]
+            report = await preview(marker_api, saved, action="report", **bounds)
+            assert all("grid_power" not in f["evidence"] for f in chart["findings"])
+            assert "grid_power disconnected" not in report["report"] and "grid_power missing" not in report["report"]
+            assert (await preview(marker_api, saved, **bounds))["severity"] == chart["severity"]
+            for finding in chart["findings"]:
+                assert finding["evidence"] in report["report"]
+
+
+@pytest.mark.parametrize("extra", [0, .000001])
+@pytest.mark.parametrize("steps,rules", [
+    (4, ["Large target changes"]),
+    (6, ["Action oscillation", "Target oscillation"]),
+])
+async def test_pattern_window_counts_exactly_120_seconds(controller_hass, gx, marker_api, steps, rules, extra):
+    hass = controller_hass
+    await setup(hass, gx)
+    start = hass.loop.time()
+    with patch.object(hass.loop, "time", lambda: start):
+        await action(hass, "start_recording", profile="long_term")
+    await set_mode(hass, "force_charge")
+    await wait_for_status(hass, lambda s: s["observed"]["ram"] == 3000)
+    # Binary float subtraction gives 128.000006 - 8.000006 > 120.
+    origin = start + 8.000006
+    with patch.object(hass.loop, "time", lambda: origin + elapsed):
+        for elapsed in range(0, 120, 10):
+            # Service the sampler on time so a recording gap cannot reset the pattern.
+            await asyncio.sleep(0)
+            if elapsed < (steps - 1) * 20 and elapsed % 20 == 0:
+                await set_mode(hass, "manual" if elapsed % 40 == 0 else "force_charge")
+        elapsed = 120 + extra
+        await set_mode(hass, "force_charge")
+        saved = await action(hass, "stop_recording")
+    files = await download(marker_api, saved)
+    report = files["report.md"].decode()
+    assert "Recording gap" not in report
+    for rule in rules:
+        assert (rule in report) is (extra == 0)
+
+
+@pytest.mark.parametrize("extra", [0, .000001])
+async def test_protection_entry_window_counts_exactly_600_seconds(controller_hass, gx, marker_api, extra):
+    hass = controller_hass
+    await setup(hass, gx)
+    await action(hass, "start_recording", profile="long_term")
+    await set_mode(hass, "force_charge")
+    await wait_for_status(hass, lambda s: s["observed"]["ram"] == 3000)
+    origin = hass.loop.time()
+    with patch.object(hass.loop, "time", lambda: origin + elapsed):
+        for elapsed in range(0, 601, 10):
+            await asyncio.sleep(0)
+            if elapsed % 150 == 0:
+                limit = 60 if elapsed % 300 == 0 else 95
+                if elapsed == 600:
+                    elapsed += extra
+                await hass.services.async_call("number", "set_value", {
+                    "entity_id": "number.victron_charge_control_max_soc", "value": limit,
+                }, blocking=True)
+        saved = await action(hass, "stop_recording")
+    files = await download(marker_api, saved)
+    report = files["report.md"].decode()
+    assert "Recording gap" not in report
+    assert ("Frequent SOC protection" in report) is (extra == 0)
