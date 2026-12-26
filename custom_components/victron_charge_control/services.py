@@ -111,16 +111,14 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         if coordinator is None:
             _LOGGER.error("No Victron Charge Control instance found")
             return
-        coordinator.toggle_hour(call.data["hour"], call.data.get("date"))
-        coordinator.record_settings(call.context)
+        coordinator.toggle_hour(call.data["hour"], call.data.get("date"), context=call.context)
 
     async def handle_set_hour_action(call: ServiceCall) -> None:
         coordinator = _get_coordinator(hass)
         if coordinator is None:
             _LOGGER.error("No Victron Charge Control instance found")
             return
-        coordinator.set_hour_action(call.data["hour"], call.data["action"], call.data.get("date"))
-        coordinator.record_settings(call.context)
+        coordinator.set_hour_action(call.data["hour"], call.data["action"], call.data.get("date"), context=call.context)
 
     async def handle_set_slot_action(call: ServiceCall) -> None:
         from homeassistant.exceptions import ServiceValidationError
@@ -128,24 +126,21 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         coordinator = _get_coordinator(hass)
         if coordinator is None:
             raise ServiceValidationError("No Victron Charge Control instance found")
-        coordinator.set_slot_action(call.data["start_time"], call.data["action"])
-        coordinator.record_settings(call.context)
+        coordinator.set_slot_action(call.data["start_time"], call.data["action"], context=call.context)
 
     async def handle_set_blocked_charging_hours(call: ServiceCall) -> None:
         coordinator = _get_coordinator(hass)
         if coordinator is None:
             _LOGGER.error("No Victron Charge Control instance found")
             return
-        coordinator.set_blocked_charging_hours(call.data["hours"])
-        coordinator.record_settings(call.context)
+        coordinator.set_blocked_charging_hours(call.data["hours"], context=call.context)
 
     async def handle_set_blocked_discharging_hours(call: ServiceCall) -> None:
         coordinator = _get_coordinator(hass)
         if coordinator is None:
             _LOGGER.error("No Victron Charge Control instance found")
             return
-        coordinator.set_blocked_discharging_hours(call.data["hours"])
-        coordinator.record_settings(call.context)
+        coordinator.set_blocked_discharging_hours(call.data["hours"], context=call.context)
 
     async def handle_set_fixed_plan_hour(call: ServiceCall) -> None:
         coordinator = _get_coordinator(hass)
@@ -153,41 +148,36 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             _LOGGER.error("No Victron Charge Control instance found")
             return
         coordinator.set_fixed_plan_hour(
-            call.data["plan"], call.data["hour"], call.data["action"]
+            call.data["plan"], call.data["hour"], call.data["action"], context=call.context,
         )
-        coordinator.record_settings(call.context)
 
     async def handle_set_fixed_plan_name(call: ServiceCall) -> None:
         coordinator = _get_coordinator(hass)
         if coordinator is None:
             _LOGGER.error("No Victron Charge Control instance found")
             return
-        coordinator.set_fixed_plan_name(call.data["plan"], call.data["name"])
-        coordinator.record_settings(call.context)
+        coordinator.set_fixed_plan_name(call.data["plan"], call.data["name"], context=call.context)
 
     async def handle_add_fixed_plan(call: ServiceCall) -> None:
         coordinator = _get_coordinator(hass)
         if coordinator is None:
             _LOGGER.error("No Victron Charge Control instance found")
             return
-        coordinator.add_fixed_plan()
-        coordinator.record_settings(call.context)
+        coordinator.add_fixed_plan(context=call.context)
 
     async def handle_remove_fixed_plan(call: ServiceCall) -> None:
         coordinator = _get_coordinator(hass)
         if coordinator is None:
             _LOGGER.error("No Victron Charge Control instance found")
             return
-        coordinator.remove_fixed_plan(call.data["plan"])
-        coordinator.record_settings(call.context)
+        coordinator.remove_fixed_plan(call.data["plan"], context=call.context)
 
     async def handle_calculate_schedule(call: ServiceCall) -> None:
         coordinator = _get_coordinator(hass)
         if coordinator is None:
             _LOGGER.error("No Victron Charge Control instance found")
             return
-        coordinator.calculate_auto_schedule()
-        coordinator.record_settings(call.context)
+        coordinator.recalculate_schedule(context=call.context)
         await coordinator.async_request_refresh()
 
     async def handle_clear_schedule(call: ServiceCall) -> None:
@@ -195,8 +185,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         if coordinator is None:
             _LOGGER.error("No Victron Charge Control instance found")
             return
-        coordinator.clear_schedule()
-        coordinator.record_settings(call.context)
+        coordinator.clear_schedule(context=call.context)
 
     hass.services.async_register(
         DOMAIN, SERVICE_SET_SLOT_ACTION, handle_set_slot_action, schema=SCHEMA_SET_SLOT_ACTION

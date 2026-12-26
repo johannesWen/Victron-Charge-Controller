@@ -14,7 +14,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, MODE_AUTO
+from .const import DOMAIN
 from .coordinator import VictronChargeControlCoordinator
 
 
@@ -212,8 +212,7 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
 
     async def _async_set_enabled(self, enabled: bool) -> None:
         key = self.entity_description.key
-        setattr(self.coordinator, self.entity_description.coordinator_attr, enabled)
-        self.coordinator.record_settings(self._context)
+        self.coordinator.set_control_setting(self.entity_description.coordinator_attr, enabled, self._context)
         if key in ("charge_allowed", "discharge_allowed"):
             # Publish the permission even if the refresh has to wait on a device.
             self.async_write_ha_state()
@@ -221,9 +220,6 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
                 cancel_recovery=key == "charge_allowed" and not enabled,
             )
             return
-        if key == "relative_auto_mode" and self.coordinator.control_mode == MODE_AUTO:
-            self.coordinator.calculate_auto_schedule()
-            self.coordinator.record_settings(origin="schedule")
         await self.coordinator.async_request_refresh()
         self.async_write_ha_state()
 

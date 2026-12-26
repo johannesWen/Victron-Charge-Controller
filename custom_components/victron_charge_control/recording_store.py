@@ -44,6 +44,10 @@ def decode(payload):
     return json.loads(raw)
 
 
+def counter(value):
+    return type(value) is int and value >= 0
+
+
 def resumable(session):
     """Only resume a timed session with intact timing and sample counters."""
     try:
@@ -51,12 +55,18 @@ def resumable(session):
         deadline = datetime.fromisoformat(session["deadline"])
         minutes = session["duration_minutes"]
         return (
-            start.tzinfo is not None and 15 <= minutes <= 1440
+            start.tzinfo is not None and type(minutes) is int and 15 <= minutes <= 1440
+            and type(session["duration_seconds"]) in (int, float)
+            and 0 <= session["duration_seconds"] <= minutes * 60
+            and type(session["unknown_loss"]) is bool
+            and all(counter(session[key]) for key in (
+                "expected_samples", "samples", "dropped_samples", "dropped_events", "size_bytes",
+            ))
             and deadline == start + timedelta(minutes=minutes)
             and session["profile"] in INTERVALS
             and session["expected_samples"] == session["samples"] + session["dropped_samples"]
         )
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return False
 
 
@@ -178,19 +188,17 @@ class RecordingStore:
                 value = json.dumps(summary | {"protected": action == "protect"})
                 db.execute("UPDATE sessions SET summary = ? WHERE id = ?", (value, session_id))
 
-    def _recover(self, db, session):
-        """Check unfinished evidence and completed tails without loading a day into RAM."""
-        total = session["total_rows"]
-        session_id = session["session_id"]
+    def _recover(self, db, session_id, session):
+        """Check continuity one block at a time, including completed recordings."""
+        total = session.get("total_rows")
+        intact = counter(total) and session.get("session_id") == session_id and "reason" in session
+        if not intact:
+            total = db.execute(
+                "SELECT COALESCE(MAX(last_row) + 1, 0) FROM evidence WHERE id=?", (session_id,)
+            ).fetchone()[0]
         query = "SELECT last_row, payload FROM evidence WHERE id = ? AND last_row < ? ORDER BY last_row"
-        if session["reason"] is not None:
-            tail = db.execute(query + " DESC LIMIT 1", (session_id, total)).fetchone()
-            try:
-                if tail and tail[0] == total - 1 and decode(tail[1])[-1]["sequence"] == total - 1:
-                    return
-            except (zlib.error, ValueError, KeyError, IndexError, TypeError):
-                pass
-        count = samples = 0
+        count = samples = size = 0
+        start = None
         elapsed = 0
         for last, payload in db.execute(query, (session_id, total)):
             try:
@@ -199,15 +207,23 @@ class RecordingStore:
                     row["sequence"] != count + i for i, row in enumerate(block)
                 ):
                     break
+                if not count:
+                    start = block[0]["timestamp"]
+                size += len(payload)
                 elapsed = block[-1]["elapsed_seconds"]
                 samples += sum(row["kind"] == "sample" for row in block)
                 count += len(block)
             except (zlib.error, ValueError, KeyError, IndexError, TypeError):
                 break
-        if count != total or not resumable(session):
+        if (not intact or count != total or samples != session.get("samples")
+                or (session["reason"] is None and (not count or not resumable(session)))):
+            expected = session.get("expected_samples")
+            expected = max(samples, expected) if counter(expected) else samples
             session.update(
                 reason="interrupted", unknown_loss=True, total_rows=count, duration_seconds=elapsed,
-                samples=samples, dropped_samples=session["expected_samples"] - samples,
+                session_id=session_id, started_at=start or session["started_at"], size_bytes=size,
+                samples=samples, expected_samples=expected, dropped_samples=expected - samples,
+                dropped_events=session.get("dropped_events", 0),
             )
             # Preserve the original bytes. Page requests can only see the valid prefix.
             db.execute("UPDATE sessions SET summary = ? WHERE id = ?", (json.dumps(session), session_id))
@@ -226,9 +242,13 @@ class RecordingStore:
         self.size = self.path.stat().st_size
         with closing(sqlite3.connect(self.path)) as db, db:
             settings = self._settings(db)
-            sessions = [json.loads(value) for value, in db.execute("SELECT summary FROM sessions ORDER BY rowid DESC")]
-            for item in sessions:
-                self._recover(db, item)
+            sessions = []
+            for session_id, value in db.execute("SELECT id, summary FROM sessions ORDER BY rowid DESC").fetchall():
+                item = json.loads(value)
+                if not isinstance(item, dict):
+                    raise ValueError
+                self._recover(db, session_id, item)
+                sessions.append(item)
             self._catalog(sessions, settings["retention_days"])
             return settings, next((item for item in sessions if item["reason"] is None), None)
 
@@ -286,15 +306,20 @@ def index_context(db, session_id, block):
 
 def page_context(db, session_id, offset, rows, total):
     """Resolve prior and command-linked decisions within the intact recording."""
-    def lookup(reference, before=total):
+    def lookup(reference, before=total, *, first_context=False):
         block = db.execute(
             "SELECT first_row, payload FROM context_blocks JOIN evidence USING (id, last_row) "
-            "WHERE id=? AND reference=? AND first_row<? AND last_row<? ORDER BY first_row DESC LIMIT 1",
+            "WHERE id=? AND reference=? AND first_row<? AND last_row<? ORDER BY first_row "
+            + ("ASC" if first_context else "DESC") + " LIMIT 1",
             (session_id, reference, before, total),
         ).fetchone()
         if block:
             first, payload = block
-            for row in reversed(decode(payload)):
+            block_rows = decode(payload)
+            if first_context:
+                row = next((item for item in block_rows if item["sequence"] == first), {})
+                return row if row.get("context") else None
+            for row in reversed(block_rows):
                 if reference == "decision":
                     if row["sequence"] < before and row["kind"] == "decision":
                         return row
@@ -302,7 +327,9 @@ def page_context(db, session_id, offset, rows, total):
                     return row
         return None
 
-    decision = lookup("decision", offset)
+    # A saved lookback or overlapping recording stores prior context directly
+    # after its baseline. Never promote a later, in-window decision.
+    decision = lookup("decision", first_context=True) if offset == 0 else lookup("decision", offset)
     # Synchronous writes can precede their decision row. Confirmations may
     # arrive after another dispatch. Only the recorded ID links the two.
     requested = {row["data"]["decision_id"] for row in rows if row["kind"] == "command"}

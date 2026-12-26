@@ -134,6 +134,10 @@ async def test_prices_and_actual_limiting_steps_while_feed_in_changes(controller
     assert values["buy_reference_max_ct_per_kwh"] == 17 and values["sell_reference_min_ct_per_kwh"] == -5
     assert [period["sell_ct_per_kwh"] for period in values["prices"]] == [-5, 5]
     assert values["forecast_status"] == "ready" and values["forecast"][0]["power_kw"] >= 0
+    outage = next(d for d in decisions if "sell_price_unavailable" in d["reasons"])
+    unavailable = revisions[outage["revision"]]
+    assert unavailable["sell_eur_per_kwh"] is None and unavailable["buy_eur_per_kwh"] is None
+    assert not unavailable["prices"] and unavailable["sell_reference_min_ct_per_kwh"] is None
     assert decisions[-1]["sell_ct_per_kwh"] is None
     assert "sell_price_unavailable" in decisions[-1]["reasons"]
     assert decisions[-1]["target_setpoint_w"] == -3000
@@ -155,6 +159,9 @@ async def test_measured_charge_explains_feedback_and_missing_phase(controller_ha
     await asyncio.sleep(5.1)
     await gx.control(**pair)
     await wait_for_write(writes, RAM, 3800)
+    await gx.control(grid=4200)
+    feedback = "switch.victron_charge_control_battery_power_control"
+    await eventually(lambda: hass.states.get(feedback).attributes["feedback_status"] == "waiting")
     writes.clear()
     await gx.control(phase_loss=True)
     await wait_for_write(writes, RAM, 0)
@@ -163,6 +170,9 @@ async def test_measured_charge_explains_feedback_and_missing_phase(controller_ha
     paired = next(d for d in decisions if d["target_setpoint_w"] == 3800)
     assert paired["feedback_source"] == "grid_and_battery"
     assert paired["feedback_status"] == "active" and paired["battery_age_seconds"] >= 0
+    assert paired["feedback_grid_w"] == 3300
+    unpaired = next(d for d in decisions if d["meter_w"] == 4200)
+    assert unpaired["feedback_status"] == "waiting"
     assert paired["calculation"]["battery_feedback_w"] == 800
     assert paired["estimated_load_range_w"] == [800, 800]
     assert paired["charge_allowance_w"] == 3000
@@ -238,3 +248,23 @@ async def test_auto_decision_refers_to_the_prices_used_before_refresh(controller
     assert [item["price_ct_per_kwh"] for item in planner["buy"]] == [5, 15]
     assert planner["buy_threshold_ct_per_kwh"] == 5
     assert planner["sell_threshold_ct_per_kwh"] == 25
+
+
+async def test_battery_only_feedback_does_not_invent_a_meter_reading(controller_hass, gx, writes):
+    hass = controller_hass
+    await gx.control(battery=2500)
+    await setup(hass, gx)
+    await switch(hass, "battery_power_control", True)
+    await hass.services.async_call("victron_charge_control", "set_hour_action", {
+        "hour": dt_util.now().hour, "action": "charge",
+    }, blocking=True)
+    await action(hass, "start_recording")
+    await set_mode(hass, "manual")
+    await wait_for_write(writes, RAM, 3000)
+    await asyncio.sleep(5.1)
+    await gx.control(battery=2500)
+    await wait_for_write(writes, RAM, 3500)
+    rows = await saved_rows(hass)
+    active = next(r["data"] for r in rows if r["kind"] == "decision" and r["data"]["feedback_status"] == "active")
+    assert active["feedback_source"] == "battery_only" and active["battery_w"] == 2500
+    assert active["feedback_grid_w"] is None and active["grid_age_seconds"] is None

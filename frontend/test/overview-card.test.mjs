@@ -8,7 +8,7 @@ import * as forecast from '../src/solar-forecast.mjs';
 
 // Capture real Lit bindings so tests can invoke the rendered control handlers.
 const gxEvidenceSource = readFileSync(new URL('../src/gx-evidence.mjs', import.meta.url), 'utf8')
-  .replace(/^import .*;\r?\n/gm, '').replaceAll('export function', 'function');
+  .replace(/^import .*;\r?\n/gm, '').replaceAll('export function', 'function').replaceAll('export const', 'const');
 const diagnosticsSource = readFileSync(new URL('../src/diagnostics.mjs', import.meta.url), 'utf8')
   .replace(/^import .*;\r?\n/gm, '').replace('export class', 'class');
 const source = readFileSync(new URL('../src/victron-charge-controller-card.js', import.meta.url), 'utf8')
@@ -256,6 +256,28 @@ test('GX guards explain blocked control while unrecognized diagnostic text stays
   assert.match(output, /Dynamic ESS enabled, Scheduled charge active/);
   assert.match(output, /Maximum feed-in.*GX setting unavailable/);
   assert.doesNotMatch(output, /private-/);
+
+  const rows = [
+    { ...baseline, kind: 'safety', data: {
+      mode: 'off', channels: {}, latched: true, reason: 'private-token', blocker: 'private-blocker',
+      guards_clear: false, conflicts: ['Dynamic ESS enabled', 'private-conflict'],
+      warnings: { ram: 'private-device', feed_in: 'GX setting unavailable' },
+      required_unavailable: ['private-input', 'soc'], cleanup: ['private-role', 'ram'],
+    } },
+    ...['private-command', 'Verification pending'].map(reason => ({ ...baseline, kind: 'command', data: {
+      role: 'ram', transition: 'suppressed', reason, requested: 'private-request',
+      measured: { grid_power: baseline.data.grid_power, battery_power: baseline.data.grid_power },
+    } })),
+  ];
+  const { read, control } = await diagnostics(t, message =>
+    message.type === recordingType ? catalog : { rows, next_offset: null });
+  await control('Inspect')();
+  assert.match(read(), /Dynamic ESS enabled.*Battery SOC.*Maximum feed-in.*GX setting unavailable/);
+  assert.doesNotMatch(read(), /private-/);
+  await control('Recorded row', '@change')({ target: { value: '1' } });
+  assert.doesNotMatch(read(), /private-/);
+  await control('Recorded row', '@change')({ target: { value: '2' } });
+  assert.match(read(), /Verification pending/);
 });
 
 test('Overview distinguishes recovery charging from a regular charge slot', () => {
@@ -2055,7 +2077,7 @@ test('Recording timeline separates requested, effective, observed and measured p
   const { read, control } = await diagnostics(t, message =>
     message.type === recordingType ? catalog : { rows: [command, safety], next_offset: null });
   await control('Inspect')();
-  for (const label of ['RAM setpoint · confirmed', 'Requested −3000 W', 'Effective −400 W',
+  for (const label of ['RAM grid setpoint · confirmed', 'Requested −3000 W', 'Effective −400 W',
     'Observed −400 W', 'Measured grid 0 W', 'Measured battery missing', 'Refresh', '0.6 s',
     'cmd-1', 'decision-2', 'matching observation', 'writer', 'achieved power']) {
     assert.ok(read().includes(label), label);
@@ -2063,7 +2085,7 @@ test('Recording timeline separates requested, effective, observed and measured p
   await control('Recorded row', '@change')({ target: { value: '1' } });
   assert.match(read(), /GX safety stop.*GX connection lost.*GX disconnected/);
   assert.match(read(), /Observer disconnected/);
-  assert.match(read(), /Pending cleanup RAM setpoint/);
+  assert.match(read(), /Pending cleanup RAM grid setpoint/);
   assert.match(read(), /Verification mismatch/);
   assert.doesNotMatch(read(), /private-id|Recording error/);
 });
@@ -2184,9 +2206,9 @@ test('Diagnostics saves a selected history window and shows a private marker at 
   Object.assign(recorder.settings, { ring_enabled: false, ring_minutes: 15 });
   const marker = {
     sequence: 0, timestamp: '2026-10-25T01:03:04.123456+00:00', local_offset: '+01:00',
-    elapsed_seconds: 18, kind: 'marker', data: {}, private_note: 'Check the meter',
+    elapsed_seconds: 18, kind: 'marker', data: {}, has_note: true,
   };
-  const { read, messages, control } = await diagnostics(t, ({ action, type, ...data }) => {
+  const { card, read, messages, control } = await diagnostics(t, ({ action, type, ...data }) => {
     if (type === recordingType + '_details') return { rows: [marker], next_offset: null };
     if (action === 'configure') Object.assign(recorder.settings, data);
     if (recorder.settings.ring_enabled) {
@@ -2197,17 +2219,22 @@ test('Diagnostics saves a selected history window and shows a private marker at 
     }];
     return structuredClone(recorder);
   });
+  const calls = [];
+  const note = 'Check the meter';
+  card.hass = { ...card.hass, callApi: async (...args) => {
+    calls.push(args);
+    return args[0] === 'POST' ? structuredClone(recorder) : { 0: note };
+  } };
   assert.doesNotMatch(read(), /Save Recent History|Mark Event/);
   await control('Enable ring buffer')();
   await control('Buffer duration', '@change')({ target: { value: '30' } });
   assert.equal(recorder.settings.ring_minutes, 30);
   assert.match(read(), /00:01:15 available.*32 MB/);
   assert.match(read(), /credentials or identifiers/);
-  control('Private note', '@input')({ target: { value: marker.private_note } });
+  control('Private note', '@input')({ target: { value: note } });
   await control('Mark Event')();
-  assert.deepEqual(messages.find(m => m.action === 'mark'), {
-    type: recordingType, action: 'mark', comment: marker.private_note,
-  });
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['POST', 'victron_charge_control/markers', { comment: note }]]);
+  assert.ok(!JSON.stringify(messages).includes(note));
   control('Lookback', '@input')({ target: { value: '3' } });
   await control('Save Recent History')();
   assert.deepEqual(messages.find(m => m.action === 'save'), {
@@ -2216,6 +2243,7 @@ test('Diagnostics saves a selected history window and shows a private marker at 
   assert.match(read(), /Recent history · Truncated.*01:03:18.123456 UTC/);
   assert.doesNotMatch(read(), /Check the meter/);
   await control('Inspect')();
+  assert.deepEqual(calls[1], ['GET', `victron_charge_control/markers?session_id=${completed.session_id}&offset=0&limit=50`]);
   assert.match(read(), /01:03:04.123456 UTC.*Check the meter/);
 });
 

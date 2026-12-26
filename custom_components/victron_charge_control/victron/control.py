@@ -364,11 +364,15 @@ class Control:
         previous = self._recheck.get(role)
         if previous and previous[0] == command.sequence:
             if reading.received_at > previous[1]:
+                self.commands.observe("recheck_verified", command, reading=reading)
                 self.warnings.pop(role, None)
                 return True
             return False
         if self._client.request_read(role):
             self._recheck[role] = (command.sequence, self._clock())
+            self.commands.observe("recheck", command, reading=reading)
+        else:
+            self.commands.observe("recheck_failed", command, reading=reading)
         return False
 
     def _idle_target(self, status: Status) -> int | None:
@@ -395,7 +399,7 @@ class Control:
     def _suppress(self, role, requested, effective, reason) -> None:
         if self.commands.trace:
             self.commands.observe(
-                "suppressed", role=role, requested=requested, effective=effective, reason=reason,
+                "suppressed", self.commands.latest.get(role), role=role, requested=requested, effective=effective, reason=reason,
             )
 
     def _ensure_idle(self, status: Status) -> int | None:

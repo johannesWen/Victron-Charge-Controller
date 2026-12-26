@@ -91,6 +91,7 @@ class DecisionRecorder:
         self.revisions = 0
         self.values = None
         self.market = {}
+        self.price_key = None
         self.forecast = {}
         self.last_auto_plan = None
         self.unsubscribe = None
@@ -99,7 +100,6 @@ class DecisionRecorder:
     def start(self):
         self.coordinator.decision_recorder = self
         self.unsubscribe = self.coordinator.forecast_coordinator.async_add_listener(self.forecast_changed)
-        self.prices(self.coordinator.data)
         self.forecast_changed()
 
     def stop(self):
@@ -125,12 +125,22 @@ class DecisionRecorder:
             "sell_omitted": max(0, len(sell) - _MAX_PERIODS),
         }
 
-    @_observe
-    def prices(self, view):
+    def _refresh_prices(self):
+        """Refresh before fast dispatches too, without rebuilding series on each GX report."""
+        c = self.coordinator
+        sources = (c._import_source, c._export_source)
+        key = (
+            sources, tuple(state.last_updated if (state := c.hass.states.get(source.entity_id)) else None
+                           for source in sources),
+            int(dt_util.utcnow().timestamp()) // 900,
+        )
+        if key == self.price_key:
+            return False
+        view = c._step_load_epex_view()
         periods = [p for p in view.prices_today + view.prices_tomorrow if "price" in p]
         self.market = {
-            "buy_eur_per_kwh": view.current_price_eur_per_kwh,
-            "sell_eur_per_kwh": view.export_price_eur_per_kwh,
+            "buy_eur_per_kwh": view.eur_per_kwh,
+            "sell_eur_per_kwh": view.export_eur_per_kwh,
             "buy_reference_max_ct_per_kwh": view.price_reference_max,
             "sell_reference_min_ct_per_kwh": view.price_reference_min,
             "prices": [{
@@ -140,6 +150,9 @@ class DecisionRecorder:
             } for p in periods[:_MAX_PERIODS]],
             "prices_omitted": max(0, len(periods) - _MAX_PERIODS),
         }
+
+        self.price_key = key
+        return True
 
     @_observe
     def forecast_changed(self):
@@ -157,6 +170,7 @@ class DecisionRecorder:
 
     @_observe
     def settings(self, context=None, origin=None):
+        self._refresh_prices()
         values = _settings(self.coordinator) | self.market | self.forecast
         values["last_auto_plan"] = self.last_auto_plan
         if self.revision and values == self.values:
@@ -178,8 +192,8 @@ class DecisionRecorder:
 
     @_observe
     def demand(self, soc, gx_minimum, demand, previous, action, latches):
-        if self.revision is None:
-            self.settings()
+        if self._refresh_prices() or self.revision is None:
+            self.settings(None, "integration")
         self.limits = {}
         self.count += 1
         self.decision_id = f"{self.prefix}-d{self.count}"
@@ -236,7 +250,7 @@ class DecisionRecorder:
             reasons.append(c.grid_import_limit_status if c._grid_charge_paused else "measured_import")
         if battery and "site_load_w" not in calculation and "meter_fallback_w" not in calculation:
             reasons.append("battery_feedback")
-        elif c._battery_feedback_status == "fallback":
+        elif c.battery_feedback_status == "fallback":
             reasons.append("feedback_unavailable")
         if c.grid_consumer_offset and not calculation["grid_consumer_w"]:
             reasons.append("grid_consumer_suppressed")
@@ -246,10 +260,10 @@ class DecisionRecorder:
             "pending_since": _utc(c._pending_action_since),
             "confirmation_seconds": c.action_confirm_seconds,
             "feedback_source": c.feedback_source,
-            "feedback_status": c._battery_feedback_status,
+            "feedback_status": c.battery_feedback_status,
             "battery_w": battery.watts if battery else None,
             "battery_age_seconds": max(0, (now - battery.reported).total_seconds()) if battery else None,
-            "feedback_grid_w": c._battery_feedback[0] if battery else None,
+            "feedback_grid_w": grid.watts if grid else None,
             "grid_age_seconds": max(0, (now - grid.reported).total_seconds()) if grid else None,
             "next_feedback_at": _utc(c._battery_next_sample),
             "meter_w": meter.watts if meter else None,

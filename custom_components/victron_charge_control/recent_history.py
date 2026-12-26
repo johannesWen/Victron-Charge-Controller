@@ -37,7 +37,7 @@ def frame(at, now, zone, kind, data, note=None):
         row["private_note"] = note
     slot = kind
     if kind == "command":
-        slot = data["role"] if data["command_id"] else None
+        slot = data["role"] if data["command_id"] and data["transition"] != "suppressed" else None
     return Frame(at, slot, orjson.dumps(row))
 
 
