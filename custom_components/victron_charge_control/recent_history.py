@@ -105,7 +105,7 @@ class Ring:
                 advance(self.readings, self.context, item)
                 self.retained_bytes += self._baseline_size() - before
 
-    def snapshot(self, end, now, minutes):
+    def snapshot(self, end, now, minutes, *, prefix=False):
         self.trim(end)
         start = max(self.start, end - minutes * 60)
         duration = end - start
@@ -118,8 +118,13 @@ class Ring:
             "size_bytes": 0, "total_rows": 0, "samples": 0, "expected_samples": 0,
             "dropped_samples": 0, "dropped_events": 0, "unknown_loss": False,
         }
+        rows = tuple(self.rows)
+        if prefix:
+            # The live capture already owns everything from its start onward.
+            from bisect import bisect_left
+            rows = rows[:bisect_left(rows, end, key=lambda row: row.at)]
         return summary, _rows(
-            summary, start, instant, self.zone, self.readings.copy(), self.context.copy(), tuple(self.rows)
+            summary, start, instant, self.zone, self.readings.copy(), self.context.copy(), rows
         )
 
 

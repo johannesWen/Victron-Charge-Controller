@@ -14,11 +14,19 @@ const RECORDING_ERRORS = new Map([
   ['recording_already_running', 'A recording is already running'],
   ['recording_protected_limit', 'Protected recordings prevent cleanup. Unprotect a recording or raise the limits.'],
   ['recording_invalid_settings', 'Settings require configure or start'],
+  ['recording_ring_required', 'Enable or enlarge the ring to cover the requested history, or set Before incident to zero.'],
   ['ring_empty', 'The ring buffer is empty'],
   ['marker_inactive', 'No active recording or enabled ring buffer'],
   ['recording_inactive', 'No active recording'],
   ['recording_start_failed', 'Could not start recording'],
 ]);
+const FAULTS = {
+  watchdog: 'Watchdog trip', disconnect: 'GX disconnect', verification: 'Repeated verification failures',
+  conflict: 'Control conflict', required_sensor: 'Required sensor unavailable',
+  action_changes: 'Repeated action changes', oscillation: 'Setpoint oscillation',
+  feedback: 'Battery feedback unavailable', import_excess: 'Measured import above ceiling',
+};
+const INCIDENT_PHASE = { trigger: 'Trigger', repeat: 'Repeat', recovered: 'Recovered', early_stop: 'Stopped early' };
 const PAGE_SIZE = 50;
 const PROFILES = { high_detail: 'High Detail · 1 s', standard: 'Standard · 5 s', long_term: 'Long Term · 30 s' };
 const PRESETS = [[15, '15 min'], [60, '1 h'], [360, '6 h'], [1440, '24 h']];
@@ -158,17 +166,48 @@ function decisionEvidence(page, index) {
 }
 
 function evidence({ kind, data, has_note }, note) {
+  if (kind === 'incident') return html`
+    <strong>${FAULTS[data.fault]} · ${INCIDENT_PHASE[data.phase]} · Rules v${data.version}</strong>
+  `;
   if (kind === 'marker') return html`<strong>Event marker</strong>
     ${has_note ? html`<p class="record-note">${note ?? 'Private note unavailable.'}</p>` : nothing}`;
   if (kind === 'decision') return nothing;
   if (kind === 'settings') return settingsEvidence(data);
   if (kind === 'command' || kind === 'safety') return gxEvidence({ kind, data }, timestamp);
   if (kind === 'gap') return html`
+    ${data.reason === 'cooldown' ? 'No samples · Same-fault cooldown' : nothing}
     ${data.reason === 'restart' ? 'Home Assistant restart or reload' : nothing}
     <strong>Gap from ${data.from_seconds} s to ${data.to_seconds} s</strong>
     ${losses(data)}
   `;
   return Object.entries(data).map(reading);
+}
+
+function incidents(session) {
+  if (!session.incidents?.length) return nothing;
+  const sampled = session.sampling_seconds ?? session.elapsed_seconds ?? session.duration_seconds;
+  const offset = event => (Date.parse(event.timestamp) - Date.parse(session.started_at)) / 1000;
+  const groups = session.incidents.filter(event => event.phase === 'trigger');
+  return html`
+    <strong>${session.automatic ? 'Automatic' : 'Manual'} · ${FAULTS[groups[0].fault]}</strong>
+    ${session.early_stop ? html`<p>Post-event capture stopped early</p>` : nothing}
+    ${session.coverage_limited ? html`<p>Post-event coverage limited by the recording deadline.</p>` : nothing}
+    <details>
+      <summary>Incident timeline · ${session.incidents.length} events</summary>
+      ${groups.map(event => {
+        const after = Math.min(event.requested_after_seconds, Math.max(0, sampled - offset(event)));
+        return html`
+          <strong>${FAULTS[event.fault]} · Rules v${event.version}</strong>
+          <div>Before ${duration(event.before_seconds)} of ${duration(event.requested_before_seconds)}</div>
+          <div>After ${duration(after)} of ${duration(event.requested_after_seconds)}</div>
+          ${session.incidents.filter(item => item.incident_id === event.incident_id).map(item => html`
+            <div>${timestamp(item.timestamp)} · ${INCIDENT_PHASE[item.phase]}
+              ${offset(item) > sampled + .001 ? ' · No samples' : nothing}</div>`)}
+        `;
+      })}
+      ${session.timeline_limited ? html`<p>Timeline limited · Additional events may be missing.</p>` : nothing}
+    </details>
+  `;
 }
 
 function counts(row) {
@@ -287,6 +326,7 @@ export class DiagnosticsView {
         <div>Size <strong>${size(status.size_bytes)}</strong></div>
         ${counts(status)}
       </div>
+      ${incidents(status)}
       <button class="record-action" ?disabled=${!!this.pending}
         @click=${() => this.command('stop')}>Stop & Save</button>
     `;
@@ -412,6 +452,55 @@ export class DiagnosticsView {
     `;
   }
 
+  numberOption(settings, key, label, min, max) {
+    return html`
+      <label>${label} (${min}–${max})
+        <input type="number" inputmode="numeric" min=${min} max=${max}
+          .value=${String(settings[key])} ?disabled=${!!this.pending}
+          @change=${event => {
+            const value = event.target.value === '' ? NaN : Number(event.target.value);
+            event.target.value = settings[key];
+            if (Number.isInteger(value) && value >= min && value <= max) {
+              return this.command('configure', { [key]: value });
+            }
+            this.error = `Choose a whole number from ${min} to ${max} for ${label}.`;
+            this.requestUpdate();
+          }}>
+      </label>
+    `;
+  }
+
+  automatic(settings) {
+    const { automatic_enabled: armed, before_minutes: before, ring_minutes, ring_enabled } = settings;
+    if (armed == null) return nothing;
+    const needsRing = before > 0 && (!ring_enabled || ring_minutes < before);
+    const minutes = [5, 15, 30, 60].find(n => n >= before);
+    const options = needsRing ? { ring_enabled: true, ring_minutes: minutes } : {};
+    const label = armed ? 'Disarm automatic recording' : needsRing
+      ? `Enable ${minutes} min ring and arm` : 'Arm automatic recording';
+    return html`
+      <details>
+        <summary>Automatic recording · ${armed ? 'Armed' : 'Off'}</summary>
+        <p>Changes apply to all cards. Use zero minutes before an incident to record without a ring.</p>
+        ${this.numberOption(settings, 'before_minutes', 'Before incident (min)', 0, 60)}
+        ${this.numberOption(settings, 'after_minutes', 'After incident (min)', 0, 30)}
+        ${this.numberOption(settings, 'cooldown_minutes', 'Same-fault cooldown (min)', 1, 1440)}
+        ${needsRing ? html`<p>Arming will enable a ${minutes} min ring in memory (up to 32 MB).</p>` : nothing}
+        <button class="record-action" ?disabled=${!!this.pending}
+          @click=${() => this.command('configure', { automatic_enabled: !armed, ...options })}>${label}</button>
+        <strong>Triggers · Rules v1</strong>
+        ${Object.entries(FAULTS).map(([fault, name]) => {
+          const key = 'trigger_' + fault;
+          return html`<label>${name}
+            <button role="switch" aria-label=${name} aria-checked=${settings[key]} aria-pressed=${settings[key]}
+              ?disabled=${!!this.pending} @click=${() => this.command('configure', { [key]: !settings[key] })}>
+              ${settings[key] ? 'On' : 'Off'}</button>
+          </label>`;
+        })}
+      </details>
+    `;
+  }
+
   retention(settings) {
     return html`
       <details>
@@ -421,21 +510,7 @@ export class DiagnosticsView {
           ['retention_days', 'Retention days', 1, 30],
           ['storage_limit_mb', 'Storage limit (MB)', 100, 2000],
           ['recording_limit', 'Recording limit', 1, 100],
-        ].map(([key, label, min, max]) => html`
-          <label>${label} (${min}–${max})
-            <input type="number" inputmode="numeric" min=${min} max=${max}
-              .value=${String(settings[key])} ?disabled=${!!this.pending}
-              @change=${event => {
-                const value = Number(event.target.value);
-                event.target.value = settings[key];
-                if (Number.isInteger(value) && value >= min && value <= max) {
-                  return this.command('configure', { [key]: value });
-                }
-                this.error = `Choose a whole number from ${min} to ${max} for ${label}.`;
-                this.requestUpdate();
-              }}>
-          </label>
-        `)}
+        ].map(option => this.numberOption(settings, ...option))}
       </details>
     `;
   }
@@ -480,6 +555,7 @@ export class DiagnosticsView {
         <div>${reasons[session.reason]} · ${duration(session.duration_seconds)} · ${size(session.size_bytes)}</div>
         ${session.ended_at ? html`<div>Until ${timestamp(session.ended_at)}</div>` : nothing}
         <div>${PROFILES[session.profile]} · ${session.protected ? 'Protected' : 'Unprotected'}</div>
+        ${incidents(session)}
         ${this.management(session)}
         <div class="record-stats">${counts(session)}</div>
         ${open ? this.details(session.total_rows, this.detail) : nothing}
@@ -498,6 +574,7 @@ export class DiagnosticsView {
         ${message ? html`<p role="alert">${message}</p>` : nothing}
         ${this.history(this.state.settings, this.state.status)}
         ${this.state.status.active || this.state.settings.ring_enabled ? this.marker() : nothing}
+        ${this.automatic(this.state.settings)}
         ${this.retention(this.state.settings)}
         <div class="section-header">Saved recordings <span>${size(this.state.status.storage_bytes)} used</span></div>
         ${this.state.recordings.length ? this.state.recordings.map(session => this.saved(session))

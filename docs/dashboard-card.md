@@ -113,6 +113,34 @@ Select **Mark Event** to flag an observation in the timed recording, the ring bu
 
 Select **Save Recent History** to create a private recording without emptying the buffer or interrupting a timed session. Leave **Lookback** blank for all available history or enter 1–60 minutes. Check the saved start and end times. **Truncated** means the available window was shorter than requested. Rows labeled as earlier context retain their original timestamps so you can interpret the first readings.
 
+### Automatic recording
+
+Automatic recording starts **Off**. As an administrator, expand **Automatic recording** in Diagnostics. The settings apply to all cards and survive restarts.
+
+1. Choose **Before incident** (0–60 minutes, default 15), **After incident** (0–30 minutes, default 5) and **Same-fault cooldown** (1–1,440 minutes, default 15).
+2. Select individual triggers. Arming with positive history requires an enabled ring covering that period. Review the proposed ring duration before selecting **Enable … min ring and arm**. To avoid a ring, choose zero minutes before the incident. With both windows at zero, the recorder saves the current evidence and incident marker immediately.
+3. Select **Arm automatic recording** if the ring is already sufficient or unnecessary. To increase history while armed, enlarge the ring first. Disarming leaves any running session and ring intact.
+
+The rules below collect evidence only. They never issue commands or change protection. Selecting Off or reaching an ordinary SOC cutoff alone does not trigger a capture.
+
+| Rules v1 | Selected initially | Condition |
+| --- | --- | --- |
+| Watchdog trip | Yes | A new latched safety stop |
+| GX disconnect | Yes | Connected GX becomes disconnected |
+| Repeated verification failures | Yes | Two consecutive failed commands, mismatches or timeouts for the same role without a successful verification |
+| Control conflict | Yes | A new control ownership conflict or GX guard conflict |
+| Required sensor unavailable | Yes | A required GX input becomes unavailable while connected |
+| Repeated action changes | No | Six changes of Desired Action within 120 seconds |
+| Setpoint oscillation | No | Six consecutive alternating target steps of at least 500 W each within 120 seconds |
+| Battery feedback unavailable | No | Decisions still show fallback at least 30 seconds after it began |
+| Measured import above ceiling | No | With control and the measured import limit enabled, at least three distinct valid reports spanning 10 seconds or more, each at least 250 W above Max Grid Setpoint, with at most 30 seconds between reports |
+
+An inactive dispatch or SOC protection resets the action and oscillation counts. A missing or lower meter reading resets the import check. These thresholds help exclude ordinary fluctuations.
+
+Open **Incident timeline** to compare available and requested coverage. The recorder adds available earlier ring history once at one-second resolution and keeps the selected profile for live sampling. If a timed recording is already running, it keeps the later of its deadline and the requested end. **Stop & Save** marks shortened post-event coverage. A restart clears the ring, marks the gap and saves an interrupted automatic recording as partial. Only a manual timer with time remaining resumes.
+
+The first occurrence starts a fixed cooldown for that fault. Repeats and recoveries stay with the original capture without extending its deadline or sending another notification. After sampling ends, **No samples** labels the gap to each additional event. The timeline holds up to 64 events per recording. Further events during sampling can still appear in the detailed rows. A different fault can start a new capture or extend a running one. To bound fault loops, automatic sampling ends within one hour and manual extensions within 30 minutes of the original deadline. Storage limits still apply. Home Assistant posts one notification when the grouped incident recording is ready.
+
 ### Managing saved recordings
 
 In **Saved recordings**, compare the sample counts and percentage with the size and loss indicators. Select **Protect Recording** to keep evidence through automatic cleanup. **Unprotect** makes it eligible for cleanup immediately. To remove a recording yourself, choose **Delete recording** and then **Confirm deletion**. This also works for a protected recording. Only active administrators can manage saved recordings.
