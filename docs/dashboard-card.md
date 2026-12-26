@@ -23,6 +23,7 @@ Choose a view in the card editor or with the `view` field:
 | `settings` | Adjust power limits, price limits, and other controls. This is the default view. |
 | `plan` | View prices, edit the schedule for today and tomorrow, and manage fixed plans. |
 | `history` | View grid cost, revenue, import, and export by day, week, month, or year. |
+| `diagnostics` | Record measurements and inspect saved readings as a Home Assistant administrator. |
 
 Every view shows GX connection and control status. **Connected** can appear alongside **Control blocked**. Check any safety stop, pending cleanup and links to Repairs before changing mode. The screenshots below predate v3 and omit the GX status displays.
 
@@ -92,3 +93,25 @@ See [Cost and energy tracking](operating-guides/cost-and-energy-tracking.md) for
 ![Settings card showing limits and controls](assets/screenshots/settings_card.png)
 
 Open the relevant group to adjust SOC limits, charge and discharge power, Auto scheduling thresholds, grid setpoint bounds, feed-in limits, or [price formulas](operating-guides/epex-price-formulas.md). Use [Defaults](reference/defaults.md) to check initial values and the allowed power ranges.
+
+## Diagnostics
+
+Select **Diagnostics** in the editor or set `view: diagnostics`. Recording starts off. All cards for the integration share one recorder, and Home Assistant saves your duration and profile for the next recording.
+
+1. Choose **15 min**, **1 h** (default), **6 h** or **24 h**, or enter a whole number from 15 to 1,440 minutes.
+2. Select **High Detail** for a sample every second (default), **Standard** for every 5 seconds or **Long Term** for every 30 seconds. Longer intervals reduce storage use. Changes and repeated input reports can also appear between samples.
+3. Select **Start recording**. You can close the browser. Recording continues if control switches to Off or the GX disconnects. A second start leaves the current session running.
+4. Wait for the timer or select **Stop & Save** to finish early. Under **Saved recordings**, select **Inspect**. Use the page arrows or enter a page number, then choose a **Recorded row**. Expand a reading to see its source, quality, age and available report and receipt times.
+
+Recordings stay on the Home Assistant host, separate from HA Recorder and the standard diagnostics download. Keep them private. Even filtered readings, prices and exact times can reveal household activity. For automation, see [Diagnostic recording actions](reference/actions.md#diagnostic-recording).
+
+### Reading a recording
+
+The first row is the baseline. A sample is a snapshot at the configured interval. A change row contains only the affected inputs. Times are UTC with subsecond precision. The local UTC offset distinguishes repeated hours around daylight saving time. Sequence numbers order rows and elapsed seconds measure time since the recording started.
+
+**Samples** shows received rows divided by expected rows. For example, ten seconds at Standard yields two expected samples. A sample with an unavailable battery still counts. A missed sample reduces the count. Check **Dropped samples**, **Dropped events** and gap rows separately. **Unknown loss** means the exact amount of missing evidence is uncertain.
+
+- **0 W** is a measured zero. Missing, removed, unavailable, disconnected, invalid, stale and inactive readings carry their own labels. Check the source and age before interpreting a value.
+- Positive grid power means import and positive battery power means charging. Negative values mean export and discharge, respectively. Check the selected grid source and the individual phases when comparing meter and aggregate power.
+- SOC and its limits are percentages. Energy is in kWh. Costs and revenue use EUR. Multiply prices in EUR/kWh by 100 to compare them with ct/kWh in Plan.
+- A target setpoint is a request. Compare it with measured power and check the GX status independently. A recorder error concerns data capture. Review any GX safety stop separately.
