@@ -10,7 +10,6 @@ from threading import Event, Thread
 from time import monotonic
 from zipfile import ZipFile
 
-from aiohttp import ClientSession
 import pytest
 from homeassistant.util import dt as dt_util
 
@@ -21,7 +20,7 @@ from .test_gx_flow import controller_hass as controller_hass, gx as gx
 from .test_gx_stop_rehearsal import trace as trace, wait_for_status
 from .test_measurements import setup
 from .test_recording import action, websocket
-from .test_recent_history import auth_headers
+from .test_recent_history import admin_client
 from .test_recording_export import EXPORT
 
 DAY = 86400
@@ -72,29 +71,22 @@ async def inspect_day(hass, status, results):
     assert chart["success"]
     power = chart["result"]["series"]["grid_power"]
     assert len(power) <= 1024 and any(value is None for _, value in power)
-    owner = await hass.auth.async_create_user("Operator")
-    await hass.http.start()
-    try:
-        async with ClientSession(
-            base_url=f"http://127.0.0.1:{hass.http.server_port}", headers=await auth_headers(hass, owner)
-        ) as client:
-            start = monotonic()
-            async with client.post(EXPORT, json={"action": "download", **session}) as response:
-                assert response.status == 200
-                with TemporaryFile() as output:
-                    async for chunk in response.content.iter_chunked(262144):
-                        await asyncio.to_thread(output.write, chunk)
-                    results["support_zip_bytes"] = output.tell()
-                    results["export_seconds"] = monotonic() - start
-                    with ZipFile(output) as archive:
-                        meta = json.loads(archive.read("metadata.json"))
-                        results["counts"] = meta["counts"]
-                        assert meta["variant"] == "support"
-                        assert meta["counts"]["sample"] == status["samples"]
-                        for field in ("dropped_samples", "dropped_events", "expected_samples"):
-                            assert meta["coverage"][field] == status[field]
-    finally:
-        await hass.http.stop()
+    async with admin_client(hass) as client:
+        start = monotonic()
+        async with client.post(EXPORT, json={"action": "download", **session}) as response:
+            assert response.status == 200
+            with TemporaryFile() as output:
+                async for chunk in response.content.iter_chunked(262144):
+                    await asyncio.to_thread(output.write, chunk)
+                results["support_zip_bytes"] = output.tell()
+                results["export_seconds"] = monotonic() - start
+                with ZipFile(output) as archive:
+                    meta = json.loads(archive.read("metadata.json"))
+                    results["counts"] = meta["counts"]
+                    assert meta["variant"] == "support"
+                    assert meta["counts"]["sample"] == status["samples"]
+                    for field in ("dropped_samples", "dropped_events", "expected_samples"):
+                        assert meta["coverage"][field] == status[field]
 
 
 async def probe(hass, trace):
