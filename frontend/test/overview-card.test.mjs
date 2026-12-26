@@ -2370,3 +2370,62 @@ test('Personal downloads ignore a late response after leaving the card', async t
   assert.deepEqual(downloads, []);
   assert.doesNotMatch(read(), /Download ZIP/);
 });
+
+test('Automatic capture requires visible ring consent and configures individual triggers on the server', async t => {
+  const shared = idle();
+  Object.assign(shared.settings, {
+    automatic_enabled: false, before_minutes: 15, after_minutes: 5, cooldown_minutes: 15,
+    ring_enabled: false, ring_minutes: 5, trigger_watchdog: true, trigger_feedback: false,
+  });
+  const reply = ({ action, type, ...options }) => {
+    if (action === 'configure') Object.assign(shared.settings, options);
+    return structuredClone(shared);
+  };
+  const { control, messages, read } = await diagnostics(t, reply);
+  assert.match(read(), /Automatic recording · Off/);
+  assert.equal(messages.length, 1);
+  await control('Enable 15 min ring and arm')();
+  assert.deepEqual(messages.findLast(m => m.action === 'configure'), {
+    type: recordingType, action: 'configure', automatic_enabled: true, ring_enabled: true, ring_minutes: 15,
+  });
+  await control('Watchdog trip')();
+  await control('Battery feedback unavailable')();
+  assert.equal(shared.settings.trigger_watchdog, false);
+  assert.equal(shared.settings.trigger_feedback, true);
+  const second = await diagnostics(t, reply);
+  assert.match(second.read(), /Automatic recording · Armed/);
+  for (const label of ['GX disconnect', 'Repeated verification failures', 'Control conflict', 'Required sensor unavailable',
+    'Repeated action changes', 'Setpoint oscillation', 'Measured import above ceiling']) assert.ok(second.read().includes(label));
+  await second.control('Before incident', '@change')({ target: { value: '0' } });
+  await second.control('After incident', '@change')({ target: { value: '30' } });
+  await second.control('Same-fault cooldown', '@change')({ target: { value: '20' } });
+  assert.equal(shared.settings.before_minutes, 0);
+  assert.equal(shared.settings.after_minutes, 30);
+  assert.equal(shared.settings.cooldown_minutes, 20);
+  await second.control('Disarm automatic recording')();
+  await second.control('Disable and clear ring buffer')();
+  await second.control('Arm automatic recording')();
+  assert.ok(shared.settings.automatic_enabled && !shared.settings.ring_enabled);
+});
+
+test('Diagnostics groups incident markers, shows actual coverage and labels an unsampled repeat', async t => {
+  const marker = {
+    version: 1, incident_id: 'incident', phase: 'trigger', fault: 'disconnect',
+    timestamp: '2026-10-25T01:02:13.123Z', before_seconds: 10, requested_before_seconds: 900,
+    requested_after_seconds: 300, cooldown_seconds: 900,
+  };
+  const repeat = { ...marker, phase: 'repeat', timestamp: '2026-10-25T01:03:03.123Z' };
+  const saved = {
+    ...completed, started_at: '2026-10-25T01:02:03.123Z', reason: 'stopped', automatic: true, early_stop: true,
+    duration_seconds: 60, sampling_seconds: 30, incidents: [marker, repeat], timeline_limited: true,
+  };
+  const rows = [{ kind: 'incident', timestamp: marker.timestamp, data: marker, sequence: 0, elapsed_seconds: 10 }];
+  const { read, control } = await diagnostics(t, message => message.type === recordingType
+    ? { ...idle(), recordings: [saved] } : { rows });
+  const output = read();
+  for (const text of ['Automatic · GX disconnect', 'Post-event capture stopped early',
+    'Before 00:00:10 of 00:15:00', 'After 00:00:20 of 00:05:00',
+    'Repeat', 'No samples', 'Timeline limited']) assert.ok(output.includes(text), text);
+  await control('Inspect')();
+  assert.match(read(), /GX disconnect · Trigger · Rules v1/);
+});
