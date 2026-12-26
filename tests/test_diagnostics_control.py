@@ -24,13 +24,22 @@ from .test_recording import action
 from .test_recording_export import download
 
 
+SCENARIOS = {
+    "disabled": {},
+    "buffering": {"ring": True},
+    "recording": {"recording": True},
+    "exporting": {"exporting": True},
+    "pressure": {"recording": True, "pressure": True},
+}
+
+
 @asynccontextmanager
-async def diagnostics(hass, client, mode):
-    if mode == "buffering":
+async def diagnostics(hass, client, *, ring=False, recording=False, exporting=False, pressure=False):
+    if ring:
         await configure(hass, ring_enabled=True)
-    elif mode != "disabled":
+    if recording or exporting:
         await action(hass, "start_recording")
-    if mode == "exporting":
+    if exporting:
         session = await action(hass, "stop_recording")
 
     # Hold a real export or a busy writer at the filesystem boundary.
@@ -43,9 +52,9 @@ async def diagnostics(hass, client, mode):
             assert resume.wait(20)
         return disk_usage(path)
 
-    slow = mode in ("exporting", "pressure")
+    slow = exporting or pressure
     with patch("shutil.disk_usage", slow_disk) if slow else nullcontext():
-        export = asyncio.create_task(download(client, session)) if mode == "exporting" else None
+        export = asyncio.create_task(download(client, session)) if exporting else None
         try:
             # Equal HA reports in short bursts let the healthy writer drain.
             for _ in range(4):
@@ -56,14 +65,14 @@ async def diagnostics(hass, client, mode):
                 assert await asyncio.to_thread(stalled.wait, 2)
             yield
             status = await action(hass, "recording_status")
-            assert status["active"] == (mode in ("recording", "pressure"))
-            assert status["ring_enabled"] == (mode == "buffering")
-            if mode == "pressure":
+            assert status["active"] == recording
+            assert status["ring_enabled"] == ring
+            if pressure:
                 assert status["dropped_events"] > 0
                 print(f"Writer pressure dropped {status['dropped_events']} events")
-            elif mode == "recording":
+            elif recording:
                 assert status["samples"] > 0 and status["dropped_events"] == 0
-            elif mode == "buffering":
+            elif ring:
                 assert status["ring_coverage_seconds"] > 0
         finally:
             resume.set()
@@ -131,7 +140,7 @@ async def test_control_traffic(tmp_path, unused_tcp_port_factory):
     """Compare every read, subscription and command in five fresh installations."""
     if not shutil.which("mosquitto") or not shutil.which("mosquitto_passwd"):
         pytest.skip("GX simulator requires Mosquitto")
-    for mode in ("disabled", "buffering", "recording", "exporting", "pressure"):
+    for mode, options in SCENARIOS.items():
         root = tmp_path / mode
         root.mkdir()
         async with (
@@ -143,7 +152,7 @@ async def test_control_traffic(tmp_path, unused_tcp_port_factory):
         ):
             hass.states.async_set("sensor.surplus", "0", {"unit_of_measurement": "W"})
             await start(hass, gx, solar_surplus_entity="sensor.surplus")
-            async with diagnostics(hass, client, mode):
+            async with diagnostics(hass, client, **options):
                 pause, hold, retry, watchdog = await exercise(hass, gx, trace)
             # Ignore random client IDs and the interleaving of independent polls.
             reads = Counter(path for _, path in traffic(gx) if path.startswith("R/"))

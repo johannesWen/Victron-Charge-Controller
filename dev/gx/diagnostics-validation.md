@@ -15,7 +15,7 @@ uses a single repeatable fault sequence. Additional boundary cases run separatel
 | # | Check | Result and evidence |
 | --- | --- | --- |
 | 1 | Installation and upgrade | A fresh HA setup flow and a 1.2 entry upgrade left the timer idle, ring and automatic recording off, storage at zero and all eight entities disabled. Explicit choices survived another upgrade. Standard HA diagnostics returned SOC during recording. See `test_recording_entities.py`, `test_recording_export.py` and `test_gx_migration.py`. |
-| 2 | Control equivalence | Disabled, buffering, recording, exporting and stalled writing produced the same actions, 26 read publications, nine ordered writes and 629 subscription filters. The 5,000 W ceiling, discharge hold, pause, refresh, failed verification, watchdog and cleanup matched. See `test_diagnostics_control.py` for timing bounds. |
+| 2 | Control equivalence | Disabled, buffering, recording, a stalled export and stalled writing produced the same actions, 26 read publications, nine ordered writes and 629 subscription filters. The 5,000 W ceiling, discharge hold, pause, refresh, failed verification, watchdog and cleanup matched. See `test_diagnostics_control.py` for timing bounds. |
 | 3 | Protection | At 20.1% SOC, descending from above the release threshold gave −4,500 W. Rising from Min SOC gave −1,500 W. `test_recorded_decisions.py`, `test_gx_replay.py` and `test_gx_recording.py` cover SOC equality, hysteresis, feedback, missing phases, price loss, export limits and Idle/RAM confirmation. See also `test_soc_recovery.py`, `test_grid_import_limit.py` and `test_gx_stop_rehearsal.py` for recovery, stale inputs and restored schedules. |
 | 4 | Time and order | All three intervals, repeated equal reports, supersession, rapid confirmations, revisions and zero versus inactive or missing values remained distinguishable. A minute spanning Berlin midnight and a minute in the repeated hour each clipped a restart gap to 12 missed Standard samples. See `test_recording.py`, `test_measurements.py`, `test_gx_recording.py` and `test_recording_export.py`. |
 | 5 | Capture lifecycle | Timed and early stops, duplicate starts, markers, empty and truncated history, trigger selection, pre/post bounds, manual overlap, fault grouping and distinct faults followed the configured deadlines. Repeats shared one notification. Off and ordinary SOC cutoffs alone stayed quiet. See `test_recording.py`, `test_recent_history.py` and `test_incidents.py`. |
@@ -27,6 +27,16 @@ uses a single repeatable fault sequence. Additional boundary cases run separatel
 | 11 | Privacy | Both ZIP variants and standard HA diagnostics excluded seeded private data. Notes required explicit export consent. Ranges excluded unrelated notes, copied reports matched Markdown, and filenames, notifications and card replies stayed filtered. See `test_recording_export.py`, `test_recent_history.py`, `test_recording_storage.py` and the browser observations below. |
 | 12 | Analysis and UI | `test_recording_analysis.py` and `test_recording_chart.py` checked rule thresholds, severity, decision links, missing evidence and large traces. Card tests covered the fifth view, Settings default, duration and triggers, late replies and access changes. The two-client rehearsal below observed no control writes during inspection. |
 | 13 | Regression and guidance | The [operator guide](../../docs/operating-guides/investigate-an-incident.md) leads to a [minimal simulated regression](../../docs/reference/diagnostics-regression.md) that detected a deliberately wrong release at exactly 22% SOC. The tracked card rebuilt identically. Check the PR’s [tests / tests job](../../.github/workflows/tests.yml) for the full Python run and exact coverage comparison. |
+
+A [repeat of the day simulation](../../docs/reference/diagnostics-load.md#control-during-a-full-day-export)
+checked active export separately from the stalled disk in check 2. One
+post-day Force Charge command reached the loopback observer in 14.86 ms with
+diagnostics disabled and 26.16 ms during full-day Support ZIP generation.
+A concurrent preview returned HTTP 429. HA observed 3,000 W. After the test
+selected Off, HA reported cleanup complete with RAM back at zero at 5.14 s,
+well before the ZIP response headers arrived at 56.16 s.
+These two observations cannot isolate export overhead or establish a
+latency bound.
 
 ## Repeat the checks
 
