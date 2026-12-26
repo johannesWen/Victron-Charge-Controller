@@ -29,14 +29,14 @@ async def action(hass, service, *, context=None, **data):
     )
 
 
-async def websocket(hass, command="recording", *, user=None, **fields):
+async def websocket(hass, command="recording", *, user=None, response_timeout=3, **fields):
     response = asyncio.get_running_loop().create_future()
     connection = ActiveConnection(
         MagicMock(), hass, response.set_result,
         user or MagicMock(is_active=True, is_admin=True), None, None,
     )
     connection.async_handle({"id": 1, "type": f"{DOMAIN}/{command}", **fields})
-    message = await asyncio.wait_for(response, 3)
+    message = await asyncio.wait_for(response, response_timeout)
     return json.loads(message) if isinstance(message, (str, bytes)) else message
 
 
