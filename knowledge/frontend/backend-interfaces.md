@@ -1,0 +1,34 @@
+# Card and backend interfaces
+
+Read this when a displayed value, write or permission changes. Start with the [card's entity and service helpers](../../frontend/src/victron-charge-controller-card.js) and trace the matching Python handler before changing the payload.
+
+## Entity reads and writes
+
+`_eid` builds `<domain>.<entity_prefix>_<key>` with default prefix `victron_charge_control`. Exact matches win, followed by numeric registry suffixes and then device-prefixed variants. The alias cache is scoped to the current snapshot. Use the same resolution for reads, writes and Recorder statistic IDs. Arbitrary renames can break matching.
+
+Standard controls use HA entity services. See [services and entities](../integration/services-and-entities.md) for the corresponding platforms. Treat zero as data and an unavailable state as a reason to check whether the action is still safe. With a valid mode entity, Off remains selectable even when GX status is missing. Active modes require fresh readiness checks. Releasing a stop sends its current identifier and leaves the controller Off. Resuming a previously forced mode needs confirmation. `_runModeAction` invalidates cached status after the attempt.
+
+## Schedule edits
+
+[Plan sensor attributes](../../custom_components/victron_charge_control/sensor.py) carry the structured periods used by [normalizePlan](../../frontend/src/solar-forecast.mjs). [Local hour labels](../domain/scheduling.md) can repeat and an hour can contain several priced periods. Preserve the absolute start and end through picker selection. Revalidate against live data before applying an edit, including price availability, expiry and changed bounds.
+
+`_setPlanSlotAction` sends `start_time` and `action` to [set_slot_action](../../custom_components/victron_charge_control/services.py). Legacy entries without a start timestamp fall back to `set_hour_action`. Recurring fixed plans retain hourly edits. Optimistic selections expire or reconcile with backend updates. A delayed failure must only roll back the matching pending edit, leaving newer choices and successful siblings intact.
+
+## Requests outside entity state
+
+[WebSocket registrations](../../custom_components/victron_charge_control/websocket_api.py) define the following commands under `victron_charge_control/`. Authorization belongs in the backend even when the card hides controls.
+
+| Command | Contract |
+| --- | --- |
+| `gx_control_status` | Active admin or read access to all entities. The aggregate can include readings from disabled mirrors. A stalled five-second poll expires the previous result on a subsequent tick. |
+| `solar_forecast` | Cached data with HA time zone and actual local-day bounds. Restricted readers need access to every discovered source. An unusable forecast carries no intervals and the card returns to Price. |
+| `recording`, `recording_manage`, `recording_details` | Active admin only. Control and inspect the entry-owned recorder, page through rows and manage saved sessions. |
+| `recording_chart`, `recording_point` | Active admin only. Request a bounded chart and resolve individual evidence separately. See [diagnostic architecture](../diagnostics/architecture.md). |
+
+[Marker requests](../../custom_components/victron_charge_control/marker_api.py) use authenticated HA HTTP calls for private notes. [Downloads](../../frontend/src/recording-export.mjs) use `fetchWithAuth` on `/api/victron_charge_control/export`. Keep private details out of generic error banners.
+
+[History](../domain/energy-accounting.md) uses HA's own `recorder/statistics_during_period` for the grid cost and revenue or import and export pair. It requests `change` and `sum`, retrying with `sum` only. Preserve the preceding baseline for deltas and ignore replies for obsolete range keys.
+
+## Verification
+
+Pair [picker and partial failure tests](../../frontend/test/solar-card.test.mjs) with [service tests](../../tests/test_services.py). Check [GX outages and stale stop buttons](../../frontend/test/overview-card.test.mjs), [alias replacement](../../frontend/test/plan-performance.test.mjs) and [test_true_dst_day_bounds and restricted readers](../../tests/test_websocket_api.py) when changing a contract.
