@@ -96,6 +96,8 @@ Open the relevant group to adjust SOC limits, charge and discharge power, Auto s
 
 ## Diagnostics
 
+If you just noticed unexpected power or a GX stop, [preserve the evidence and investigate](operating-guides/investigate-an-incident.md).
+
 Select **Diagnostics** in the editor or set `view: diagnostics`. Recording starts off. All cards for the integration share one recorder, and Home Assistant saves your duration and profile for the next recording.
 
 1. Choose **15 min**, **1 h** (default), **6 h** or **24 h**, or enter a whole number from 15 to 1,440 minutes.

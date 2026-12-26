@@ -5,6 +5,7 @@ broker and simulated Venus OS 3.85 device. It uses no Home Assistant
 configuration and accepts no real device addresses or credentials.
 
 To exercise Home Assistant, follow the [v3 release rehearsal](rehearsal.md).
+See the [diagnostics release checks](diagnostics-validation.md) for recording, export and card validation.
 The tests start their own loopback GX, independent of the dashboard.
 
 ## Open the dashboard
