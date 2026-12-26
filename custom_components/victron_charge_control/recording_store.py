@@ -1,18 +1,71 @@
 """Private, incremental diagnostic records. All methods run in the HA executor."""
 
 from contextlib import closing, contextmanager
-from itertools import batched
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import shutil
 import sqlite3
 import zlib
 
-MAX_RECORDINGS = 20
-MAX_BYTES = 500_000_000
+from homeassistant.util import dt as dt_util
+
+INTERVALS = {"high_detail": 1, "standard": 5, "long_term": 30}
+RETENTION = {"retention_days": 7, "storage_limit_mb": 500, "recording_limit": 20}
 # Leave headroom for the rollback journal, the next bounded batch and HA itself.
 RESERVE = 128_000_000
+# Leave room for an in-flight batch before enforcing the 2 GB maximum on commit.
+MAX_BYTES = 2_000_000_000 + RESERVE
 BLOCK_BYTES = 1_048_576
+
+
+def blocks(rows):
+    """Bound each compressed block even for large plan and settings revisions."""
+    block, encoded, size = [], [], 2
+    for row in rows:
+        raw = json.dumps(row, allow_nan=False, separators=(",", ":")).encode()
+        if len(raw) + 2 > BLOCK_BYTES:
+            raise ValueError
+        if len(block) == 32 or size + len(raw) > BLOCK_BYTES:
+            yield block, zlib.compress(b"[" + b",".join(encoded) + b"]", 3)
+            block, encoded, size = [], [], 2
+        encoded.append(raw)
+        block.append(row)
+        size += len(raw) + 1
+    if block:
+        yield block, zlib.compress(b"[" + b",".join(encoded) + b"]", 3)
+
+
+def decode(payload):
+    decoder = zlib.decompressobj()
+    raw = decoder.decompress(payload, BLOCK_BYTES)
+    if not decoder.eof:
+        raise ValueError
+    return json.loads(raw)
+
+
+def resumable(session):
+    """Only resume a timed session with intact timing and sample counters."""
+    try:
+        start = datetime.fromisoformat(session["started_at"])
+        deadline = datetime.fromisoformat(session["deadline"])
+        minutes = session["duration_minutes"]
+        return (
+            start.tzinfo is not None and 15 <= minutes <= 1440
+            and deadline == start + timedelta(minutes=minutes)
+            and session["profile"] in INTERVALS
+            and session["expected_samples"] == session["samples"] + session["dropped_samples"]
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def expires_at(session, days):
+    return datetime.fromisoformat(session["started_at"]) + timedelta(days=days, seconds=session["duration_seconds"])
+
+
+class ProtectedLimitError(Exception):
+    """Protected recordings leave insufficient room for the requested operation."""
 
 
 class RecordingStore:
@@ -21,6 +74,15 @@ class RecordingStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.size = 0
+        self.recordings: list[dict] = []
+        self.next_expiry: datetime | None = None
+
+    def _catalog(self, sessions, days):
+        self.recordings = [{"protected": False, **item} for item in sessions if item["reason"] is not None]
+        self.next_expiry = min(
+            (expires_at(item, days) for item in self.recordings if not item["protected"]),
+            default=None,
+        )
 
     def _check_path(self) -> None:
         private = self.path.parent
@@ -28,12 +90,21 @@ class RecordingStore:
             raise OSError("Unsafe recording location")
 
     @contextmanager
-    def _write(self):
+    def _write(self, writing_id=None):
         self.path.parent.mkdir(mode=0o700, exist_ok=True)
         self._check_path()
-        if shutil.disk_usage(self.path.parent).free < RESERVE or self.size >= MAX_BYTES:
+        free = shutil.disk_usage(self.path.parent).free
+        if free < RESERVE:
             raise OverflowError
         with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("PRAGMA foreign_keys=ON")
+            # Return freed pages to the host on commit. Older installations
+            # require a one-time rebuild, including room for the temporary copy.
+            db.execute("PRAGMA auto_vacuum=FULL")
+            if not db.execute("PRAGMA auto_vacuum").fetchone()[0]:
+                if free < RESERVE + 2 * self.size:
+                    raise OverflowError
+                db.execute("VACUUM")
             page_size = db.execute("PRAGMA page_size").fetchone()[0]
             db.execute(f"PRAGMA max_page_count={MAX_BYTES // page_size}")
             db.execute("CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, value TEXT)")
@@ -44,22 +115,119 @@ class RecordingStore:
                 "(id TEXT, last_row INTEGER, payload BLOB, PRIMARY KEY(id, last_row))"
             )
             yield db
-            self.size = db.execute("PRAGMA page_count").fetchone()[0] * page_size
+            sessions, days = self._cleanup(db, writing_id, page_size)
+        self.size = self.path.stat().st_size
+        self._catalog(reversed(sessions), days)
 
-    def load(self) -> tuple[dict, list[dict]]:
+    def _cleanup(self, db, writing_id, page_size):
+        """Apply age first, then count and occupied pages, in the same transaction."""
+        settings = self._settings(db)
+        now = dt_util.utcnow()
+        sessions = [json.loads(value) for value, in db.execute("SELECT summary FROM sessions ORDER BY rowid")]
+        eligible = [
+            item for item in sessions if item["reason"] is not None
+            and not item.get("protected") and item["session_id"] != writing_id
+        ]
+        for item in eligible:
+            if expires_at(item, settings["retention_days"]) <= now:
+                self._delete(db, item["session_id"])
+                sessions.remove(item)
+        limit = settings["storage_limit_mb"] * 1_000_000
+
+        def over_limit():
+            used = db.execute("PRAGMA page_count").fetchone()[0] - db.execute("PRAGMA freelist_count").fetchone()[0]
+            return len(sessions) > settings["recording_limit"] or used * page_size > limit
+
+        for item in eligible:
+            if not over_limit():
+                break
+            if item in sessions:
+                self._delete(db, item["session_id"])
+                sessions.remove(item)
+        if over_limit():
+            if any(item.get("protected") for item in sessions):
+                raise ProtectedLimitError
+            raise OverflowError
+        return sessions, settings["retention_days"]
+
+    def _settings(self, db):
+        result = db.execute("SELECT value FROM settings WHERE id = 1").fetchone()
+        return RETENTION | (json.loads(result[0]) if result else {})
+
+    def _delete(self, db, session_id):
+        # A large deletion can journal the old pages and move the tail of
+        # the file. The previous database size bounds that temporary work.
+        if self.size > RESERVE and shutil.disk_usage(self.path.parent).free < self.size + RESERVE:
+            raise OverflowError
+        db.execute("DELETE FROM evidence WHERE id = ?", (session_id,))
+        db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+
+    def manage(self, action: str, summary: dict) -> None:
+        with self._write() as db:
+            session_id = summary["session_id"]
+            if action == "delete":
+                self._delete(db, session_id)
+            else:
+                value = json.dumps(summary | {"protected": action == "protect"})
+                db.execute("UPDATE sessions SET summary = ? WHERE id = ?", (value, session_id))
+
+    def _recover(self, db, session):
+        """Check unfinished evidence and completed tails without loading a day into RAM."""
+        total = session["total_rows"]
+        session_id = session["session_id"]
+        query = "SELECT last_row, payload FROM evidence WHERE id = ? AND last_row < ? ORDER BY last_row"
+        if session["reason"] is not None:
+            tail = db.execute(query + " DESC LIMIT 1", (session_id, total)).fetchone()
+            try:
+                if tail and tail[0] == total - 1 and decode(tail[1])[-1]["sequence"] == total - 1:
+                    return
+            except (zlib.error, ValueError, KeyError, IndexError, TypeError):
+                pass
+        count = samples = 0
+        elapsed = 0
+        for last, payload in db.execute(query, (session_id, total)):
+            try:
+                block = decode(payload)
+                if last + 1 != count + len(block) or any(
+                    row["sequence"] != count + i for i, row in enumerate(block)
+                ):
+                    break
+                elapsed = block[-1]["elapsed_seconds"]
+                samples += sum(row["kind"] == "sample" for row in block)
+                count += len(block)
+            except (zlib.error, ValueError, KeyError, IndexError, TypeError):
+                break
+        if count != total or not resumable(session):
+            session.update(
+                reason="interrupted", unknown_loss=True, total_rows=count, duration_seconds=elapsed,
+                samples=samples, dropped_samples=session["expected_samples"] - samples,
+            )
+            # Preserve the original bytes. Page requests can only see the valid prefix.
+            db.execute("UPDATE sessions SET summary = ? WHERE id = ?", (json.dumps(session), session_id))
+
+    def interrupt(self, checkpoint):
+        """Durable fallback before finalization or after a failed append."""
+        self._check_path()
+        summary = checkpoint | {"reason": "interrupted", "unknown_loss": True}
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE sessions SET summary = ? WHERE id = ?", (json.dumps(summary), summary["session_id"]))
+
+    def load(self) -> tuple[dict, dict | None]:
         if not self.path.exists():
-            return {}, []
+            return {}, None
         self._check_path()
         self.size = self.path.stat().st_size
-        with closing(sqlite3.connect(self.path)) as db:
-            settings = db.execute("SELECT value FROM settings WHERE id = 1").fetchone()
-            recordings = []
-            for (value,) in db.execute("SELECT summary FROM sessions ORDER BY rowid DESC LIMIT ?", (MAX_RECORDINGS,)):
-                session = json.loads(value)
-                if session["reason"] is None:
-                    session.update(reason="interrupted", unknown_loss=True)
-                recordings.append(session)
-            return json.loads(settings[0]) if settings else {}, recordings
+        with closing(sqlite3.connect(self.path)) as db, db:
+            settings = self._settings(db)
+            sessions = [json.loads(value) for value, in db.execute("SELECT summary FROM sessions ORDER BY rowid DESC")]
+            for item in sessions:
+                self._recover(db, item)
+            self._catalog(sessions, settings["retention_days"])
+            return settings, next((item for item in sessions if item["reason"] is None), None)
+
+    def cleanup(self) -> None:
+        with self._write():
+            pass
 
     def configure(self, settings: dict) -> None:
         with self._write() as db:
@@ -67,12 +235,8 @@ class RecordingStore:
 
     def append(self, summary: dict, rows: list[dict]) -> dict:
         session_id = summary["session_id"]
-        with self._write() as db:
-            for block in batched(rows, 32):
-                raw = json.dumps(block, allow_nan=False, separators=(",", ":")).encode()
-                if len(raw) > BLOCK_BYTES:
-                    raise ValueError
-                payload = zlib.compress(raw, 3)
+        with self._write(session_id) as db:
+            for block, payload in blocks(rows):
                 db.execute("INSERT INTO evidence VALUES (?, ?, ?)", (session_id, block[-1]["sequence"], payload))
                 summary["size_bytes"] += len(payload)
             db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?)", (session_id, json.dumps(summary)))
@@ -82,15 +246,13 @@ class RecordingStore:
         self._check_path()
         rows = []
         with closing(sqlite3.connect(self.path)) as db:
+            summary = db.execute("SELECT summary FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            total = json.loads(summary[0])["total_rows"]
             for (payload,) in db.execute(
-                "SELECT payload FROM evidence WHERE id = ? AND last_row >= ? ORDER BY last_row LIMIT ?",
-                (session_id, offset, limit + 1),
+                "SELECT payload FROM evidence WHERE id = ? AND last_row >= ? AND last_row < ? ORDER BY last_row LIMIT ?",
+                (session_id, offset, total, limit + 1),
             ):
-                decoder = zlib.decompressobj()
-                raw = decoder.decompress(payload, BLOCK_BYTES)
-                if not decoder.eof:
-                    raise ValueError
-                rows.extend(row for row in json.loads(raw) if row["sequence"] >= offset)
+                rows.extend(row for row in decode(payload) if row["sequence"] >= offset)
                 if len(rows) > limit:
                     break
         return {"rows": rows[:limit], "next_offset": offset + limit if len(rows) > limit else None}

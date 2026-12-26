@@ -188,6 +188,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         runtime.attach(coordinator)
         await coordinator.async_setup()
         coordinator.recorder = Recorder(coordinator)
+        # Recover an outstanding deadline even when no card or automation is open.
+        await coordinator.recorder.execute("status", {})
         if runtime.migration_pending:
             publish_migration_issue(hass, entry)
         elif requires_manual_activation(entry):
