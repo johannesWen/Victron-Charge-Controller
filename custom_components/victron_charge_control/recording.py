@@ -380,6 +380,8 @@ class Recorder:
                 dropped_samples=resume["dropped_samples"] + missed, duration_seconds=elapsed,
             )
             if elapsed >= self.duration or resume.get("automatic"):
+                if resume.get("incidents"):
+                    self.current["sampling_seconds"] = resume["duration_seconds"]
                 self.current["reason"] = "interrupted"
                 if await self._write() and self.current.get("incidents"):
                     self._notify_incident()
