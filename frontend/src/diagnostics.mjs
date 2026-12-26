@@ -119,18 +119,24 @@ function settingsEvidence({ origin, revision, values, changes = {} }) {
 }
 
 function decisionEvidence(page, index) {
-  let decision = page.preceding_decision;
-  const revisions = new Map(Object.entries(page.revisions ?? {}));
-  for (const row of page.rows.slice(0, index + 1)) {
-    if (row.kind === 'decision') decision = row;
-    if (row.kind === 'settings') revisions.set(row.data.revision, row.data);
+  const command = page.rows[index].kind === 'command';
+  let decision;
+  if (command) {
+    const id = page.rows[index].data.decision_id;
+    if (!id) return nothing;
+    decision = page.rows.find(row => row.kind === 'decision' && row.data.decision_id === id)
+      ?? page.linked_decisions?.[id];
+    if (!decision) return html`<p>Linked decision unavailable for this command.</p>`;
+  } else {
+    decision = page.rows.slice(0, index + 1).findLast(row => row.kind === 'decision') ?? page.preceding_decision;
+    if (!decision) return html`<p>No decision recorded at or before this point.</p>`;
   }
-  if (!decision) return html`<p>No decision recorded at or before this point.</p>`;
   const { decision_id, revision, reasons = [], calculation, desired_action, dispatch, provisional_action,
     confirmed_action, target_setpoint_w, unconstrained_w, demand, previous_latches, latches, ...inputs } = decision.data;
-  const settings = revisions.get(revision);
+  const settings = page.rows.find(row => row.kind === 'settings' && row.data.revision === revision)?.data
+    ?? page.revisions?.[revision];
   return html`
-    <div class="section-header">Last decision <span>#${decision.sequence}</span></div>
+    <div class="section-header">${command ? 'Linked decision' : 'Last decision'} <span>#${decision.sequence}</span></div>
     <div>${timestamp(decision.timestamp)} · Local UTC${decision.local_offset}</div>
     ${fields({ desired_action, dispatch: dispatch ?? 'None', target_setpoint_w })}
     ${reasons.map(reason => html`<div>${REASONS[reason] ?? fieldName(reason)}</div>`)}

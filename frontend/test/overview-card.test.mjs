@@ -2068,6 +2068,30 @@ test('Recording timeline separates requested, effective, observed and measured p
   assert.doesNotMatch(read(), /private-id|Recording error/);
 });
 
+test('GX commands retain their decision across later dispatches and page boundaries', async t => {
+  const command = (sequence, decision_id) => ({ ...baseline, sequence, kind: 'command', data: {
+    role: 'ram', transition: 'sent', decision_id,
+    measured: { grid_power: baseline.data.grid_power, battery_power: baseline.data.grid_power },
+  } });
+  const decision = (sequence, decision_id, target_setpoint_w) => ({
+    ...baseline, sequence, kind: 'decision', data: { decision_id, target_setpoint_w, revision: 'r1' },
+  });
+  const page = {
+    rows: [command(10, 'next'), decision(11, 'next', 500), command(12, 'first'), command(13, 'lost')],
+    linked_decisions: { first: decision(1, 'first', 3000) },
+    revisions: { r1: { values: { min_soc: 25 } } },
+    preceding_decision: decision(9, 'prior', -1000),
+  };
+  const { read, control } = await diagnostics(t, message => message.type === recordingType ? catalog : page);
+  await control('Inspect')();
+  assert.match(read(), /Linked decision #11.*Target Setpoint 500 W/);
+  await control('Recorded row', '@change')({ target: { value: '2' } });
+  assert.match(read(), /Linked decision #1 .*Target Setpoint 3000 W.*Min SOC 25%/);
+  await control('Recorded row', '@change')({ target: { value: '3' } });
+  assert.match(read(), /Linked decision unavailable/);
+  assert.doesNotMatch(read(), /Target Setpoint/);
+});
+
 test('GX timeline distinguishes inactive RAM, actual zero, zero export and unlimited feed-in', async t => {
   const measured = { grid_power: baseline.data.grid_power, battery_power: baseline.data.grid_power };
   const rows = [

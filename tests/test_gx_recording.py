@@ -12,7 +12,7 @@ from .test_gx_flow import controller_hass as controller_hass, gx as gx
 from .test_gx_replay import HOLD, start, switch, writes as writes
 from .test_gx_stop_rehearsal import PERMANENT, wait_for_status
 from .test_measurements import saved_rows
-from .test_recording import action
+from .test_recording import action, websocket
 
 
 pytestmark = pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
@@ -30,7 +30,7 @@ async def test_fast_writes_confirm_between_samples(controller_hass, gx, writes):
     hass = controller_hass
     await start(hass, gx)
     await switch(hass, "disable_discharge", True)
-    await action(hass, "start_recording", profile="long_term")
+    started = await action(hass, "start_recording", profile="long_term")
     await set_mode(hass, "force_charge")
     await wait_for_status(hass, lambda s: s["observed"]["ram"] == 3000 and s["observed"]["hold"] == 0)
     rows = await saved_rows(hass)
@@ -54,6 +54,13 @@ async def test_fast_writes_confirm_between_samples(controller_hass, gx, writes):
         assert confirmed["measured"]["grid_power"]["value"] == 300
         assert 0 < confirmed["delay_seconds"] < 2
         assert datetime.fromisoformat(confirmed["observed"]["received_at"]) > datetime.fromisoformat(sent["sent_at"])
+        for event in (sent, confirmed):
+            page = (await websocket(
+                hass, "recording_details", session_id=started["session_id"],
+                offset=next(row["sequence"] for row in rows if row["data"] is event), limit=1,
+            ))["result"]
+            assert page["linked_decisions"][event["decision_id"]]["data"] == decision
+            assert page["revisions"][decision["revision"]]["values"] == settings[decision["revision"]]
     assert commands(rows, "ram", "sent")[0]["device"]["maximum"] == 32767
     assert commands(rows, "ram", "blocked")[0]["reason"] == "Waiting for permanent Idle"
     for private in (gx.password, "aabbccddeeff", "hub4/", "settings/", "stop_id"):

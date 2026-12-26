@@ -123,9 +123,9 @@ const e=globalThis,t=e.ShadowRoot&&(void 0===e.ShadyCSS||e.ShadyCSS.nativeShadow
         </select>
       </label>
       <p>${Se(s.timestamp)} · Local UTC${s.local_offset}</p>
-      ${function(e,t){let i=e.preceding_decision;const r=new Map(Object.entries(e.revisions??{}));for(const a of e.rows.slice(0,t+1))"decision"===a.kind&&(i=a),"settings"===a.kind&&r.set(a.data.revision,a.data);if(!i)return q`<p>No decision recorded at or before this point.</p>`;const{decision_id:a,revision:s,reasons:n=[],calculation:o,desired_action:l,dispatch:c,provisional_action:d,confirmed_action:h,target_setpoint_w:p,unconstrained_w:u,demand:g,previous_latches:m,latches:v,...f}=i.data,_=r.get(s);return q`
-    <div class="section-header">Last decision <span>#${i.sequence}</span></div>
-    <div>${Se(i.timestamp)} · Local UTC${i.local_offset}</div>
+      ${function(e,t){const i="command"===e.rows[t].kind;let r;if(i){const i=e.rows[t].data.decision_id;if(!i)return V;if(r=e.rows.find(e=>"decision"===e.kind&&e.data.decision_id===i)??e.linked_decisions?.[i],!r)return q`<p>Linked decision unavailable for this command.</p>`}else if(r=e.rows.slice(0,t+1).findLast(e=>"decision"===e.kind)??e.preceding_decision,!r)return q`<p>No decision recorded at or before this point.</p>`;const{decision_id:a,revision:s,reasons:n=[],calculation:o,desired_action:l,dispatch:c,provisional_action:d,confirmed_action:h,target_setpoint_w:p,unconstrained_w:u,demand:g,previous_latches:m,latches:v,...f}=r.data,_=e.rows.find(e=>"settings"===e.kind&&e.data.revision===s)?.data??e.revisions?.[s];return q`
+    <div class="section-header">${i?"Linked decision":"Last decision"} <span>#${r.sequence}</span></div>
+    <div>${Se(r.timestamp)} · Local UTC${r.local_offset}</div>
     ${He({desired_action:l,dispatch:c??"None",target_setpoint_w:p})}
     ${n.map(e=>q`<div>${Te[e]??Ee(e)}</div>`)}
     <details><summary>Demand and SOC protection</summary>
