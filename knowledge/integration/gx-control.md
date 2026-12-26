@@ -11,7 +11,7 @@ A [synchronized session](gx-transport.md) supplies evidence. The controller also
 | Role | Write contract |
 | --- | --- |
 | `permanent` | `_ensure_idle` corrects a fresh difference from bounded Idle at most once per minute. Active RAM waits for a verified match. |
-| `ram` | `_active` saves the obligation before the active write. A missing RAM target requests Idle. Unchanged active targets refresh every five seconds. Deadband cannot preserve a target outside current limits. |
+| `ram` | `_active` saves the obligation before the active write. A missing RAM target requests Idle. Unchanged active targets refresh every five seconds. [Paired charging](../domain/grid-setpoints.md#trace-asynchronous-charge-reports) can repeat a confirmed value during a small meter adjustment. The repeated command still needs its own readback. Deadband cannot preserve a target outside current limits. |
 | `feed_in` | `_setting` changes a verified difference. Unverified limits withhold export. Only −1 permits unlimited export. |
 | `dc_pv` | Enabling waits for a verified feed-in limit. Disabling can proceed without that limit. |
 | `hold` | `_discharge` can acquire an inactive or unlimited override after saving the obligation. It refreshes zero while held and requests −1 to release. An existing unowned zero does not authorize takeover. |

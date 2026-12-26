@@ -11,7 +11,7 @@ Read this before changing any path that can select a mode, alter a schedule, cal
 ## Preserve limits at the writer
 
 - [Grid setpoints](../domain/grid-setpoints.md) are net watts. Positive requests import and negative requests export. Preserve operator settings when device capability temporarily falls. Apply active limits, the confirmed export restriction and the device step to the effective target. Grid bounds must admit zero. Even negative Idle needs a safe export limit.
-- Keep permanent Idle as the fallback. Routine targets use temporary RAM. A deadband must yield to protection, tighter limits and the periodic refresh. Actual site import can still exceed the requested ceiling. [Measured import limiting](../../docs/reference/grid-setpoints.md#measured-grid-import-limit) depends on fresh meter evidence.
+- Keep permanent Idle as the fallback. Routine targets use temporary RAM. A deadband must yield to protection and tighter limits. Keep the periodic RAM write due even when [paired charging](../domain/grid-setpoints.md#trace-asynchronous-charge-reports) repeats a confirmed value while feedback settles. Actual site import can still exceed the requested ceiling. [Measured import limiting](../../docs/reference/grid-setpoints.md#measured-grid-import-limit) depends on fresh meter evidence.
 - Keep [GX control](../integration/gx-control.md) as the sole writer. Verify current session, selected service instances, ESS guards and ownership before writing, including after any wait. A matching readback cannot identify the writer or establish battery power.
 
 ## Preserve obligations across interruption

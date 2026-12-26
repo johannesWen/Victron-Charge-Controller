@@ -576,6 +576,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._battery_action: str | None = None
         self._battery_baseline: float | None = None
         self._battery_baseline_changed_at: datetime | None = None
+        self._small_charge_step = False
         self._battery_last_report: datetime | None = None
         self._grid_last_report: datetime | None = None
         self._battery_next_sample: datetime | None = None
@@ -862,8 +863,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
 
     def _batch_phase(self, path: str) -> None:
         """Bound the wait for unchanged phases from the first report of a burst."""
-        watts = self.grid_power
-        if watts is None or (self.grid_import_limit_enabled and watts >= self.max_grid_setpoint):
+        if self.grid_power is None:
             self._end_phase_batch()
             return
         self._phase_updates.add(path)
@@ -880,13 +880,13 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def _control_grid_report(self) -> PowerReport | None:
         """Keep partial phase sums out of both the load model and feedback pair."""
         report = self._power_report("grid_power")
-        if self._phase_updates:
+        if self._phase_updates and self.grid_import_limit_enabled and report:
             previous = self._site_grid_report
-            if self.grid_import_limit_enabled and report and report.watts < self.max_grid_setpoint:
-                if self.grid_import_limit_status == "grid_meter_unavailable":
-                    return None
-                if previous and timedelta() <= dt_util.utcnow() - previous.reported <= MAX_POWER_REPORT_AGE:
-                    return previous
+            if self.grid_import_limit_status == "grid_meter_unavailable":
+                return None
+            if previous and timedelta() <= dt_util.utcnow() - previous.reported <= MAX_POWER_REPORT_AGE:
+                return previous
+            return None
         return report
 
     def _set_paired_load(self, load: PowerReport | None) -> None:
@@ -1124,6 +1124,19 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self.estimated_charge_w = 0.0
             self.grid_import_limit_status = "grid_meter_unavailable"
             return
+        ceiling = self.max_grid_setpoint
+        partial = self.grid_power if self._phase_updates else None
+        if partial is not None:
+            # A mixed sum can justify an immediate pause, never its release.
+            # Check the rise with battery power held steady.
+            site = self._site_load
+            if self._grid_charge_paused or (partial >= ceiling and (
+                site is None or site.watts.low + partial - report.watts >= ceiling
+            )):
+                self._set_paired_load(None)
+                self.estimated_charge_w = 0.0
+                self.grid_import_limit_status = "import_limit_reached"
+                return
         load = self._paired_load
         if (pair := self._current_grid_pair) and self._battery_last_report is not None:
             grid_w, battery_w = pair
@@ -1136,7 +1149,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         ):
             load = None
         self._set_paired_load(load)
-        ceiling = self.max_grid_setpoint
         was_paused = self._grid_charge_paused or self._grid_headroom_pause_at is not None
         site = self._site_load
         if site is None:
@@ -1215,6 +1227,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._battery_action = None
         self._battery_baseline = None
         self._battery_baseline_changed_at = None
+        self._small_charge_step = False
         self._battery_last_report = None
         self._grid_last_report = None
         self._battery_next_sample = None
@@ -1264,7 +1277,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             if earliest != latest and (
                 earliest <= changed_at <= latest or earliest < settled_at <= latest
             ):
-                self._fall_back_battery_feedback()
+                # Discard the split pair. With a recent load estimate the
+                # meter already owns the target, so no forced rewrite is due.
+                self._fall_back_battery_feedback(force_clear=self._paired_load is None)
                 return
         if (
             self._ram_write_uncertain
@@ -1290,13 +1305,13 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._battery_next_sample = now + timedelta(seconds=RAM_REFRESH_SECONDS)
         self._battery_feedback_status = "active"
 
-    def _fall_back_battery_feedback(self) -> None:
+    def _fall_back_battery_feedback(self, *, force_clear: bool = True) -> None:
         if self._battery_feedback_status == "fallback":
             return
         if self.feedback_source == "grid_and_battery":
             # Keep the last write's settling deadline and the consumed timestamps.
             # A staggered report can complete a pair while open-loop power is unchanged.
-            self._battery_clear_pending |= self._battery_feedback is not None
+            self._battery_clear_pending |= force_clear and self._battery_feedback is not None
 
             self._battery_feedback = None
         else:
@@ -3052,6 +3067,21 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             )
             self.async_update_listeners()
 
+    def _waiting_for_charge_pair(self) -> bool:
+        """Give a small meter adjustment a chance to settle even before the first pair."""
+        if self._paired_load is not None:
+            return True
+        changed = self._battery_baseline_changed_at
+        if not self._small_charge_step or changed is None:
+            return False
+        battery = self._power_report("battery_power")
+        grid = self._site_grid_report
+        if battery is None or grid is None or grid.watts >= self.max_grid_setpoint:
+            return False
+        # Before the first pair, wait only while both meters are reporting.
+        oldest = min(battery.reported, grid.reported)
+        return oldest > changed and timedelta() <= dt_util.utcnow() - oldest <= timedelta(seconds=RAM_REFRESH_SECONDS)
+
     def _dispatch(self):
         calculation = {}
         price, reduced, action, setpoint = self._step_decide(calculation=calculation)
@@ -3085,15 +3115,14 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         )
         # Refresh the confirmed target while a settled pair is due. Sending
         # meter noise at every refresh would restart the five-second wait.
-        command = self._control.commands.latest.get("ram")
+        confirmed = self._control.confirmed_ram_target
         if (
             not force and action == ACTION_CHARGE and self.grid_import_limit_enabled
-            and self._paired_load is not None
-            and command and command.state == "confirmed"
-            and 0 < command.value <= self.max_grid_setpoint and setpoint > 0
-            and abs(command.value - setpoint) <= self.setpoint_deadband
+            and self._waiting_for_charge_pair()
+            and confirmed is not None and 0 < confirmed <= self.max_grid_setpoint and setpoint > 0
+            and abs(confirmed - setpoint) <= self.setpoint_deadband
         ):
-            ram = command.value
+            ram = confirmed
         targets = Targets(
             ram=ram, feed_in=feed, dc_pv=dc_pv, hold=hold,
             deadband=0 if force else self.setpoint_deadband,
@@ -3139,6 +3168,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         )
         if self.battery_power_control_enabled and self._battery_action == action:
             if target != self._battery_baseline:
+                self._small_charge_step = (
+                    action == ACTION_CHARGE and self.grid_import_limit_enabled
+                    and self._battery_baseline is not None
+                    and abs(target - self._battery_baseline) <= self.setpoint_deadband
+                )
                 self._battery_baseline_changed_at = now
             self._battery_baseline = target
         self._battery_clear_pending = self._grid_consumer_clear_pending = False

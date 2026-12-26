@@ -422,6 +422,14 @@ class Control:
             self._suppress("permanent", self._idle, idle, "Permanent write cooldown")
         return None
 
+    @property
+    def confirmed_ram_target(self) -> int | None:
+        """A verified value stays established during its unchanged refresh."""
+        command = self.commands.latest.get("ram")
+        if command and not command.failed and self._ram_confirmed and command.value == self._issued_ram:
+            return self._issued_ram
+        return None
+
     def _check_verification(self) -> None:
         ram = self.commands.latest.get("ram")
         if not ram:
