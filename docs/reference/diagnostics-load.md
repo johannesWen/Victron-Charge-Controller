@@ -40,7 +40,10 @@ gaps, 68 settings records, 713 decisions and 210 command records. The sample
 and loss counts agreed with HA status. Through these two operations, process
 peak memory reached 336.54 MB and heartbeat delay was 1.80 ms at the 95th
 percentile, with a 15.09 ms maximum. Allow time for large investigations,
-especially on slower hosts.
+especially on slower hosts. Start with a short range around the incident and
+include enough preceding context to explain the last decision. A range limits
+the evidence shared, but the server may still scan the full recording. Wait for
+one export to finish before starting another.
 
 ## Choosing limits
 
@@ -102,13 +105,15 @@ Use Linux with the Python 3.14 dependencies in `requirements-dev.txt`,
 `mosquitto`, `mosquitto_passwd` and `openssl` on PATH. The test starts its own
 loopback broker. Use separate processes so each peak resident memory reading
 starts fresh. Run from the repository root with the test environment active.
+Use a private, disk-backed temporary directory. Adjust the example path if
+your home directory has limited space.
 
 ```bash
 set -eu
-export TMPDIR="$HOME/.cache/orca-tests/tmp"
-mkdir -p -m 700 "$TMPDIR" "$HOME/.cache/orca-tests/Victron-Charge-Controller"
-run=$(mktemp -d "$HOME/.cache/orca-tests/Victron-Charge-Controller/day.XXXXXX")
-trap 'rm -rf "$run"' EXIT
+export TMPDIR="$HOME/.cache/victron-load"
+mkdir -p -m 700 "$TMPDIR"
+run=$(mktemp -d "$TMPDIR/day.XXXXXX")
+trap 'rm -r "$run"' EXIT
 for mode in disabled recording
 do
   python -m pytest -qs --basetemp="$run/$mode" tests/diagnostics_load.py -k "$mode"
