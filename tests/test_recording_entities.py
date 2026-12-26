@@ -16,8 +16,8 @@ from homeassistant.setup import async_setup_component
 from custom_components.victron_charge_control.const import DOMAIN
 from dev.gx.tests.test_protocol import eventually, traffic
 
-from .test_gx_actions import MODE, OPTIMIZED, bound_entry, notifications as notifications, set_mode
-from .test_gx_flow import controller_hass as controller_hass, gx as gx
+from .test_gx_actions import OPTIMIZED, bound_entry, configured_entry, notifications as notifications, set_mode
+from .test_gx_flow import connect_gx, controller_hass as controller_hass, finish_review, gx as gx
 from .test_gx_stop_rehearsal import wait_for_status
 from .test_recording import action, websocket
 from .test_recording_storage import manage
@@ -35,16 +35,47 @@ DROPS = SENSOR + "dropped_samples"
 ENTITIES = (ACTIVE, RING, ERROR, REMAINING, COUNT, STORAGE, LAST, DROPS)
 
 
-async def test_recording_entities_are_opt_in_on_upgrade(controller_hass, gx):
+@pytest.mark.parametrize("installation", ["fresh", "upgrade"])
+async def test_recording_and_entities_are_opt_in(controller_hass, gx, installation):
     hass = controller_hass
     registry = er.async_get(hass)
-    async with bound_entry(hass, gx):
-        for entity in ENTITIES:
-            row = registry.async_get(entity)
-            assert row.disabled_by == er.RegistryEntryDisabler.INTEGRATION
-            assert row.entity_category == "diagnostic"
-            assert row.device_id == registry.async_get(MODE).device_id
-            assert hass.states.get(entity) is None
+    if installation == "fresh":
+        hass.states.async_set("sensor.epex_spot", "5", {"unit_of_measurement": "ct/kWh"})
+        flow = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+        await connect_gx(hass, gx, flow["flow_id"])
+        entry = (await finish_review(hass, flow["flow_id"]))["result"]
+    else:
+        entry = configured_entry(hass, gx)
+        await hass.config_entries.async_add(entry)
+
+    idle = await action(hass, "recording_status")
+    assert not idle["active"] and not idle["ring_enabled"] and not idle["automatic_enabled"]
+    assert idle["storage_bytes"] == idle["recording_count"] == 0
+
+    def registered(domain, key):
+        entity_id = registry.async_get_entity_id(domain, DOMAIN, f"{entry.entry_id}_{key}")
+        assert entity_id is not None, key
+        row = registry.async_get(entity_id)
+        assert row.config_entry_id == entry.entry_id
+        return row
+
+    mode = registered("select", "control_mode")
+    assert mode.device_id is not None
+    for domain, key in (
+        ("binary_sensor", "recording_active"),
+        ("binary_sensor", "ring_buffer_active"),
+        ("binary_sensor", "recording_error"),
+        ("sensor", "recording_remaining"),
+        ("sensor", "recordings_count"),
+        ("sensor", "recording_storage_used"),
+        ("sensor", "last_recording"),
+        ("sensor", "dropped_samples"),
+    ):
+        row = registered(domain, key)
+        assert row.disabled_by == er.RegistryEntryDisabler.INTEGRATION
+        assert row.entity_category == "diagnostic"
+        assert row.device_id == mode.device_id
+        assert hass.states.get(row.entity_id) is None
 
 
 async def enable_entities(hass, entry):
