@@ -9,6 +9,8 @@ import * as forecast from '../src/solar-forecast.mjs';
 // Capture real Lit bindings so tests can invoke the rendered control handlers.
 const gxEvidenceSource = readFileSync(new URL('../src/gx-evidence.mjs', import.meta.url), 'utf8')
   .replace(/^import .*;\r?\n/gm, '').replaceAll('export function', 'function').replaceAll('export const', 'const');
+const exportSource = readFileSync(new URL('../src/recording-export.mjs', import.meta.url), 'utf8')
+  .replace(/^import .*;\r?\n/gm, '').replace('export class', 'class');
 const diagnosticsSource = readFileSync(new URL('../src/diagnostics.mjs', import.meta.url), 'utf8')
   .replace(/^import .*;\r?\n/gm, '').replace('export class', 'class');
 const source = readFileSync(new URL('../src/victron-charge-controller-card.js', import.meta.url), 'utf8')
@@ -35,6 +37,7 @@ function setup({ mode = 'auto', charge = 'on', discharge = 'off', prefix = 'gara
     window: { removeEventListener() {} }, setTimeout, clearTimeout,
   });
   vm.runInContext(gxEvidenceSource, context);
+  vm.runInContext(exportSource, context);
   vm.runInContext(diagnosticsSource, context);
   vm.runInContext(source, context);
   const card = new context.Card();
@@ -1818,7 +1821,7 @@ const idle = () => ({
 });
 
 async function diagnostics(t, reply, admin = true) {
-  const { card, templates } = setup({ mode: null });
+  const { card, templates, browser } = setup({ mode: null });
   const connection = new EventTarget();
   const messages = [];
   card.setConfig({ view: 'diagnostics' });
@@ -1840,7 +1843,7 @@ async function diagnostics(t, reply, admin = true) {
     assert.ok(template, label);
     return binding(template, event);
   }
-  return { card, read, control, messages, connection };
+  return { card, read, control, messages, connection, browser };
 }
 
 test('Diagnostics only requests recording data for an administrator in this view', async t => {
@@ -2277,4 +2280,93 @@ test('An incomplete numeric lookback does not save all buffered history', async 
   assert.match(read(), /Choose 1 to 60/);
   await control('Save Recent History')();
   assert.ok(!messages.some(m => m.action === 'save'));
+});
+
+test('Recording export previews a filtered range before authenticated copy and local download', async t => {
+  const { card, control, read, browser } = await diagnostics(t, () => catalog);
+  const copied = [], requests = [], downloads = [], revoked = [];
+  browser.navigator = { clipboard: { async writeText(text) { copied.push(text); } } };
+  browser.document = { createElement: tag => {
+    assert.equal(tag, 'a');
+    return { click() { downloads.push([this.href, this.download]); } };
+  } };
+  browser.URL = { createObjectURL: blob => 'blob:' + blob.size, revokeObjectURL: url => revoked.push(url) };
+  card.hass = { ...card.hass, fetchWithAuth: async (url, options) => {
+    assert.equal(url, '/api/victron_charge_control/export');
+    assert.equal(options.method, 'POST');
+    const request = JSON.parse(options.body);
+    requests.push(request);
+    if (request.action === 'report') return Response.json({ report: 'Filtered Markdown' });
+    if (request.action === 'download') return new Response('zip');
+    return Response.json({
+      start: completed.started_at, end: '2026-10-25T01:03:00.000000+00:00', context_truncated: true,
+      coverage: { samples: 9, expected_samples: 10, dropped_samples: 1, dropped_events: 0 },
+      missing_context: ['preceding decision'],
+    });
+  } };
+  await control('Export recording')();
+  assert.match(read(), /consumption.*exact times.*prices/i);
+  assert.doesNotMatch(read(), /Download ZIP|Copy report/);
+  const start = '2026-10-25T02:02:30+01:00';
+  await control('Start time', '@input')({ target: { value: start } });
+  await control('Preceding seconds', '@input')({ target: { value: '60' } });
+  await control('Preview export')();
+  assert.deepEqual(requests[0], {
+    session_id: completed.session_id, action: 'preview', variant: 'support', include_notes: false,
+    start, context_seconds: 60,
+  });
+  assert.match(read(), /01:03:00.*9 \/ 10.*preceding decision/);
+  await control('Copy report')();
+  assert.deepEqual(copied, ['Filtered Markdown']);
+  assert.deepEqual(requests[1], { ...requests[0], action: 'report' });
+  await control('Include note text', '@change')({ target: { checked: true } });
+  assert.doesNotMatch(read(), /Download ZIP/);
+  await control('Preview export')();
+  await control('Download ZIP')();
+  assert.deepEqual(requests.at(-1), { ...requests[0], action: 'download', include_notes: true });
+  assert.deepEqual(downloads, [['blob:3', 'victron-support.zip']]);
+  assert.deepEqual(revoked, ['blob:3']);
+  await control('Preview export')();
+  assert.equal(requests.at(-1).include_notes, false);
+});
+
+test('Recording export limits unsupported downloads to unfiltered Personal originals', async t => {
+  const { card, control, read, browser } = await diagnostics(t, () => catalog);
+  const requests = [], downloads = [];
+  browser.document = { createElement: () => ({ click() { downloads.push(this.download); } }) };
+  browser.URL = { createObjectURL: () => 'blob:local', revokeObjectURL() {} };
+  card.hass = { ...card.hass, fetchWithAuth: async (_, { body }) => {
+    requests.push(JSON.parse(body));
+    return requests.length === 1 ? new Response('private failure', { status: 409 }) : new Response('zip');
+  } };
+  await control('Export recording')();
+  await control('Preview export')();
+  assert.match(read(), /Unsupported recording format.*unfiltered Personal/);
+  assert.doesNotMatch(read(), /Support\b|private failure|Copy report|Download ZIP/);
+  await control('Download Personal original')();
+  assert.deepEqual(requests[1], { session_id: completed.session_id, action: 'original' });
+  assert.deepEqual(downloads, ['victron-personal-original.zip']);
+});
+
+test('Personal downloads ignore a late response after leaving the card', async t => {
+  const { card, control, read, browser } = await diagnostics(t, () => catalog);
+  const downloads = [];
+  let finish;
+  browser.document = { createElement: () => ({ click() { downloads.push(this.download); } }) };
+  browser.URL = { createObjectURL: () => 'blob:local', revokeObjectURL() {} };
+  card.hass = { ...card.hass, fetchWithAuth: async (_, { body }) => {
+    const { action, variant } = JSON.parse(body);
+    assert.equal(variant, 'personal');
+    if (action === 'download') return new Promise(resolve => { finish = resolve; });
+    return Response.json({ coverage: completed, missing_context: [] });
+  } };
+  await control('Export recording')();
+  await control('Export variant', '@change')({ target: { value: 'personal' } });
+  await control('Preview export')();
+  const pending = control('Download ZIP')();
+  card.disconnectedCallback();
+  finish(new Response('private zip'));
+  await pending;
+  assert.deepEqual(downloads, []);
+  assert.doesNotMatch(read(), /Download ZIP/);
 });

@@ -47,12 +47,21 @@ def _build() -> dict:
     }
 
 
+def gx_identity(runtime) -> dict:
+    """Only share recognized models and the numeric firmware prefix."""
+    identity = runtime.identity if runtime else None
+    return filtered_identity(identity.model, identity.firmware) if identity else filtered_identity(None, None)
+
+
+def filtered_identity(model, firmware):
+    number = re.match(r"v?\d{1,3}\.\d{2}(?:\.\d{1,3})?(?:~\d{1,3})?", firmware or "")
+    return {"model": model if model in _MODELS else "Unknown", "firmware": number[0] if number else None}
+
+
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigEntry) -> dict:
     """Return sanitized GX observations without opening a connection or reading HA secrets."""
     report = await hass.async_add_executor_job(_build)
     runtime = entry.runtime_data if entry.state is ConfigEntryState.LOADED else None
-    identity = runtime.identity if runtime else None
-    firmware = re.match(r"v?\d{1,3}\.\d{2}(?:\.\d{1,3})?(?:~\d{1,3})?", identity.firmware) if identity else None
     # HA can retain an arbitrary exception string in entry.reason.
     setup_error = {
         AUTH_FAILURE: "authentication_or_trust",
@@ -61,8 +70,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigE
     }.get(entry.reason, entry.state.value)
     return {
         **report,
-        "model": identity.model if identity and identity.model in _MODELS else "Unknown",
-        "firmware": firmware[0] if firmware else None,
+        **gx_identity(runtime),
         "status": gx_status(runtime) if runtime else await offline_status(hass, entry),
         "counters": runtime.counters if runtime else {},
         "last_error": runtime.last_error if runtime else setup_error,

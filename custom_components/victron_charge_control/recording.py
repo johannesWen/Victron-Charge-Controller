@@ -19,17 +19,18 @@ import orjson
 import voluptuous as vol
 
 from homeassistant.components import persistent_notification
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, __version__
 from homeassistant.core import ServiceCall, SupportsResponse
 from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
+from .diagnostics import _build, gx_identity
 from .measurements import Measurements
 from .recent_history import Ring, frame, preceding, remember
 from .recorded_decisions import DecisionRecorder
-from .recording_store import INTERVALS, OPTIONS, RETENTION, ProtectedLimitError, RecordingStore, whole_number
+from .recording_store import INTERVALS, OPTIONS, RETENTION, ProtectedLimitError, RecordingStore, supported, whole_number
 
 if TYPE_CHECKING:
     from .coordinator import VictronChargeControlCoordinator
@@ -95,6 +96,7 @@ class Recorder:
             f".{DOMAIN}", f"{sha256(entry.entry_id.encode()).hexdigest()[:16]}.sqlite"
         )))
         self.lock = asyncio.Lock()
+        self.build = None
         self.loaded = False
         self.closed = False
         self.expiry = None
@@ -156,6 +158,14 @@ class Recorder:
         )
         raise RecordingError(self.error_code)
 
+    async def _prepare_capture(self):
+        if self.build is None:
+            self.build = await self.hass.async_add_executor_job(_build)
+        self.environment = {
+            **self.build, **gx_identity(self.coordinator.config_entry.runtime_data),
+            "home_assistant": __version__, "time_zone": self.zone.key,
+        }
+
     async def async_load(self) -> None:
         stored, interrupted = await self._io(self.store.load)
         self.settings.update(stored)
@@ -165,6 +175,8 @@ class Recorder:
             with suppress(RecordingError):
                 await self._io(self.store.cleanup)
         self._schedule_cleanup()
+        if self.settings["ring_enabled"] or interrupted:
+            await self._prepare_capture()
         if self.settings["ring_enabled"] and not self.closed:
             self._enable_ring()
         if interrupted and not self.closed:
@@ -208,7 +220,7 @@ class Recorder:
                         raise
             if operation in {"details", "protect", "unprotect", "delete"}:
                 summary = next((s for s in self.recordings if s["session_id"] == options["session_id"]), None)
-                if not summary:
+                if not summary or operation == "details" and not supported(summary):
                     raise RecordingError("recording_not_found")
                 if operation != "details":
                     if operation == "delete" and options.get("confirm") is not True:
@@ -224,12 +236,15 @@ class Recorder:
                 summary, rows = self.ring.snapshot(
                     self.hass.loop.time(), dt_util.utcnow(), options.get("lookback_minutes", self.settings["ring_minutes"])
                 )
+                summary.update(recording_format=1, environment=self.environment)
                 await self._io(self.store.append, summary, rows)
-                return self._status(True) if card else summary
+                return self._status(True) if card else {k: v for k, v in summary.items() if k != "environment"}
             if "comment" in options or "lookback_minutes" in options:
                 raise RecordingError("recording_invalid_settings")
             if operation == "start" and self.current:
                 raise RecordingError("recording_already_running")
+            if operation == "start" or options.get("ring_enabled"):
+                await self._prepare_capture()
             if card and options:
                 if operation not in {"configure", "start"}:
                     raise RecordingError("recording_invalid_settings")
@@ -280,8 +295,10 @@ class Recorder:
             "last_error": ERROR_MESSAGES.get(self.error_code),
             "last_error_code": self.error_code,
         }
+        status.pop("environment", None)
         if card:
-            return {"settings": self.settings, "status": status, "recordings": self.recordings}
+            catalog = [{k: v for k, v in row.items() if k != "environment"} for row in self.recordings]
+            return {"settings": self.settings, "status": status, "recordings": catalog}
         return status
 
     async def _start(self, settings: dict, resume: dict | None = None) -> None:
@@ -292,7 +309,7 @@ class Recorder:
         self.error_code = None
         self.current = resume.copy() if resume else {
             "profile": settings["profile"], "duration_minutes": settings["duration_minutes"],
-            "session_id": uuid4().hex,
+            "session_id": uuid4().hex, "recording_format": 1, "environment": self.environment,
             "started_at": now.isoformat(timespec="microseconds"),
             "deadline": (now + timedelta(seconds=self.duration)).isoformat(timespec="microseconds"),
             "reason": None, "duration_seconds": 0, "size_bytes": 0, "total_rows": 0,
