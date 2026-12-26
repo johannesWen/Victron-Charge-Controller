@@ -248,11 +248,35 @@
   },
   "entity": {
     "binary_sensor": {
+      "recording_active": {
+        "name": "Recording Active"
+      },
+      "ring_buffer_active": {
+        "name": "Ring Buffer Active"
+      },
+      "recording_error": {
+        "name": "Recording Error"
+      },
       "gx_connection": {
         "name": "GX connection"
       }
     },
     "sensor": {
+      "recording_remaining": {
+        "name": "Recording Remaining"
+      },
+      "recordings_count": {
+        "name": "Recordings Count"
+      },
+      "recording_storage_used": {
+        "name": "Recording Storage Used"
+      },
+      "last_recording": {
+        "name": "Last Recording"
+      },
+      "dropped_samples": {
+        "name": "Dropped Samples"
+      },
       "battery_soc": {
         "name": "Battery SOC"
       },
