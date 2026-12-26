@@ -330,3 +330,25 @@ resume_gx_mode:
       default: false
       selector:
         boolean:
+
+start_recording:
+  fields:
+    duration_minutes:
+      selector:
+        number:
+          min: 15
+          max: 1440
+          step: 1
+          mode: box
+          unit_of_measurement: min
+    profile:
+      selector:
+        select:
+          options:
+            - "high_detail"
+            - "standard"
+            - "long_term"
+
+stop_recording: {}
+
+recording_status: {}

@@ -1,4 +1,4 @@
-"""Read-only WebSocket access to the local forecast and GX control status."""
+"""Dashboard WebSocket commands for forecasts, GX status and diagnostic recordings."""
 
 from __future__ import annotations
 
@@ -6,16 +6,22 @@ from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import voluptuous as vol
+
 from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .victron.status import gx_status
 from .forecast import ForecastSnapshot
+from .recording import OPTIONS
 from .services import _get_coordinator
 
+RECORDING_COMMAND = f"{DOMAIN}/recording"
+DETAILS_COMMAND = f"{DOMAIN}/recording_details"
 COMMAND = "victron_charge_control/solar_forecast"
 GX_COMMAND = f"{DOMAIN}/gx_control_status"
 
@@ -23,6 +29,23 @@ GX_COMMAND = f"{DOMAIN}/gx_control_status"
 @callback
 def async_register_commands(hass: HomeAssistant) -> None:
     """Register once by command name, including after config-entry reloads."""
+    websocket_api.async_register_command(
+        hass, RECORDING_COMMAND, websocket_recording,
+        websocket_api.BASE_COMMAND_MESSAGE_SCHEMA.extend({
+            "type": RECORDING_COMMAND,
+            vol.Optional("action"): vol.In(["status", "configure", "start", "stop"]),
+            **OPTIONS,
+        }),
+    )
+    websocket_api.async_register_command(
+        hass, DETAILS_COMMAND, websocket_recording,
+        websocket_api.BASE_COMMAND_MESSAGE_SCHEMA.extend({
+            "type": DETAILS_COMMAND,
+            vol.Required("session_id"): vol.Match(r"^[0-9a-f]{32}$"),
+            vol.Optional("offset", default=0): vol.All(int, vol.Range(min=0, max=2**31 - 1)),
+            vol.Optional("limit", default=100): vol.All(int, vol.Range(min=1, max=100)),
+        }),
+    )
     websocket_api.async_register_command(
         hass, COMMAND, websocket_solar_forecast,
         websocket_api.BASE_COMMAND_MESSAGE_SCHEMA.extend({"type": COMMAND}),
@@ -99,3 +122,26 @@ def websocket_solar_forecast(
             if interval.start < bounds[-1] and interval.end > bounds[0]
         ] if snapshot.usable else [],
     })
+
+
+@websocket_api.async_response
+async def websocket_recording(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Use the same entry-owned recording as the Home Assistant actions."""
+    user = connection.user
+    if not user or not user.is_active or not user.is_admin:
+        connection.send_error(msg["id"], websocket_api.ERR_UNAUTHORIZED, "Active administrator required")
+        return
+    coordinator = _get_coordinator(hass)
+    if not coordinator or not (recorder := getattr(coordinator, "recorder", None)):
+        connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, "Controller is not loaded")
+        return
+    fields = {k: v for k, v in msg.items() if k not in ("type", "id", "action")}
+    action = "details" if msg["type"] == DETAILS_COMMAND else msg.get("action", "status")
+    try:
+        result = await recorder.execute(action, fields, card=True)
+    except ServiceValidationError as err:
+        connection.send_error(msg["id"], "recording_error", str(err))
+    else:
+        connection.send_result(msg["id"], result)
