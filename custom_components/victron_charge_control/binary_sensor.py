@@ -1,4 +1,4 @@
-"""Connection health for the native GX controller."""
+"""Connection health and recording diagnostics for the native GX controller."""
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
 from homeassistant.config_entries import ConfigEntry
@@ -10,13 +10,32 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import VictronChargeControlCoordinator
+from .recording_entity import RecordingEntity
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Expose the connection on the existing controller device."""
-    async_add_entities([GXConnection(hass.data[DOMAIN][entry.entry_id], entry)])
+    """Expose diagnostics on the existing controller device."""
+    async_add_entities([
+        GXConnection(hass.data[DOMAIN][entry.entry_id], entry),
+        RecordingIndicator(entry, "recording_active", "active"),
+        RecordingIndicator(entry, "ring_buffer_active", "ring_active"),
+        RecordingIndicator(entry, "recording_error", "last_error_code"),
+    ])
+
+
+class RecordingIndicator(RecordingEntity, BinarySensorEntity):
+    """An optional recorder status indicator."""
+
+    def __init__(self, entry: ConfigEntry, key: str, field: str) -> None:
+        super().__init__(entry, key, field)
+        if key == "recording_error":
+            self._attr_device_class = BinarySensorDeviceClass.PROBLEM
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self._value)
 
 
 class GXConnection(CoordinatorEntity[VictronChargeControlCoordinator], BinarySensorEntity):

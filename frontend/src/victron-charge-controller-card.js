@@ -571,12 +571,13 @@ class VictronChargeControllerCard extends LitElement {
     this._gxPoller.setActive(canRead, connection);
     const diagnostics = canRead && this.config?.view === 'diagnostics' && this._diagnosticsAdmin();
     if (!diagnostics || this._diagnostics?.poller.connection !== connection) {
-      this._diagnostics?.poller.stop();
+      this._diagnostics?.stop();
       this._diagnostics = null;
     }
     if (diagnostics && !this._diagnostics) {
       this._diagnostics = new DiagnosticsView(
         message => this._callWS(message), (...args) => this.hass.callApi(...args), () => this.requestUpdate(), connection,
+        (...args) => this.hass.fetchWithAuth(...args),
       );
     }
   }
@@ -609,7 +610,7 @@ class VictronChargeControllerCard extends LitElement {
     super.disconnectedCallback();
     this._forecastPoller.stop();
     this._gxPoller.stop();
-    this._diagnostics?.poller.stop();
+    this._diagnostics?.stop();
     this._diagnostics = null;
     this._gxStatus = null;
     clearTimeout(this._planRefreshTimer);
@@ -4071,6 +4072,8 @@ class VictronChargeControllerCard extends LitElement {
         background: var(--vcc-bg); color: inherit; font: inherit;
       }
       .recording input { width: 7em; }
+      .recording input[type=checkbox] { width: 24px; }
+      .recording textarea { width: 100%; min-height: 12em; box-sizing: border-box; }
       .recording input[type=text] { flex: 1 1 12em; }
       .record-note { white-space: pre-wrap; overflow-wrap: anywhere; }
       .recording button { font-weight: 500; cursor: pointer; }

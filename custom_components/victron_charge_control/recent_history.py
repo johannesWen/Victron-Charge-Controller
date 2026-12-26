@@ -1,5 +1,6 @@
 """Volatile diagnostic evidence. Only an explicit save reaches recording storage."""
 
+from bisect import bisect_left
 from collections import deque
 from datetime import timedelta
 import math
@@ -45,7 +46,7 @@ def remember(context, item):
     """A settings edit may follow the last decision before the next dispatch."""
     if item.slot == "decision":
         context["decision_settings"] = context.get("settings")
-    if item.slot not in (None, "marker", "gap", "change", "sample"):
+    if item.slot not in (None, "marker", "incident", "gap", "change", "sample"):
         context[item.slot] = item
 
 
@@ -105,7 +106,7 @@ class Ring:
                 advance(self.readings, self.context, item)
                 self.retained_bytes += self._baseline_size() - before
 
-    def snapshot(self, end, now, minutes):
+    def snapshot(self, end, now, minutes, *, prefix=False):
         self.trim(end)
         start = max(self.start, end - minutes * 60)
         duration = end - start
@@ -118,8 +119,12 @@ class Ring:
             "size_bytes": 0, "total_rows": 0, "samples": 0, "expected_samples": 0,
             "dropped_samples": 0, "dropped_events": 0, "unknown_loss": False,
         }
+        rows = tuple(self.rows)
+        if prefix:
+            # The live capture already owns everything from its start onward.
+            rows = rows[:bisect_left(rows, end, key=lambda row: row.at)]
         return summary, _rows(
-            summary, start, instant, self.zone, self.readings.copy(), self.context.copy(), tuple(self.rows)
+            summary, start, instant, self.zone, self.readings.copy(), self.context.copy(), rows
         )
 
 

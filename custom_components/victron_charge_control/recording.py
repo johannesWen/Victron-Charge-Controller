@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
+from collections import deque
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
 import math
 from pathlib import Path
 import sqlite3
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 import zlib
@@ -19,22 +20,30 @@ import orjson
 import voluptuous as vol
 
 from homeassistant.components import persistent_notification
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, __version__
 from homeassistant.core import ServiceCall, SupportsResponse
 from homeassistant.exceptions import ServiceValidationError, Unauthorized
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
+from .diagnostics import _build, gx_identity
+from .incidents import (
+    AUTOMATIC, TIMELINE_LIMIT, Cooldowns, IncidentRules, incident_limit_seconds, needs_history, remember_incident,
+)
 from .measurements import Measurements
 from .recent_history import Ring, frame, preceding, remember
 from .recorded_decisions import DecisionRecorder
-from .recording_store import INTERVALS, OPTIONS, RETENTION, ProtectedLimitError, RecordingStore, whole_number
+from .recording_store import (
+    INTERVALS, OPTIONS, RETENTION, ProtectedLimitError, RecordingStore, include_history, shift, supported, whole_number,
+)
 
 if TYPE_CHECKING:
     from .coordinator import VictronChargeControlCoordinator
 
 MAX_PENDING = 128
+ENTITY_PROGRESS_SECONDS = 30
 ACTIONS = {
     "start_recording": "start", "stop_recording": "stop", "recording_status": "status",
     "mark_event": "mark", "save_ring_buffer": "save",
@@ -43,6 +52,17 @@ ACTIONS = {
 
 LOOKBACK = vol.All(whole_number, vol.Range(min=1, max=60))
 COMMENT = vol.All(str, vol.Length(max=500))
+
+
+@dataclass
+class _Occurrence:
+    """Keep each triggering observation and its own clocks until the writer starts."""
+
+    faults: list[tuple[str, str]]
+    at: float
+    now: datetime
+    kind: str
+    data: dict
 
 
 @dataclass(repr=False)
@@ -69,6 +89,7 @@ ERROR_MESSAGES = {
     "recording_already_running": "A recording is already running",
     "recording_protected_limit": "Protected recordings prevent cleanup. Unprotect a recording or raise the limits.",
     "recording_invalid_settings": "Settings require configure or start",
+    "recording_ring_required": "Enable a ring covering the requested prehistory or set history to zero",
     "ring_empty": "The ring buffer is empty",
     "marker_inactive": "No active recording or enabled ring buffer",
     "recording_inactive": "No active recording",
@@ -95,15 +116,21 @@ class Recorder:
             f".{DOMAIN}", f"{sha256(entry.entry_id.encode()).hexdigest()[:16]}.sqlite"
         )))
         self.lock = asyncio.Lock()
+        self.build = None
         self.loaded = False
         self.closed = False
+        self._next_progress = 0
+        self._signal = f"{DOMAIN}_recording_{entry.entry_id}"
         self.expiry = None
         self.settings = {
-            **RETENTION, "duration_minutes": 60, "profile": "high_detail",
+            **AUTOMATIC, **RETENTION, "duration_minutes": 60, "profile": "high_detail",
             "ring_enabled": False, "ring_minutes": 15,
         }
         self.ring = None
         self.source = None
+        self.rules = None
+        self.cooldowns = Cooldowns()
+        self.occurrences = deque()
         self.zone = ZoneInfo(self.hass.config.time_zone)
         self.recordings: list[dict] = []
         self.current: dict | None = None
@@ -117,6 +144,22 @@ class Recorder:
                 supports_response=SupportsResponse.OPTIONAL,
             )
         entry.async_on_unload(self.close)
+
+    @asynccontextmanager
+    async def _update(self, *, progress: bool = False):
+        """Publish the resulting state even when a write fails."""
+        async with self.lock:
+            count = len(self.recordings)
+            error = self.error_code
+            try:
+                yield
+            finally:
+                if not progress or error != self.error_code or count != len(self.recordings):
+                    self._notify_entities()
+
+    def _notify_entities(self) -> None:
+        self._next_progress = self.hass.loop.time() + ENTITY_PROGRESS_SECONDS
+        async_dispatcher_send(self.hass, self._signal, self._metrics())
 
     async def close(self) -> None:
         """Save the current recording on unload."""
@@ -156,6 +199,14 @@ class Recorder:
         )
         raise RecordingError(self.error_code)
 
+    async def _prepare_capture(self):
+        if self.build is None:
+            self.build = await self.hass.async_add_executor_job(_build)
+        self.environment = {
+            **self.build, **gx_identity(self.coordinator.config_entry.runtime_data),
+            "home_assistant": __version__, "time_zone": self.zone.key,
+        }
+
     async def async_load(self) -> None:
         stored, interrupted = await self._io(self.store.load)
         self.settings.update(stored)
@@ -165,9 +216,16 @@ class Recorder:
             with suppress(RecordingError):
                 await self._io(self.store.cleanup)
         self._schedule_cleanup()
+        if self.settings["ring_enabled"] or self.settings["automatic_enabled"] or interrupted:
+            await self._prepare_capture()
         if self.settings["ring_enabled"] and not self.closed:
             self._enable_ring()
+        eligible = (s for s in reversed(self.recordings) if supported(s))
+        self.cooldowns.restore(eligible, self.hass.loop.time(), dt_util.utcnow())
+        if self.settings["automatic_enabled"] and not self.closed:
+            self._arm()
         if interrupted and not self.closed:
+            self.cooldowns.restore([interrupted], self.hass.loop.time(), dt_util.utcnow())
             await self._start(interrupted, resume=interrupted)
 
     def _schedule_cleanup(self) -> None:
@@ -180,7 +238,7 @@ class Recorder:
             self.expiry = self.hass.loop.call_later(delay, lambda: self.hass.async_create_task(self._expire()))
 
     async def _expire(self) -> None:
-        async with self.lock:
+        async with self._update():
             if not self.closed:
                 with suppress(RecordingError):
                     await self._io(self.store.cleanup)
@@ -197,7 +255,7 @@ class Recorder:
         # A previous batch may still hold the lock. Stop observing immediately.
         if operation == "stop" and not options and self.current and not self.closed:
             self._end_capture("stopped")
-        async with self.lock:
+        async with self._update(progress=operation == "details"):
             if self.closed:
                 raise RecordingError("recording_shutting_down")
             if not self.loaded:
@@ -208,7 +266,7 @@ class Recorder:
                         raise
             if operation in {"details", "protect", "unprotect", "delete"}:
                 summary = next((s for s in self.recordings if s["session_id"] == options["session_id"]), None)
-                if not summary:
+                if not summary or operation == "details" and not supported(summary):
                     raise RecordingError("recording_not_found")
                 if operation != "details":
                     if operation == "delete" and options.get("confirm") is not True:
@@ -224,16 +282,21 @@ class Recorder:
                 summary, rows = self.ring.snapshot(
                     self.hass.loop.time(), dt_util.utcnow(), options.get("lookback_minutes", self.settings["ring_minutes"])
                 )
+                summary.update(recording_format=1, environment=self.environment)
                 await self._io(self.store.append, summary, rows)
-                return self._status(True) if card else summary
+                return self._status(True) if card else {k: v for k, v in summary.items() if k != "environment"}
             if "comment" in options or "lookback_minutes" in options:
                 raise RecordingError("recording_invalid_settings")
             if operation == "start" and self.current:
                 raise RecordingError("recording_already_running")
+            if operation == "start" or options.get("ring_enabled") or options.get("automatic_enabled"):
+                await self._prepare_capture()
             if card and options:
                 if operation not in {"configure", "start"}:
                     raise RecordingError("recording_invalid_settings")
                 settings = self.settings | options
+                if needs_history(settings):
+                    raise RecordingError("recording_ring_required")
                 await self._io(self.store.configure, settings)
                 self.settings = settings
                 if settings["ring_enabled"] and not self.ring:
@@ -242,6 +305,12 @@ class Recorder:
                     self.ring.minutes = settings["ring_minutes"]
                 elif self.ring:
                     self._disable_ring()
+                if settings["automatic_enabled"] and not self.rules:
+                    self._arm()
+                elif self.rules and not settings["automatic_enabled"]:
+                    self.rules = None
+                    if not self.ring and not self.current:
+                        self._release_source()
             if operation == "start":
                 await self._start(self.settings | options)
             elif operation == "stop":
@@ -252,6 +321,22 @@ class Recorder:
 
     def _elapsed(self) -> float:
         return self.hass.loop.time() - self.start_time
+
+    def _metrics(self) -> dict:
+        """Share only operational fields with diagnostics and recording status."""
+        latest = self.recordings[0] if self.recordings else {}
+        collecting = self.current and not self.current["reason"]
+        return {
+            "recorder_available": self.loaded and not self.closed,
+            "active": bool(self.current),
+            "ring_active": self.ring is not None,
+            "remaining_seconds": max(0, math.ceil(self.duration - self._elapsed())) if collecting else 0,
+            "recording_count": len(self.recordings),
+            "storage_bytes": self.store.size,
+            "last_recording": latest.get("started_at"),
+            "dropped_samples": (self.current or latest).get("dropped_samples", 0),
+            "last_error_code": self.error_code,
+        }
 
     def _status(self, card: bool) -> dict:
         session = self.current or (self.recordings[0] if self.recordings else {})
@@ -266,7 +351,7 @@ class Recorder:
             "samples": 0, "expected_samples": 0, "dropped_samples": 0,
             "dropped_events": 0, "unknown_loss": False, "size_bytes": 0,
             **session,
-            "active": bool(self.current),
+            **self._metrics(),
             "ring_coverage_seconds": end - self.ring.start if self.ring else 0,
             "ring_bytes": self.ring.size if self.ring else 0,
             "ring_memory_limited": bool(self.ring and self.ring.memory_start == self.ring.start),
@@ -274,41 +359,55 @@ class Recorder:
                 dt_util.utcnow() - timedelta(seconds=end - self.ring.start)
             ).isoformat(timespec="microseconds") if self.ring else None,
             "elapsed_seconds": elapsed,
-            "remaining_seconds": max(0, math.ceil(self.duration - elapsed)) if collecting else 0,
-            "recording_count": len(self.recordings),
-            "storage_bytes": self.store.size,
             "last_error": ERROR_MESSAGES.get(self.error_code),
-            "last_error_code": self.error_code,
         }
+        status.pop("environment", None)
         if card:
-            return {"settings": self.settings, "status": status, "recordings": self.recordings}
+            catalog = [{k: v for k, v in row.items() if k != "environment"} for row in self.recordings]
+            return {"settings": self.settings, "status": status, "recordings": catalog}
+        status.pop("incidents", None)
         return status
 
-    async def _start(self, settings: dict, resume: dict | None = None) -> None:
-        now = dt_util.utcnow()
-        self.start_time = self.hass.loop.time()
-        self.duration = settings["duration_minutes"] * 60
+    async def _start(self, settings: dict, resume: dict | None = None, triggers=()) -> None:
+        if triggers:
+            first, last = triggers[0][1], triggers[-1][1]
+            self.start_time, now = first.at, first.now
+            self.duration = settings["after_minutes"] * 60
+        else:
+            self.start_time, now = self.hass.loop.time(), dt_util.utcnow()
+            self.duration = settings["duration_minutes"] * 60
         self.interval = INTERVALS[settings["profile"]]
         self.error_code = None
         self.current = resume.copy() if resume else {
             "profile": settings["profile"], "duration_minutes": settings["duration_minutes"],
-            "session_id": uuid4().hex,
+            "session_id": uuid4().hex, "recording_format": 1, "environment": self.environment,
             "started_at": now.isoformat(timespec="microseconds"),
             "deadline": (now + timedelta(seconds=self.duration)).isoformat(timespec="microseconds"),
             "reason": None, "duration_seconds": 0, "size_bytes": 0, "total_rows": 0,
             "samples": 0, "expected_samples": 0, "dropped_samples": 0,
             "dropped_events": 0, "unknown_loss": False,
         }
+        self.history = None
         self.pending: list[dict] = []
         self.gap: dict | None = None
         self.writing = False
         self.checkpoint = resume
         elapsed = 0
+        history = self.current.get("history_seconds", 0)
         if resume:
-            remaining = (datetime.fromisoformat(resume["deadline"]) - now).total_seconds()
+            start = datetime.fromisoformat(resume["started_at"])
+            if resume.get("automatic"):
+                self.duration = (datetime.fromisoformat(resume["deadline"]) - start).total_seconds()
+            else:
+                self.duration += history
+                self.current["deadline"] = resume.get("manual_deadline", resume["deadline"])
+            self.duration = max(self.duration, resume["duration_seconds"])
+            remaining = (datetime.fromisoformat(self.current["deadline"]) - now).total_seconds()
             elapsed = min(self.duration, max(resume["duration_seconds"], self.duration - remaining))
             self.start_time -= elapsed
-            expected = int(elapsed // self.interval)
+            # Restore the live schedule at the precision of the stored UTC deadline.
+            live = round(elapsed - history, 6)
+            expected = resume.get("history_expected_samples", 0) + int(live // self.interval)
             missed = expected - resume["expected_samples"]
             self._row("gap", {
                 "reason": "restart", "from_seconds": resume["duration_seconds"], "to_seconds": elapsed,
@@ -318,22 +417,38 @@ class Recorder:
                 unknown_loss=True, expected_samples=expected,
                 dropped_samples=resume["dropped_samples"] + missed, duration_seconds=elapsed,
             )
-            if elapsed >= self.duration:
+            if elapsed >= self.duration or resume.get("automatic"):
+                if resume.get("incidents"):
+                    self.current["sampling_seconds"] = resume["duration_seconds"]
                 self.current["reason"] = "interrupted"
-                await self._write()
+                if await self._write() and self.current.get("incidents"):
+                    self._notify_incident()
                 self.current = None
                 return
         try:
-            self._attach(False, elapsed, now)
+            self._attach("recording", elapsed, now)
         except RecordingError:
             self.current = None
             raise
-        self.timer = self.hass.loop.call_at(self.start_time + int(elapsed) + 1, self._tick)
+        self.timer = self.hass.loop.call_at(self.start_time + history + int(elapsed - history) + 1, self._tick)
+        if triggers:
+            self.current["automatic"] = True
+            previous = None
+            for fault, event in triggers:
+                if event is not previous:
+                    self._row(event.kind, event.data, event.at - self.start_time, event.now)
+                    previous = event
+                self._incident(fault, event, starting=True)
+            if not settings["after_minutes"]:
+                # Include the last observation without extending the trigger deadline.
+                self.duration = last.at - first.at
+                await self._finish("completed")
+                return
         if not await self._write():
             raise RecordingError(self.error_code)
 
-    def _attach(self, ring, elapsed, now):
-        """One passive source feeds both destinations."""
+    def _attach(self, destination: Literal["recording", "ring", "triggers"], elapsed=0, now=None):
+        """Share one passive source. Arming triggers alone needs no stored baseline."""
         first = self.source is None
         try:
             if first:
@@ -341,11 +456,13 @@ class Recorder:
                 self.source = Measurements(self.coordinator, self._change, self._event)
                 self.decisions = DecisionRecorder(self.coordinator, self._event)
             baseline = self.source.snapshot()
-            if ring:
+            if destination == "ring":
                 self.ring = Ring(self.hass.loop.time(), self.zone, baseline, self.settings["ring_minutes"], self.latest)
-            else:
+            elif destination == "recording":
                 self._row("baseline", baseline, elapsed, now)
                 for item in preceding(self.latest):
+                    if item.at >= self.start_time + elapsed:
+                        continue
                     self.pending.append({
                         **orjson.loads(item.raw), "sequence": self.current["total_rows"],
                         "elapsed_seconds": elapsed, "context": True,
@@ -360,13 +477,126 @@ class Recorder:
                 self.decisions.stop()
                 self.source.stop()
                 self.source = None
-            if ring:
+            if destination == "ring":
                 self.ring = None
             self.error_code = "recording_start_failed"
             raise RecordingError(self.error_code) from None
 
+    def _arm(self):
+        if not self.source:
+            self._attach("triggers")
+        self.rules = IncidentRules(self.source.trace.previous_safety, self.coordinator)
+
+    def _incident(self, fault, event, *, starting=False):
+        at, now = event.at, event.now
+        before = self.settings["before_minutes"] * 60
+        after = self.settings["after_minutes"] * 60
+        elapsed = max(0, at - self.start_time)
+        # Keep sequence time monotonic when other evidence arrived while the worker waited.
+        order = elapsed if starting else min(self.duration, self._elapsed())
+        # An earlier trigger in this same batch may just have started its cooldown.
+        if group := self.cooldowns.group(fault, at):
+            marker = {**group[1], "phase": "repeat"}
+            self._row("incident", marker, order, now)
+            remember_incident(self.current, marker, now)
+            return
+        start = datetime.fromisoformat(self.current["started_at"])
+        automatic = self.current.get("automatic")
+        if self.ring and before > elapsed and not self.current.get("incidents") and self.ring.start < self.start_time:
+            self.history = self.ring.snapshot(
+                self.start_time, start, (before - elapsed) / 60, prefix=True,
+            )
+        if elapsed + after > self.duration:
+            if not automatic:
+                self.current.setdefault("manual_deadline", self.current["deadline"])
+            self.duration = min(elapsed + after, incident_limit_seconds(self.current))
+            if self.duration < elapsed + after:
+                self.current["coverage_limited"] = True
+            self.current["deadline"] = (start + timedelta(seconds=self.duration)).isoformat(timespec="microseconds")
+        data = {
+            "version": 1, "incident_id": uuid4().hex, "fault": fault, "phase": "trigger",
+            "requested_before_seconds": before, "requested_after_seconds": after,
+            "cooldown_seconds": self.cooldowns.duration(fault, at, self.settings["cooldown_minutes"]),
+            "before_seconds": min(before, elapsed + (self.history[0]["duration_seconds"] if self.history else 0)),
+        }
+        self._row("incident", data, order, now)
+        remember_incident(self.current, data, now)
+        self.cooldowns.add(self.current, data, at)
+
+    async def _capture(self):
+        """One bounded worker, independent of the report and control callbacks."""
+        while self.occurrences:
+            async with self._update():
+                batch = [self.occurrences[0]]
+                # A verification failure and its resulting safety stop can
+                # arrive in the same control tick, even with zero posthistory.
+                while len(self.occurrences) > 1:
+                    following = self.occurrences[1]
+                    if following.at - batch[0].at > .1 or any(
+                        phase != "trigger" for _, phase in batch[-1].faults + following.faults
+                    ):
+                        break
+                    batch.append(following)
+                    self.occurrences.popleft()
+                try:
+                    if not self.closed and self.rules:
+                        await self._group(batch)
+                except RecordingError:
+                    # _io has already published the storage error.
+                    pass
+                finally:
+                    self.occurrences.popleft()
+
+    async def _group(self, batch):
+        triggers = []
+        for occurrence in batch:
+            for fault, phase in occurrence.faults:
+                if group := self.cooldowns.group(fault, occurrence.at):
+                    session_id, event = group
+                    marker = {**event, "phase": "repeat" if phase == "trigger" else phase}
+                    if self.current and self.current["session_id"] == session_id and not self.current["reason"]:
+                        self._event("incident", marker)
+                        remember_incident(self.current, marker, occurrence.now)
+                    else:
+                        await self._follow_up(session_id, marker, occurrence.now)
+                elif phase == "trigger":
+                    triggers.append((fault, occurrence))
+        if not triggers:
+            return
+        if not self.current:
+            await self._start(self.settings, triggers=triggers)
+        elif not self.current["reason"]:
+            for fault, occurrence in triggers:
+                self._incident(fault, occurrence)
+            await self._write()
+
+    async def _follow_up(self, session_id, marker, now):
+        saved = next((s for s in self.recordings if s["session_id"] == session_id), None)
+        if not saved or not supported(saved) or saved.get("timeline_limited"):
+            return
+        session = saved.copy()
+        remember_incident(session, marker, now)
+        if session.get("timeline_limited"):
+            session["unknown_loss"] = True
+            await self._io(self.store.append, session, [])
+            return
+        previous = session["duration_seconds"]
+        elapsed = max(previous, (now - datetime.fromisoformat(session["started_at"])).total_seconds())
+        session.setdefault("sampling_seconds", previous)
+        session["duration_seconds"] = elapsed
+        gap = {
+            "reason": "cooldown", "from_seconds": previous, "to_seconds": elapsed,
+            "dropped_samples": 0, "dropped_events": 0, "unknown_loss": False,
+        }
+        rows = []
+        for kind, data in [("gap", gap), ("incident", marker)]:
+            row = orjson.loads(frame(0, now, self.zone, kind, data).raw)
+            rows.append({**row, "sequence": session["total_rows"], "elapsed_seconds": elapsed})
+            session["total_rows"] += 1
+        await self._io(self.store.append, session, rows)
+
     def _enable_ring(self):
-        self._attach(True, 0, dt_util.utcnow())
+        self._attach("ring")
         self.next_sample = self.ring.start + 1
         self.ring_timer = self.hass.loop.call_at(self.next_sample, self._ring_tick)
 
@@ -390,18 +620,21 @@ class Recorder:
     def _disable_ring(self):
         self.ring_timer.cancel()
         self.ring = None
-        if not self.current or self.current["reason"]:
+        if not self.rules and (not self.current or self.current["reason"]):
             self._release_source()
 
     async def _shutdown(self, _event=None) -> None:
         self.closed = True
+        self.rules = None
         if self.ring:
             self._disable_ring()
         if self.expiry:
             self.expiry.cancel()
         if self.current:
             self._end_capture("interrupted")
-        async with self.lock:
+        if self.source:
+            self._release_source()
+        async with self._update():
             if self.current:
                 await self._finish("interrupted")
 
@@ -448,8 +681,15 @@ class Recorder:
             remember(self.latest, item)
             if self.ring:
                 self.ring.append(item)
+        if data and self.rules:
+            faults = [(fault, phase) for fault, phase in self.rules.observe(kind, data, at)
+                      if self.settings["trigger_" + fault]]
+            if faults and len(self.occurrences) < TIMELINE_LIMIT:
+                self.occurrences.append(_Occurrence(faults, at, now, kind, data))
+                if len(self.occurrences) == 1:
+                    self.hass.async_create_task(self._capture(), eager_start=False)
         if not self.current or self.current["reason"]:
-            return self.ring is not None and data is not None
+            return data is not None and (self.ring is not None or kind == "settings")
         elapsed = self._elapsed()
         if elapsed >= self.duration:
             return self.ring is not None
@@ -464,11 +704,13 @@ class Recorder:
 
     def _sample(self, elapsed: float) -> None:
         """Account for each due interval once. Do not backfill missed observations."""
-        expected = int(elapsed // self.interval)
+        history = self.current.get("history_seconds", 0)
+        buffered = self.current.get("history_expected_samples", 0)
+        expected = buffered + int((elapsed - history) // self.interval)
         due = expected - self.current["expected_samples"]
         if due <= 0:
             return
-        first = (self.current["expected_samples"] + 1) * self.interval
+        first = history + (self.current["expected_samples"] - buffered + 1) * self.interval
         self.current["expected_samples"] = expected
         data = None
         # Allow one scheduler tick of jitter, independent of the sampling profile.
@@ -493,8 +735,14 @@ class Recorder:
             self._end_capture("completed")
             self.hass.async_create_task(self._complete(self.current))
             return
+        dropped = self.current["dropped_samples"]
         self._sample(elapsed)
-        self.timer = self.hass.loop.call_at(self.start_time + int(elapsed) + 1, self._tick)
+        # Keep progress visible even when the writer stalls. Signal losses promptly.
+        if self.hass.loop.time() >= self._next_progress or self.current["dropped_samples"] != dropped:
+            self._notify_entities()
+        history = self.current.get("history_seconds", 0)
+        next_tick = min(self.duration, history + int(elapsed - history) + 1)
+        self.timer = self.hass.loop.call_at(self.start_time + next_tick, self._tick)
         if self.pending or self.gap:
             self._schedule_write()
 
@@ -504,7 +752,7 @@ class Recorder:
             self.hass.async_create_task(self._flush(self.current))
 
     async def _flush(self, session: dict) -> None:
-        async with self.lock:
+        async with self._update(progress=True):
             if self.current is session and not session["reason"]:
                 await self._write()
                 self.writing = False
@@ -522,7 +770,22 @@ class Recorder:
                 summary["reason"] = None
             if summary["reason"] and self.checkpoint:
                 await self._io(self.store.interrupt, self.checkpoint)
-            self.checkpoint = await self._io(self.store.append, summary, rows)
+            previous_count = summary["total_rows"]
+            self.checkpoint = await self._io(self.store.append, summary, rows, self.history)
+            if self.history:
+                prefix, _ = self.history
+                self.history = None
+                duration = prefix["duration_seconds"]
+                self.duration += duration
+                self.start_time -= duration
+                include_history(self.current, prefix)
+                added = self.checkpoint["total_rows"] - previous_count
+                self.current["total_rows"] += added
+                for row in self.pending:
+                    shift(row, duration)
+                    row["sequence"] += added
+                if self.gap:
+                    shift({"kind": "gap", "data": self.gap, "elapsed_seconds": 0}, duration)
         except ServiceValidationError:
             if not self.current["reason"]:
                 self._detach()
@@ -540,6 +803,9 @@ class Recorder:
                 with suppress(RecordingError):
                     await self._io(self.store.interrupt, partial)
                 self.recordings = [partial, *self.recordings]
+            else:
+                self.cooldowns.rejected(self.current["session_id"])
+            self.history = None
             self.pending.clear()
             self.current = None
             return False
@@ -547,13 +813,13 @@ class Recorder:
         return True
 
     async def _complete(self, session: dict) -> None:
-        async with self.lock:
+        async with self._update():
             if self.current is session:
                 await self._finish("completed")
 
     def _detach(self) -> None:
         self.timer.cancel()
-        if not self.ring:
+        if not self.ring and not self.rules:
             self._release_source()
 
     def _release_source(self):
@@ -572,10 +838,30 @@ class Recorder:
         self._flush_gap(elapsed)
         self.current["duration_seconds"] = elapsed
         self.current["reason"] = "completed" if elapsed >= self.duration else reason
+        self._notify_entities()
+        if reason == "stopped":
+            for event in self.current.get("incidents", []):
+                if event["phase"] != "trigger":
+                    continue
+                required = datetime.fromisoformat(event["timestamp"]) + timedelta(seconds=event["requested_after_seconds"])
+                if required > dt_util.utcnow():
+                    self.current["early_stop"] = True
+                    self._row("incident", {
+                        "phase": "early_stop", "version": 1, "incident_id": event["incident_id"], "fault": event["fault"],
+                    }, elapsed, dt_util.utcnow())
+                    break
 
     async def _finish(self, reason: str) -> None:
         self._end_capture(reason)
         if await self._write():
             if self.closed and self.current["reason"] == "interrupted":
                 self.recordings = [self.current, *self.recordings]
+            elif self.current.get("incidents"):
+                self._notify_incident()
             self.current = None
+
+    def _notify_incident(self):
+        persistent_notification.async_create(
+            self.hass, "An incident recording is available in Diagnostics.",
+            "Victron Charge Control", f"{DOMAIN}_incident_{uuid4().hex}",
+        )

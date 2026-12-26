@@ -2,6 +2,7 @@
 
 from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timedelta
+from itertools import chain
 import json
 from pathlib import Path
 import shutil
@@ -11,6 +12,8 @@ import zlib
 import voluptuous as vol
 
 from homeassistant.util import dt as dt_util
+
+from .incidents import AUTOMATIC, TIMELINE_LIMIT, TRIGGERS, incident_limit_seconds, needs_history
 
 INTERVALS = {"high_detail": 1, "standard": 5, "long_term": 30}
 RETENTION = {"retention_days": 7, "storage_limit_mb": 500, "recording_limit": 20}
@@ -33,6 +36,11 @@ OPTIONS = {
 }
 SETTINGS = {
     **OPTIONS,
+    vol.Optional("automatic_enabled"): bool,
+    vol.Optional("before_minutes"): vol.All(whole_number, vol.Range(min=0, max=60)),
+    vol.Optional("after_minutes"): vol.All(whole_number, vol.Range(min=0, max=30)),
+    vol.Optional("cooldown_minutes"): vol.All(whole_number, vol.Range(min=1, max=1440)),
+    **{vol.Optional(key): bool for key in TRIGGERS},
     vol.Optional("ring_enabled"): bool,
     vol.Optional("ring_minutes"): vol.All(whole_number, vol.In([5, 15, 30, 60])),
     vol.Optional("retention_days"): vol.All(whole_number, vol.Range(min=1, max=30)),
@@ -71,13 +79,33 @@ def counter(value):
     return type(value) is int and value >= 0
 
 
+def supported(session):
+    version = session.get("recording_format", 0)
+    return type(version) is int and version in (0, 1)
+
+
 def valid_checkpoint(session):
     """Check catalog metadata before scheduling expiry or resuming a timed session."""
     try:
         start = datetime.fromisoformat(session["started_at"])
         duration = session["duration_seconds"]
+        maximum = 86400
+        if "incidents" in session:
+            events = session["incidents"]
+            if not (isinstance(events, list) and 0 < len(events) <= TIMELINE_LIMIT
+                    and events[0]["phase"] == "trigger" and all(
+                        datetime.fromisoformat(event["timestamp"]).tzinfo is not None
+                        and "trigger_" + event["fault"] in TRIGGERS
+                        and type(event["incident_id"]) is str
+                        and event["phase"] in ("trigger", "repeat", "recovered")
+                        and type(event["cooldown_seconds"]) in (int, float)
+                        and 0 < event["cooldown_seconds"] <= 86400
+                        and 0 <= event["requested_after_seconds"] <= 1800 for event in events
+                    )):
+                return False
+            maximum += 3600 + 1800 + 86400  # Ring, extension, then follow-up events.
         if not (
-            start.tzinfo is not None and type(duration) in (int, float) and 0 <= duration <= 86400
+            start.tzinfo is not None and type(duration) in (int, float) and 0 <= duration <= maximum
             and type(session["unknown_loss"]) is bool
             and all(counter(session[key]) for key in (
                 "expected_samples", "samples", "dropped_samples", "dropped_events", "size_bytes",
@@ -88,6 +116,21 @@ def valid_checkpoint(session):
         if session["reason"] is not None:
             return True
         minutes = session["duration_minutes"]
+        if session.get("incidents"):
+            history = session.get("history_seconds", 0)
+            limit = incident_limit_seconds(session)
+            if not session.get("automatic"):
+                original = datetime.fromisoformat(session.get("manual_deadline", session["deadline"]))
+                if original != start + timedelta(seconds=history, minutes=minutes):
+                    return False
+            return (
+                session["total_rows"] > 0 and type(minutes) is int and 15 <= minutes <= 1440
+                and 0 <= history <= 3600 and session["profile"] in INTERVALS
+                and counter(session.get("history_expected_samples", 0))
+                and session.get("history_expected_samples", 0) <= session["expected_samples"]
+                and duration <= limit
+                and start <= datetime.fromisoformat(session["deadline"]) <= start + timedelta(seconds=limit)
+            )
         return (
             session["total_rows"] > 0 and type(minutes) is int and 15 <= minutes <= 1440
             and duration <= minutes * 60 and session["profile"] in INTERVALS
@@ -206,6 +249,8 @@ class RecordingStore:
         # Do not silently extend an opted-in history window after damage.
         if "ring_minutes" not in settings:
             settings.pop("ring_enabled", None)
+        if not AUTOMATIC.keys() <= settings.keys() or needs_history(settings):
+            settings.pop("automatic_enabled", None)
         return settings
 
     def _delete(self, db, session_id):
@@ -261,6 +306,8 @@ class RecordingStore:
                 samples=samples, expected_samples=expected, dropped_samples=expected - samples,
                 dropped_events=session.get("dropped_events", 0),
             )
+            # Keep damaged metadata out of the scheduler and incident timeline.
+            session.pop("incidents", None)
             # Preserve the original bytes. Page requests can only see the valid prefix.
             db.execute("UPDATE sessions SET summary = ? WHERE id = ?", (json.dumps(session), session_id))
 
@@ -283,7 +330,11 @@ class RecordingStore:
                 item = json.loads(value)
                 if not isinstance(item, dict):
                     raise ValueError
-                self._recover(db, session_id, item)
+                # A downgrade must never reinterpret or rewrite unknown evidence.
+                if supported(item):
+                    self._recover(db, session_id, item)
+                elif item.get("reason") is None:
+                    item["reason"] = "interrupted"
                 sessions.append(item)
             self._catalog(sessions, settings["retention_days"])
             return settings, next((item for item in sessions if item["reason"] is None), None)
@@ -296,15 +347,78 @@ class RecordingStore:
         with self._write() as db:
             db.execute("INSERT OR REPLACE INTO settings VALUES (1, ?)", (json.dumps(settings),))
 
-    def append(self, summary: dict, rows: list[dict]) -> dict:
+    def _prepend(self, db, summary, rows, history):
+        """Rebase only the overlapping live window, one compressed block at a time."""
+        session_id = summary["session_id"]
+        # Move aside inside this transaction. Rollback restores the original
+        # prefix and its indexes if the new history exceeds the storage quota.
+        db.execute("DELETE FROM context_blocks WHERE id = ?", (session_id,))
+        db.execute("UPDATE evidence SET id = 'overlap' WHERE id = ?", (session_id,))
+        history_summary, prefix = history
+        yield from prefix
+        cursor = db.execute("SELECT payload FROM evidence WHERE id = 'overlap' ORDER BY last_row")
+        existing = (row for payload, in cursor for row in decode(payload))
+        count = history_summary["total_rows"]
+        for row in chain(existing, rows):
+            if row["kind"] == "baseline" or row.get("context"):
+                continue
+            shift(row, history_summary["duration_seconds"])
+            row["sequence"] = count
+            count += 1
+            yield row
+        db.execute("DELETE FROM evidence WHERE id = 'overlap'")
+        summary["total_rows"] = count
+        include_history(summary, history_summary)
+
+    def append(self, summary: dict, rows: list[dict], history=None) -> dict:
         session_id = summary["session_id"]
         with self._write(session_id) as db:
+            if history:
+                summary["size_bytes"] = 0
+                rows = self._prepend(db, summary, rows, history)
             for block, payload in blocks(rows):
                 db.execute("INSERT INTO evidence VALUES (?, ?, ?)", (session_id, block[-1]["sequence"], payload))
                 index_context(db, session_id, block)
                 summary["size_bytes"] += len(payload)
-            db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?)", (session_id, json.dumps(summary)))
+            if "sampling_seconds" in summary:
+                # A cooldown event never moves an older capture to the top.
+                db.execute("UPDATE sessions SET summary = ? WHERE id = ?", (json.dumps(summary), session_id))
+            else:
+                db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?)", (session_id, json.dumps(summary)))
         return summary
+
+    def reference(self, session, ref, before):
+        """Resolve a single prior decision or revision without a long read transaction."""
+        self._check_path()
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='context_blocks'").fetchone():
+                if block := context_block(db, session["session_id"], ref, before, session["total_rows"]):
+                    first, payload = block
+                    return next(row for row in decode(payload) if row["sequence"] == first)
+        return None
+
+    def original_summary(self, session):
+        self._check_path()
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute(
+                "SELECT CAST(summary AS BLOB) FROM sessions WHERE id=?", (session["session_id"],),
+            ).fetchone()[0]
+
+    def payloads(self, session):
+        """Read a completed recording in short transactions, releasing writers between blocks."""
+        self._check_path()
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+            offset = 0
+            while offset < session["total_rows"]:
+                blocks = db.execute(
+                    "SELECT last_row, payload FROM evidence WHERE id=? AND last_row>=? AND last_row<? "
+                    "ORDER BY last_row LIMIT 4", (session["session_id"], offset, session["total_rows"]),
+                ).fetchall()
+                if not blocks:
+                    raise ValueError
+                for last, payload in blocks:
+                    offset = last + 1
+                    yield last, payload
 
     def page(self, session_id: str, offset: int, limit: int) -> dict:
         self._check_path()
@@ -325,6 +439,22 @@ class RecordingStore:
             return result
 
 
+def shift(row, seconds):
+    row["elapsed_seconds"] = round(row["elapsed_seconds"] + seconds, 6)
+    if row["kind"] == "gap":
+        for key in ("from_seconds", "to_seconds"):
+            row["data"][key] += seconds
+
+
+def include_history(session, history):
+    session.update(
+        started_at=history["started_at"], history_seconds=history["duration_seconds"],
+        history_samples=history["samples"], history_expected_samples=history["expected_samples"],
+    )
+    for key in ("duration_seconds", "samples", "expected_samples", "dropped_samples", "dropped_events"):
+        session[key] += history[key]
+
+
 def index_context(db, session_id, block):
     """Index exact references and the first decision per block for time-based seeks."""
     references = {}
@@ -340,16 +470,19 @@ def index_context(db, session_id, block):
         ))
 
 
+def context_block(db, session_id, reference, before, total, first_context=False):
+    return db.execute(
+        "SELECT first_row, payload FROM context_blocks JOIN evidence USING (id, last_row) "
+        "WHERE id=? AND reference=? AND first_row<? AND last_row<? ORDER BY first_row "
+        + ("ASC" if first_context else "DESC") + " LIMIT 1",
+        (session_id, reference, before, total),
+    ).fetchone()
+
+
 def page_context(db, session_id, offset, rows, total):
     """Resolve prior and command-linked decisions within the intact recording."""
     def lookup(reference, before=total, *, first_context=False):
-        block = db.execute(
-            "SELECT first_row, payload FROM context_blocks JOIN evidence USING (id, last_row) "
-            "WHERE id=? AND reference=? AND first_row<? AND last_row<? ORDER BY first_row "
-            + ("ASC" if first_context else "DESC") + " LIMIT 1",
-            (session_id, reference, before, total),
-        ).fetchone()
-        if block:
+        if block := context_block(db, session_id, reference, before, total, first_context):
             first, payload = block
             block_rows = decode(payload)
             if first_context:

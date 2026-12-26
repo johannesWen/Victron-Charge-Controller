@@ -113,6 +113,34 @@ Select **Mark Event** to flag an observation in the timed recording, the ring bu
 
 Select **Save Recent History** to create a private recording without emptying the buffer or interrupting a timed session. Leave **Lookback** blank for all available history or enter 1–60 minutes. Check the saved start and end times. **Truncated** means the available window was shorter than requested. Rows labeled as earlier context retain their original timestamps so you can interpret the first readings.
 
+### Automatic recording
+
+Automatic recording starts **Off**. As an administrator, expand **Automatic recording** in Diagnostics. The settings apply to all cards and survive restarts.
+
+1. Choose **Before incident** (0–60 minutes, default 15), **After incident** (0–30 minutes, default 5) and **Same-fault cooldown** (1–1,440 minutes, default 15).
+2. Select individual triggers. Arming with positive history requires an enabled ring covering that period. Review the proposed ring duration before selecting **Enable … min ring and arm**. To avoid a ring, choose zero minutes before the incident. With both windows at zero, the recorder saves the current evidence and incident marker immediately.
+3. Select **Arm automatic recording** if the ring is already sufficient or unnecessary. To increase history while armed, enlarge the ring first. Disarming leaves any running session and ring intact.
+
+The rules below collect evidence only. They never issue commands or change protection. Selecting Off or reaching an ordinary SOC cutoff alone does not trigger a capture.
+
+| Rules v1 | Selected initially | Condition |
+| --- | --- | --- |
+| Watchdog trip | Yes | A new latched safety stop |
+| GX disconnect | Yes | Connected GX becomes disconnected |
+| Repeated verification failures | Yes | Two consecutive failed commands, mismatches or timeouts for the same role without a successful verification |
+| Control conflict | Yes | A new control ownership conflict or GX guard conflict |
+| Required sensor unavailable | Yes | A required GX input becomes unavailable while connected |
+| Repeated action changes | No | Six changes of Desired Action within 120 seconds |
+| Setpoint oscillation | No | Six consecutive alternating target steps of at least 500 W each within 120 seconds |
+| Battery feedback unavailable | No | Decisions still show fallback at least 30 seconds after it began |
+| Measured import above ceiling | No | With control and the measured import limit enabled, at least three distinct valid reports spanning 10 seconds or more, each at least 250 W above Max Grid Setpoint, with at most 30 seconds between reports |
+
+An inactive dispatch or SOC protection resets the action and oscillation counts. A missing or lower meter reading resets the import check. These thresholds help exclude ordinary fluctuations.
+
+Open **Incident timeline** to compare available and requested coverage. The recorder adds available earlier ring history once at one-second resolution and keeps the selected profile for live sampling. If a timed recording is already running, it keeps the later of its deadline and the requested end. **Stop & Save** marks shortened post-event coverage. A restart clears the ring, marks the gap and saves an interrupted automatic recording as partial. Only a manual timer with time remaining resumes.
+
+The first occurrence starts a fixed cooldown for that fault. Repeats and recoveries stay with the original capture without extending its deadline or sending another notification. After sampling ends, **No samples** labels the gap to each additional event. The timeline holds up to 64 events per recording. Further events during sampling can still appear in the detailed rows. A different fault can start a new capture or extend a running one. To bound fault loops, automatic sampling ends within one hour and manual extensions within 30 minutes of the original deadline. Storage limits still apply. Home Assistant posts one notification when the grouped incident recording is ready.
+
 ### Managing saved recordings
 
 In **Saved recordings**, compare the sample counts and percentage with the size and loss indicators. Select **Protect Recording** to keep evidence through automatic cleanup. **Unprotect** makes it eligible for cleanup immediately. To remove a recording yourself, choose **Delete recording** and then **Confirm deletion**. This also works for a protected recording. Only active administrators can manage saved recordings.
@@ -142,3 +170,30 @@ For a GX command, **Linked decision** shows the decision that issued it. A write
 4. Compare the prices in **Settings at decision** in EUR/kWh with the decision’s sell price in ct/kWh. A price outage appears from the first decision affected. **Last auto plan** shows the actual planner inputs and effective thresholds when planning ran during capture. A restored schedule can predate capture. Price, slot and forecast lists each keep up to 256 intervals, with omitted counts for longer lists.
 
 For example, with Min SOC at 20%, hysteresis at 2% and 1,500 W solar surplus, falling to 20.1% from above 22% can yield −3,000 W base power plus −1,500 W surplus, or −4,500 W. Reaching 20% switches to solar only. Returning to 20.1% then gives 0 W base power plus −1,500 W surplus. **Desired Action** can remain Discharge in both cases. Full battery discharge resumes strictly above 22% if other protections allow it.
+
+### Download or copy an incident
+
+Under **Saved recordings**, choose **Export recording**. Leave both times blank to include the whole recording, or enter one or both bounds using an ISO date and time with a UTC offset. Both endpoints are included. For example, `2027-10-31T02:15:00+02:00` and `2027-10-31T02:15:00+01:00` are one hour apart in Berlin. Use `Z` for UTC. Copy the full timestamp, including fractional seconds, to select an exact marker.
+
+Set **Preceding seconds** to include earlier activity, up to 86,400 seconds. Select **Preview export** and check the actual UTC interval, sample completeness, losses and missing context. Available history limits the interval. The export can include an earlier decision, settings revision or linked write with its original time and sequence. These rows carry `context: true` and are excluded from interval counts. The initial readings reflect the latest available values at the start. Missing context means the recording cannot establish part of the initial state.
+
+- **Support** is preselected. Both Support and Personal keep numbered plan references. The recorder omits personal plan names at collection.
+- Both variants preserve event markers and omit comments by default. **Include note text once** applies to the next ZIP or report. Review the text for identifiers and credentials. Exact times, prices and consumption patterns can reveal household activity even without comments.
+- Choose **Download ZIP** or **Copy report**. Copy uses the same filtered Markdown as the ZIP. A browser without clipboard access displays the report so you can select the text. An active Home Assistant administrator account is required for every request. There is no automatic upload or public download link.
+
+Version 1 ZIPs include the following files.
+
+| Member | How to use it |
+| --- | --- |
+| `metadata.json` | Check the capture environment, version, UTC interval, profile, units, signs and coverage. The High Detail history prefix and sampling duration are listed separately. |
+| `configuration.json` | Start with the effective readings and technical settings. Follow later revision IDs in the events. |
+| `measurements.csv` | Plot a reading alongside its unit and state. A blank numeric value can mean unavailable or inactive. A recorded zero is a value. |
+| `decisions.jsonl` | Inspect the recorded demand, SOC protection, calculation and settings revision. |
+| `commands.jsonl` | Match transitions by command ID, then follow the decision ID. A matching readback confirms an observed setting only. |
+| `events.jsonl` | Read safety, marker, settings, incident, input and gap events in sequence. Follow the incident ID through trigger, repeat and recovery. |
+| `diagnostics.json` | Check the last available technical status, capabilities, interval counters and watchdog evidence. |
+| `report.md` | Review the environment, settings, losses, first 50 findings and first 200 relevant events before sharing. |
+
+The exporter reads version 1 and older unversioned recordings. Older recordings may lack capture environment details. For unsupported formats, **Download Personal original** saves the entire private recording without filtering, including any notes. Keep this archive private. It contains the original catalog record in `summary.json` and the stored blocks in `evidence.bin`. Each block starts with two unsigned 64-bit big-endian integers giving the final sequence and byte length, followed by its unchanged bytes. Use a compatible release to interpret it.
+
+Only one export runs at a time. ZIP creation needs temporary free space on the Home Assistant host. If space is low, retry with a shorter interval. Export leaves the recording unchanged. Normal retention still applies, so protect important captures before exporting. The standard Home Assistant diagnostics download remains separate.
