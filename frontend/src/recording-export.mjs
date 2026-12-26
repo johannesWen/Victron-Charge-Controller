@@ -7,6 +7,7 @@ const EXPORT_ERRORS = new Map([
   [403, 'An active administrator is required.'],
   [404, 'Recording no longer available.'],
   [409, 'Unsupported recording format. Only the unfiltered Personal original is available.'],
+  [412, 'The recording has changed. Preview the updated recording before sharing.'],
   [429, 'Another export is in progress. Try again shortly.'],
   [507, 'Insufficient storage for the ZIP. Try a shorter interval.'],
 ]);
@@ -47,7 +48,7 @@ export class RecordingExport {
     const { session_id, variant, include_notes, start, end, context } = form;
     const request = { session_id, action };
     if (action !== 'original') {
-      Object.assign(request, { variant, include_notes, context_seconds: Number(context) });
+      Object.assign(request, { expected_rows: form.rows, variant, include_notes, context_seconds: Number(context) });
       if (start.trim()) request.start = start.trim();
       if (end.trim()) request.end = end.trim();
     }

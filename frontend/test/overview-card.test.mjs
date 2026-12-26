@@ -2312,7 +2312,7 @@ test('Recording export previews a filtered range before authenticated copy and l
   await control('Preceding seconds', '@input')({ target: { value: '60' } });
   await control('Preview export')();
   assert.deepEqual(requests[0], {
-    session_id: completed.session_id, action: 'preview', variant: 'support', include_notes: false,
+    session_id: completed.session_id, expected_rows: completed.total_rows, action: 'preview', variant: 'support', include_notes: false,
     start, context_seconds: 60,
   });
   assert.match(read(), /01:03:00.*9 \/ 10.*preceding decision/);

@@ -104,6 +104,8 @@ async def test_support_zip_preserves_evidence_and_excludes_private_data(controll
     assert diagnostic["counters"]["command"] == len(commands)
     assert diagnostic["status"]["connected"]
     assert b"Cerbo GX" in files["report.md"] and b"marker" in files["report.md"]
+    assert b"ram confirmed" in files["report.md"] and b"3000 W" in files["report.md"]
+    assert b"Home Assistant" in files["report.md"] and b"victron-mqtt" in files["report.md"]
 
 
 async def preview(client, session, action="preview", **fields):
@@ -388,3 +390,15 @@ async def test_manual_capture_keeps_active_ring_context_and_only_in_window_watch
     assert json.loads(portion["diagnostics.json"])["last_watchdog"] is None
     assert not json.loads(portion["metadata.json"])["severity"]
     assert b"Unavailable GX readings" not in portion["report.md"]
+
+
+async def test_export_rejects_an_outdated_card_preview(controller_hass, gx, marker_api):
+    hass = controller_hass
+    await setup(hass, gx)
+    await action(hass, "start_recording")
+    session = await action(hass, "stop_recording")
+    options = {"session_id": session["session_id"], "expected_rows": session["total_rows"] - 1}
+    for method in ("preview", "report", "download"):
+        async with marker_api.post(EXPORT, json={**options, "action": method}) as reply:
+            assert reply.status == 412
+    assert await download(marker_api, session, expected_rows=session["total_rows"])

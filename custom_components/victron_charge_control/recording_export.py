@@ -41,6 +41,7 @@ class Archive:
         self.timeline = []
         self.severity = Counter()
         self.findings = []
+        self.last_decision = None
         self.settings = self.status = self.watchdog = None
         self.baseline = {}
         self.readings = {}
@@ -181,12 +182,20 @@ class Archive:
                 previous = self.before.get((phase, data["role"]))
                 if previous and previous["data"]["command_id"] == data["command_id"]:
                     self.link(previous)
-            if data["transition"] not in ("failed", "timeout", "mismatch"):
+            if data["transition"] in ("failed", "timeout", "mismatch"):
+                severity = "warning"
+            elif data["transition"] not in ("sent", "confirmed") or data["refresh"]:
                 return
-            severity = "warning"
-            detail = f'{data["role"]} {data["transition"]}'
+            unit = "" if data["role"] == "dc_pv" else " W"
+            detail = f'{data["role"]} {data["transition"]} · effective {data["effective"]}{unit}'
         if kind == "decision":
-            return
+            reasons = ", ".join(data["reasons"])
+            detail = f'{data["desired_action"]} · target {data["target_setpoint_w"]} W'
+            if reasons:
+                detail += f" · {reasons}"
+            if detail == self.last_decision:
+                return
+            self.last_decision = detail
         if kind == "gap":
             self.drops.update({key: data[key] for key in ("dropped_events", "dropped_samples")})
             self.unknown_loss |= data["unknown_loss"]
@@ -230,18 +239,27 @@ class Archive:
     def report(self, meta):
         values = (self.settings or {}).get("values", {})
         coverage = meta["coverage"]
+        build = meta["build"]
+        release = " · ".join(f"{key} {value}" for key, value in build.items()) or "unavailable"
+        libraries = " · ".join(f"{key} {value}" for key, value in meta["libraries"].items()) or "unavailable"
         return "\n".join([
             "# Victron Charge Control incident report",
             f'{meta["variant"].title()} · {meta["start"]} to {meta["end"]} · {meta.get("time_zone", "Unknown")}',
-            f'GX {meta.get("model")} {meta.get("firmware")} · Home Assistant {meta.get("home_assistant")}',
-            f'Build {meta.get("build")} · Libraries {meta.get("libraries")}',
-            f'Initial mode {values.get("control_mode")} · SOC {values.get("min_soc")}–{values.get("max_soc")}%',
-            f'Grid limits {values.get("min_grid_setpoint")} to {values.get("max_grid_setpoint")} W',
-            f'Missing context · {", ".join(meta["missing_context"]) or "none"}',
-            f'Profile {meta["profile"]} · {coverage["samples"]}/{coverage["expected_samples"]} samples',
-            f'Dropped samples {coverage["dropped_samples"]} · Dropped events {coverage["dropped_events"]} '
+            "", "## Environment",
+            f'- GX {meta["model"]} {meta["firmware"] or ""}',
+            f'- Home Assistant {meta["home_assistant"] or "unavailable"}',
+            f"- Integration {release}", f"- Libraries {libraries}",
+            "", "## Initial settings",
+            f'- Mode {values.get("control_mode")} · SOC {values.get("min_soc")}–{values.get("max_soc")}% '
+            f'· hysteresis {values.get("soc_hysteresis")}%',
+            f'- Grid limits {values.get("min_grid_setpoint")} to {values.get("max_grid_setpoint")} W',
+            f'- Charge allowed {values.get("charge_allowed")} · Discharge allowed {values.get("discharge_allowed")}',
+            "", "## Coverage",
+            f'- Missing context · {", ".join(meta["missing_context"]) or "none"}',
+            f'- Profile {meta["profile"]} · {coverage["samples"]}/{coverage["expected_samples"]} samples',
+            f'- Dropped samples {coverage["dropped_samples"]} · Dropped events {coverage["dropped_events"]} '
             f'· Unknown loss {coverage["unknown_loss"]}',
-            " · ".join(f"{key} {count}" for key, count in self.counts.items()),
+            "- " + " · ".join(f"{key} {count}" for key, count in self.counts.items()),
             "", "## Findings (first 50)",
             f'Critical {self.severity["critical"]} · Warnings {self.severity["warning"]}',
             *self.findings, "", "## Timeline (first 200 relevant events)", *self.timeline, "",

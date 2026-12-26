@@ -29,6 +29,7 @@ _REQUEST = vol.Schema({
     vol.Optional("end"): vol.All(str, _instant),
     vol.Optional("context_seconds", default=0): vol.All(whole_number, vol.Range(min=0, max=86400)),
     vol.Optional("include_notes", default=False): bool,
+    vol.Optional("expected_rows"): vol.All(whole_number, vol.Range(min=0)),
     vol.Required("session_id"): vol.Match(r"^[0-9a-f]{32}$"),
     vol.Optional("variant", default="support"): vol.In(["personal", "support"]),
 })
@@ -61,6 +62,8 @@ class ExportView(HomeAssistantView):
             options["variant"] = "personal-original"
         elif not supported(session):
             raise web.HTTPConflict(text="Unsupported recording format. Only the unfiltered Personal original is available.")
+        elif "expected_rows" in options and options["expected_rows"] != session["total_rows"]:
+            raise web.HTTPPreconditionFailed
         archive = Archive(recorder.store, session, options)
         if archive.start > archive.end or archive.requested_start > archive.end:
             raise web.HTTPBadRequest
