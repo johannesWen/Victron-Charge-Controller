@@ -105,12 +105,15 @@ class Archive:
         if high < low:
             return None
         if data["dropped_samples"]:
-            interval = 1 if start < self.session.get("history_seconds", 0) else INTERVALS[self.session["profile"]]
+            history = self.session.get("history_seconds", 0)
+            interval = 1 if start < history else INTERVALS[self.session["profile"]]
             first = start
             if data.get("reason") == "restart":
-                first = (math.floor(start / interval) + 1) * interval
-            skipped = max(0, math.ceil((low - first) / interval))
-            through = min(data["dropped_samples"], math.floor((high - first) / interval) + 1)
+                # Live sampling starts at the end of the prepended ring history.
+                first = history + (math.floor((start - history) / interval) + 1) * interval
+            # Match the microsecond precision of the inclusive UTC range.
+            skipped = max(0, math.ceil(round(low - first, 6) / interval))
+            through = min(data["dropped_samples"], math.floor(round(high - first, 6) / interval) + 1)
             data["dropped_samples"] = max(0, through - skipped)
         if data["dropped_events"] and (low > start or high < end):
             data.update(unknown_loss=True, dropped_events=0)

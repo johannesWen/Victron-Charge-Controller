@@ -455,3 +455,37 @@ async def test_export_grouped_automatic_incident_and_sampling_intervals(
     assert incidents[0]["incident_id"] == incidents[1]["incident_id"] == session["incidents"][0]["incident_id"]
     assert any(r["data"].get("reason") == "cooldown" for r in events)
     assert b"required_sensor" in files["report.md"] and b"recovered" in files["report.md"]
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_restart_gap_matches_live_profile_after_ring_history(controller_hass, gx, marker_api, monkeypatch):
+    from datetime import datetime, timedelta
+    from unittest.mock import patch
+
+    from .test_incidents import configure
+
+    hass = controller_hass
+    entry = await setup(hass, gx)
+    await configure(hass, ring_enabled=True, automatic_enabled=True, after_minutes=0)
+    clock = hass.loop.time
+    monkeypatch.setattr(hass.loop, "time", lambda: clock() + 4)
+    started = await action(hass, "start_recording", profile="standard")
+    await gx.control(dess=True)
+    await wait_for_status(hass, lambda s: s["conflicts"])
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    live = datetime.fromisoformat(started["started_at"])
+    with patch("homeassistant.util.dt.utcnow", return_value=live + timedelta(seconds=11)):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        session = await action(hass, "stop_recording")
+    assert 4 <= session["history_seconds"] < 5
+    for low, high, expected in ((5, 5, 1), (10, 10, 1), (5, 10, 2), (5.000001, 9.999999, 0)):
+        bounds = {"start": (live + timedelta(seconds=low)).isoformat(),
+                  "end": (live + timedelta(seconds=high)).isoformat()}
+        info = await preview(marker_api, session, **bounds)
+        assert info["coverage"]["dropped_samples"] == expected
+        files = await download(marker_api, session, **bounds)
+        assert json.loads(files["metadata.json"])["coverage"] == info["coverage"]
+        events = [json.loads(row) for row in files["events.jsonl"].splitlines()]
+        [gap] = [row["data"] for row in events if row["kind"] == "gap"]
+        assert gap["reason"] == "restart" and gap["dropped_samples"] == expected
