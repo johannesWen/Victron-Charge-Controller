@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+from contextlib import suppress
+from datetime import datetime, timedelta
 from hashlib import sha256
 import math
 from pathlib import Path
@@ -15,6 +16,7 @@ import zlib
 
 import voluptuous as vol
 
+from homeassistant.components import persistent_notification
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import ServiceCall, SupportsResponse
 from homeassistant.exceptions import ServiceValidationError, Unauthorized
@@ -23,13 +25,12 @@ from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .measurements import Measurements
-from .recording_store import MAX_RECORDINGS, RecordingStore
+from .recording_store import INTERVALS, RETENTION, ProtectedLimitError, RecordingStore
 
 if TYPE_CHECKING:
     from .coordinator import VictronChargeControlCoordinator
 
 MAX_PENDING = 128
-INTERVALS = {"high_detail": 1, "standard": 5, "long_term": 30}
 OPTIONS = {
     vol.Optional("duration_minutes"): vol.All(int, vol.Range(min=15, max=1440)),
     vol.Optional("profile"): vol.All(str, vol.In(INTERVALS)),
@@ -41,9 +42,10 @@ ERROR_MESSAGES = {
     "recording_insufficient_space": "Insufficient recording space",
     "recording_storage_unavailable": "Recording storage unavailable",
     "recording_shutting_down": "Controller is shutting down",
+    "recording_confirm_delete": "Confirm deletion of this recording",
     "recording_not_found": "Recording not found",
     "recording_already_running": "A recording is already running",
-    "recording_limit_reached": "Recording limit reached",
+    "recording_protected_limit": "Protected recordings prevent cleanup. Unprotect a recording or raise the limits.",
     "recording_invalid_settings": "Settings require configure or start",
     "recording_inactive": "No active recording",
     "recording_start_failed": "Could not start recording",
@@ -71,7 +73,8 @@ class Recorder:
         self.lock = asyncio.Lock()
         self.loaded = False
         self.closed = False
-        self.settings = {"duration_minutes": 60, "profile": "high_detail"}
+        self.expiry = None
+        self.settings = {**RETENTION, "duration_minutes": 60, "profile": "high_detail"}
         self.recordings: list[dict] = []
         self.current: dict | None = None
         self.error_code: str | None = None
@@ -99,12 +102,51 @@ class Recorder:
 
     async def _io(self, operation, *args):
         try:
-            return await self.hass.async_add_executor_job(operation, *args)
+            previous = self.store.recordings
+            result = await self.hass.async_add_executor_job(operation, *args)
+            if previous is not self.store.recordings:
+                self.recordings = self.store.recordings
+                if self.loaded:
+                    self._schedule_cleanup()
+                    self.error_code = None
+            return result
+        except ProtectedLimitError:
+            self.error_code = "recording_protected_limit"
         except OverflowError:
             self.error_code = "recording_insufficient_space"
         except (OSError, sqlite3.Error, zlib.error, KeyError, ValueError, TypeError):
             self.error_code = "recording_storage_unavailable"
+        persistent_notification.async_create(
+            self.hass, ERROR_MESSAGES[self.error_code], "Victron Charge Control recording", f"{DOMAIN}_recording"
+        )
         raise RecordingError(self.error_code)
+
+    async def async_load(self) -> None:
+        stored, interrupted = await self._io(self.store.load)
+        self.settings.update(stored)
+        self.error_code = None
+        self.loaded = True
+        if self.store.next_expiry and self.store.next_expiry <= dt_util.utcnow():
+            with suppress(RecordingError):
+                await self._io(self.store.cleanup)
+        self._schedule_cleanup()
+        if interrupted and not self.closed:
+            await self._start(interrupted, resume=interrupted)
+
+    def _schedule_cleanup(self) -> None:
+        """Wake only when the earliest unprotected recording expires."""
+        if self.expiry:
+            self.expiry.cancel()
+        deadline = self.store.next_expiry
+        if deadline and not self.closed:
+            delay = max(1, (deadline - dt_util.utcnow()).total_seconds())
+            self.expiry = self.hass.loop.call_later(delay, lambda: self.hass.async_create_task(self._expire()))
+
+    async def _expire(self) -> None:
+        async with self.lock:
+            if not self.closed:
+                with suppress(RecordingError):
+                    await self._io(self.store.cleanup)
 
     async def execute(self, operation: str, options: dict, *, card: bool = False) -> dict:
         if operation == "status" and self.loaded and not options:
@@ -118,25 +160,24 @@ class Recorder:
                 raise RecordingError("recording_shutting_down")
             if not self.loaded:
                 try:
-                    stored, self.recordings = await self._io(self.store.load)
+                    await self.async_load()
                 except ServiceValidationError:
                     if operation != "status":
                         raise
-                else:
-                    self.settings.update(stored)
-                    self.error_code = None
-                    self.loaded = True
-            if operation == "details":
-                if not any(item["session_id"] == options["session_id"] for item in self.recordings):
+            if operation in {"details", "protect", "unprotect", "delete"}:
+                summary = next((s for s in self.recordings if s["session_id"] == options["session_id"]), None)
+                if not summary:
                     raise RecordingError("recording_not_found")
+                if operation != "details":
+                    if operation == "delete" and options.get("confirm") is not True:
+                        raise RecordingError("recording_confirm_delete")
+                    await self._io(self.store.manage, operation, summary)
+                    return self._status(card)
                 return await self._io(
                     self.store.page, options["session_id"], options["offset"], options["limit"]
                 )
             if operation == "start" and self.current:
                 raise RecordingError("recording_already_running")
-            if operation == "start" and len(self.recordings) >= MAX_RECORDINGS:
-                self.error_code = "recording_limit_reached"
-                raise RecordingError(self.error_code)
             if card and options:
                 if operation not in {"configure", "start"}:
                     raise RecordingError("recording_invalid_settings")
@@ -176,25 +217,16 @@ class Recorder:
             return {"settings": self.settings, "status": status, "recordings": self.recordings}
         return status
 
-    async def _start(self, settings: dict) -> None:
+    async def _start(self, settings: dict, resume: dict | None = None) -> None:
         now = dt_util.utcnow()
         self.start_time = self.hass.loop.time()
         self.duration = settings["duration_minutes"] * 60
         self.interval = INTERVALS[settings["profile"]]
         self.zone = ZoneInfo(self.hass.config.time_zone)
         self.error_code = None
-        self.source = None
-        try:
-            self.source = Measurements(self.coordinator, self._change)
-            baseline = self.source.snapshot()
-            self.source.start()
-        except Exception:
-            if self.source:
-                self.source.stop()
-            self.error_code = "recording_start_failed"
-            raise RecordingError(self.error_code) from None
-        self.current = {
-            **settings, "session_id": uuid4().hex,
+        self.current = resume.copy() if resume else {
+            "profile": settings["profile"], "duration_minutes": settings["duration_minutes"],
+            "session_id": uuid4().hex,
             "started_at": now.isoformat(timespec="microseconds"),
             "deadline": (now + timedelta(seconds=self.duration)).isoformat(timespec="microseconds"),
             "reason": None, "duration_seconds": 0, "size_bytes": 0, "total_rows": 0,
@@ -204,15 +236,48 @@ class Recorder:
         self.pending: list[dict] = []
         self.gap: dict | None = None
         self.writing = False
-        self._row("baseline", baseline, 0, now)
-        self.checkpoint = None
+        self.checkpoint = resume
+        elapsed = 0
+        if resume:
+            remaining = (datetime.fromisoformat(resume["deadline"]) - now).total_seconds()
+            elapsed = min(self.duration, max(resume["duration_seconds"], self.duration - remaining))
+            self.start_time -= elapsed
+            expected = int(elapsed // self.interval)
+            missed = expected - resume["expected_samples"]
+            self._row("gap", {
+                "reason": "restart", "from_seconds": resume["duration_seconds"], "to_seconds": elapsed,
+                "dropped_samples": missed, "dropped_events": 0, "unknown_loss": True,
+            }, elapsed, now)
+            self.current.update(
+                unknown_loss=True, expected_samples=expected,
+                dropped_samples=resume["dropped_samples"] + missed, duration_seconds=elapsed,
+            )
+            if elapsed >= self.duration:
+                self.current["reason"] = "interrupted"
+                await self._write()
+                self.current = None
+                return
+        self.source = None
+        try:
+            self.source = Measurements(self.coordinator, self._change)
+            baseline = self.source.snapshot()
+            self.source.start()
+        except Exception:
+            if self.source:
+                self.source.stop()
+            self.current = None
+            self.error_code = "recording_start_failed"
+            raise RecordingError(self.error_code) from None
+        self._row("baseline", baseline, elapsed, now)
         self.unsubscribe = self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self._shutdown)
-        self.timer = self.hass.loop.call_at(self.start_time + 1, self._tick)
+        self.timer = self.hass.loop.call_at(self.start_time + int(elapsed) + 1, self._tick)
         if not await self._write():
             raise RecordingError(self.error_code)
 
     async def _shutdown(self, _event=None) -> None:
         self.closed = True
+        if self.expiry:
+            self.expiry.cancel()
         if self.current:
             self._end_capture("interrupted")
         async with self.lock:
@@ -310,7 +375,13 @@ class Recorder:
             self.current["duration_seconds"] = elapsed
         rows, self.pending = self.pending, []
         try:
-            self.checkpoint = await self._io(self.store.append, self.current.copy(), rows)
+            summary = self.current.copy()
+            if self.closed and summary["reason"] == "interrupted":
+                # Normal HA shutdown checkpoints the timer without completing it.
+                summary["reason"] = None
+            if summary["reason"] and self.checkpoint:
+                await self._io(self.store.interrupt, self.checkpoint)
+            self.checkpoint = await self._io(self.store.append, summary, rows)
         except ServiceValidationError:
             if not self.current["reason"]:
                 self._detach()
@@ -324,7 +395,10 @@ class Recorder:
                         row["kind"] == "change" for row in rows + self.pending
                     ),
                 )
-                self.recordings.insert(0, partial)
+                # Even under quota pressure the small catalog checkpoint may fit.
+                with suppress(RecordingError):
+                    await self._io(self.store.interrupt, partial)
+                self.recordings = [partial, *self.recordings]
             self.pending.clear()
             self.current = None
             return False
@@ -354,5 +428,6 @@ class Recorder:
     async def _finish(self, reason: str) -> None:
         self._end_capture(reason)
         if await self._write():
-            self.recordings.insert(0, self.current)
+            if self.closed and self.current["reason"] == "interrupted":
+                self.recordings = [self.current, *self.recordings]
             self.current = None

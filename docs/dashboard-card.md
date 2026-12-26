@@ -105,6 +105,12 @@ Select **Diagnostics** in the editor or set `view: diagnostics`. Recording start
 
 Recordings stay on the Home Assistant host, separate from HA Recorder and the standard diagnostics download. Keep them private. Even filtered readings, prices and exact times can reveal household activity. For automation, see [Diagnostic recording actions](reference/actions.md#diagnostic-recording).
 
+### Managing saved recordings
+
+In **Saved recordings**, compare the sample counts and percentage with the size and loss indicators. Select **Protect Recording** to keep evidence through automatic cleanup. **Unprotect** makes it eligible for cleanup immediately. To remove a recording yourself, choose **Delete recording** and then **Confirm deletion**. This also works for a protected recording. Only active administrators can manage saved recordings.
+
+Open **Recording storage limits** to change the shared defaults of 7 days, 500 MB and 20 recordings. Lower limits can immediately remove older, unprotected recordings. See [Storage and interruptions](reference/actions.md#storage-and-interruptions) for cleanup order, restart gaps and recovery.
+
 ### Reading a recording
 
 The first row is the baseline. A sample is a snapshot at the configured interval. A change row contains only the affected inputs. Times are UTC with subsecond precision. The local UTC offset distinguishes repeated hours around daylight saving time. Sequence numbers order rows and elapsed seconds measure time since the recording started.

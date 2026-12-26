@@ -20,9 +20,16 @@ from .recording import OPTIONS, RecordingError
 from .services import _get_coordinator
 
 RECORDING_COMMAND = f"{DOMAIN}/recording"
+MANAGE_COMMAND = f"{DOMAIN}/recording_manage"
 DETAILS_COMMAND = f"{DOMAIN}/recording_details"
 COMMAND = "victron_charge_control/solar_forecast"
 GX_COMMAND = f"{DOMAIN}/gx_control_status"
+
+
+def _integer(value):
+    if type(value) is not int:
+        raise vol.Invalid("Expected a whole number")
+    return value
 
 
 @callback
@@ -34,6 +41,18 @@ def async_register_commands(hass: HomeAssistant) -> None:
             "type": RECORDING_COMMAND,
             vol.Optional("action"): vol.In(["status", "configure", "start", "stop"]),
             **OPTIONS,
+            vol.Optional("retention_days"): vol.All(_integer, vol.Range(min=1, max=30)),
+            vol.Optional("storage_limit_mb"): vol.All(_integer, vol.Range(min=100, max=2000)),
+            vol.Optional("recording_limit"): vol.All(_integer, vol.Range(min=1, max=100)),
+        }),
+    )
+    websocket_api.async_register_command(
+        hass, MANAGE_COMMAND, websocket_recording,
+        websocket_api.BASE_COMMAND_MESSAGE_SCHEMA.extend({
+            "type": MANAGE_COMMAND,
+            vol.Required("action"): vol.In(["protect", "unprotect", "delete"]),
+            vol.Required("session_id"): vol.Match(r"^[0-9a-f]{32}$"),
+            vol.Optional("confirm"): bool,
         }),
     )
     websocket_api.async_register_command(

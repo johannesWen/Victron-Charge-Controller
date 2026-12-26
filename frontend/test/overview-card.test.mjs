@@ -2035,3 +2035,37 @@ test('Diagnostics waits for a custom duration when Start immediately follows the
   await Promise.all([changing, starting]);
   assert.match(read(), /Remaining 00:38:00/);
 });
+
+test('Diagnostics manages retention, protection and explicit deletion of saved recordings', async t => {
+  const shared = structuredClone(catalog);
+  Object.assign(shared.settings, { retention_days: 7, recording_limit: 20, storage_limit_mb: 500 });
+  const { read, messages, control } = await diagnostics(t, ({ action, type, ...data }) => {
+    if (action === 'configure') Object.assign(shared.settings, data);
+    if (type === recordingType + '_manage') {
+      assert.equal(data.session_id, completed.session_id);
+      if (action === 'delete' && data.confirm) shared.recordings = [];
+      else shared.recordings[0].protected = action === 'protect';
+    }
+    return structuredClone(shared);
+  });
+  assert.match(read(), /99.4%/);
+  for (const [label, key, value] of [
+    ['Retention days', 'retention_days', 8], ['Storage limit', 'storage_limit_mb', 200],
+    ['Recording limit', 'recording_limit', 10],
+  ]) {
+    await control(label, '@change')({ target: { value: String(value) } });
+    assert.equal(shared.settings[key], value);
+  }
+  await control('Protect Recording')();
+  assert.match(read(), /Protected/);
+  await control('Unprotect')();
+  assert.equal(shared.recordings[0].protected, false);
+  await control('Delete recording')();
+  assert.equal(messages.filter(m => m.action === 'delete').length, 0);
+  await control('Cancel deletion')();
+  assert.doesNotMatch(read(), /Confirm deletion/);
+  await control('Delete recording')();
+  await control('Confirm deletion')();
+  assert.match(read(), /No saved recordings/);
+  assert.equal(messages.filter(m => m.action === 'delete' && m.confirm).length, 1);
+});
