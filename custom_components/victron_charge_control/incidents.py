@@ -107,6 +107,12 @@ class IncidentRules:
                     yield "required_sensor", "recovered"
 
 
+def incident_limit_seconds(session):
+    """Allow one hour of automatic sampling or a 30-minute manual extension."""
+    live = 3600 if session.get("automatic") else session["duration_minutes"] * 60 + 1800
+    return session.get("history_seconds", 0) + live
+
+
 def remember_incident(session, data, now):
     events = session.get("incidents", [])
     if len(events) < TIMELINE_LIMIT:

@@ -11,7 +11,7 @@ from hashlib import sha256
 import math
 from pathlib import Path
 import sqlite3
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 import zlib
@@ -29,7 +29,9 @@ from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .diagnostics import _build, gx_identity
-from .incidents import AUTOMATIC, TIMELINE_LIMIT, Cooldowns, IncidentRules, needs_history, remember_incident
+from .incidents import (
+    AUTOMATIC, TIMELINE_LIMIT, Cooldowns, IncidentRules, incident_limit_seconds, needs_history, remember_incident,
+)
 from .measurements import Measurements
 from .recent_history import Ring, frame, preceding, remember
 from .recorded_decisions import DecisionRecorder
@@ -422,7 +424,7 @@ class Recorder:
                 self.current = None
                 return
         try:
-            self._attach(False, elapsed, now)
+            self._attach("recording", elapsed, now)
         except RecordingError:
             self.current = None
             raise
@@ -441,8 +443,8 @@ class Recorder:
         if not await self._write():
             raise RecordingError(self.error_code)
 
-    def _attach(self, ring, elapsed, now):
-        """One passive source feeds both destinations."""
+    def _attach(self, destination: Literal["recording", "ring", "triggers"], elapsed=0, now=None):
+        """Share one passive source. Arming triggers alone needs no stored baseline."""
         first = self.source is None
         try:
             if first:
@@ -450,9 +452,9 @@ class Recorder:
                 self.source = Measurements(self.coordinator, self._change, self._event)
                 self.decisions = DecisionRecorder(self.coordinator, self._event)
             baseline = self.source.snapshot()
-            if ring:
+            if destination == "ring":
                 self.ring = Ring(self.hass.loop.time(), self.zone, baseline, self.settings["ring_minutes"], self.latest)
-            elif ring is False:
+            elif destination == "recording":
                 self._row("baseline", baseline, elapsed, now)
                 for item in preceding(self.latest):
                     if item.at >= self.start_time + elapsed:
@@ -471,14 +473,14 @@ class Recorder:
                 self.decisions.stop()
                 self.source.stop()
                 self.source = None
-            if ring:
+            if destination == "ring":
                 self.ring = None
             self.error_code = "recording_start_failed"
             raise RecordingError(self.error_code) from None
 
     def _arm(self):
         if not self.source:
-            self._attach(None, 0, dt_util.utcnow())
+            self._attach("triggers")
         self.rules = IncidentRules(self.source.trace.previous_safety, self.coordinator)
 
     def _incident(self, fault, event, *, starting=False):
@@ -495,9 +497,7 @@ class Recorder:
         if elapsed + after > self.duration:
             if not automatic:
                 self.current.setdefault("manual_deadline", self.current["deadline"])
-            maximum = (3600 if automatic else self.current["duration_minutes"] * 60 + 1800)
-            maximum += self.current.get("history_seconds", 0)
-            self.duration = min(elapsed + after, maximum)
+            self.duration = min(elapsed + after, incident_limit_seconds(self.current))
             if self.duration < elapsed + after:
                 self.current["coverage_limited"] = True
             self.current["deadline"] = (start + timedelta(seconds=self.duration)).isoformat(timespec="microseconds")
@@ -586,7 +586,7 @@ class Recorder:
         await self._io(self.store.append, session, rows)
 
     def _enable_ring(self):
-        self._attach(True, 0, dt_util.utcnow())
+        self._attach("ring")
         self.next_sample = self.ring.start + 1
         self.ring_timer = self.hass.loop.call_at(self.next_sample, self._ring_tick)
 

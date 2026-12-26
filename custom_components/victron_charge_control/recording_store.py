@@ -13,7 +13,7 @@ import voluptuous as vol
 
 from homeassistant.util import dt as dt_util
 
-from .incidents import AUTOMATIC, TIMELINE_LIMIT, TRIGGERS, needs_history
+from .incidents import AUTOMATIC, TIMELINE_LIMIT, TRIGGERS, incident_limit_seconds, needs_history
 
 INTERVALS = {"high_detail": 1, "standard": 5, "long_term": 30}
 RETENTION = {"retention_days": 7, "storage_limit_mb": 500, "recording_limit": 20}
@@ -118,7 +118,7 @@ def valid_checkpoint(session):
         minutes = session["duration_minutes"]
         if session.get("incidents"):
             history = session.get("history_seconds", 0)
-            limit = 3600 if session.get("automatic") else minutes * 60 + 1800
+            limit = incident_limit_seconds(session)
             if not session.get("automatic"):
                 original = datetime.fromisoformat(session.get("manual_deadline", session["deadline"]))
                 if original != start + timedelta(seconds=history, minutes=minutes):
@@ -128,8 +128,8 @@ def valid_checkpoint(session):
                 and 0 <= history <= 3600 and session["profile"] in INTERVALS
                 and counter(session.get("history_expected_samples", 0))
                 and session.get("history_expected_samples", 0) <= session["expected_samples"]
-                and duration <= limit + history
-                and start <= datetime.fromisoformat(session["deadline"]) <= start + timedelta(seconds=limit + history)
+                and duration <= limit
+                and start <= datetime.fromisoformat(session["deadline"]) <= start + timedelta(seconds=limit)
             )
         return (
             session["total_rows"] > 0 and type(minutes) is int and 15 <= minutes <= 1440
