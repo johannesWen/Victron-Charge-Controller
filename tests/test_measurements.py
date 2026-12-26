@@ -9,10 +9,11 @@ from unittest.mock import patch
 
 import pytest
 
-from dev.gx.tests.test_protocol import eventually, traffic
+from dev.gx.tests.test_protocol import RAM, connection, eventually, traffic
 
 from .test_gx_actions import OPTIMIZED, set_mode, status
 from .test_gx_flow import controller_hass as controller_hass, gx as gx, gx_entry
+from .test_gx_replay import switch, writes as writes
 from .test_recording import action, websocket
 
 
@@ -50,6 +51,10 @@ async def test_baseline_includes_selected_sources_and_real_zero_while_off(contro
     hass = controller_hass
     entry = await setup(hass, gx)
     await action(hass, "start_recording")
+    async with connection(gx, "unselected-meter") as publisher:
+        publisher.publish("N/aabbccddeeff/grid/99/Ac/Power", '{"value":987654}')
+        publisher.publish("N/aabbccddeeff/system/0/Dc/Battery/Soc", '{"value":61}')
+        await eventually(lambda: hass.states.is_state("sensor.victron_charge_control_battery_soc", "61"))
     rows = await saved_rows(hass)
     assert rows[0]["kind"] == "baseline"
     data = rows[0]["data"]
@@ -70,9 +75,11 @@ async def test_baseline_includes_selected_sources_and_real_zero_while_off(contro
     assert data["battery_power"]["reported_at"] is None
     assert datetime.fromisoformat(data["battery_power"]["received_at"]).utcoffset().total_seconds() == 0
     assert data["ram"]["state"] == "inactive" and data["ram"]["value"] is None
+    for role in ("solar_surplus", "grid_consumer_power"):
+        assert data[role]["state"] == "inactive" and data[role]["value"] is None
     assert data["acquired"]["state"] == "missing" and data["acquired"]["value"] is None
     for private in (gx.password, entry.entry_id, "127.0.0.1", "private_", "aabbccddeeff",
-                    entry.data["mqtt_pin"], "987654", "system/0"):
+                    entry.data["mqtt_pin"], "\"value\": 987654", "system/0"):
         assert private not in json.dumps(rows)
 
 
@@ -168,3 +175,83 @@ async def test_cached_forecast_and_accumulated_energy_changes(controller_hass, g
     assert data["buy_price"]["value"] == 0.05
     assert changes(rows, "grid_energy_import")[-1]["value"] == 2
     assert changes(rows, "grid_energy_cost")[-1]["value"] == pytest.approx(0.10)
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_offline_samples_keep_external_readings_and_show_channel_loss(controller_hass, gx):
+    hass = controller_hass
+    connected = "binary_sensor.victron_charge_control_gx_connection"
+    grid = "sensor.private_meter"
+    hass.states.async_set(grid, "0", {"unit_of_measurement": "W"})
+    await setup(hass, gx, "external", grid_power_entity=grid)
+    await action(hass, "start_recording")
+    await gx.control(mqtt_outage=True)
+    await eventually(lambda: hass.states.is_state(connected, "off"))
+    hass.states.async_set(grid, "17", {"unit_of_measurement": "W"})
+    await asyncio.sleep(1.1)
+    await gx.control(mqtt_outage=False)
+    await eventually(lambda: hass.states.is_state(connected, "on"))
+    rows = await saved_rows(hass)
+    assert [item["value"] for item in changes(rows, "gx_connected")] == [False, True]
+    assert any(item["state"] == "disconnected" for item in changes(rows, "soc"))
+    data = next(row["data"] for row in rows if row["kind"] == "sample" and not row["data"]["gx_connected"]["value"])
+    assert data["soc"]["state"] == "disconnected" and data["soc"]["value"] is None
+    assert data["grid_power"]["value"] == 17
+    assert data["last_communication"]["value"]
+    assert not data["hub_connected"]["value"] and not data["observer_connected"]["value"]
+
+
+@pytest.mark.parametrize("gx", [{"reports": {
+    **OPTIMIZED, "settings/0/Settings/CGwacs/AcPowerSetPoint": 0,
+}}], indirect=True)
+async def test_recording_preserves_broker_traffic_and_soc_cutoff(controller_hass, gx, writes):
+    hass = controller_hass
+    pair = {"battery": 2500, "grid": 2500}
+    await gx.control(**pair)
+    entry = await setup(hass, gx, "meter")
+
+    async def cycle(record):
+        await switch(hass, "battery_power_control", True)
+        before = len(traffic(gx))
+        marker = len(gx.trace)
+        writes.clear()
+        if record:
+            await action(hass, "start_recording")
+        await set_mode(hass, "force_charge")
+        await eventually(lambda: (RAM, 3000) in writes)
+        # Observe both the scheduled refresh and a fresh, settled feedback pair.
+        async with asyncio.timeout(8):
+            while writes.count((RAM, 3000)) < 2:
+                await asyncio.sleep(0.01)
+        await gx.control(**pair)
+        switch_id = "switch.victron_charge_control_battery_power_control"
+        await eventually(lambda: hass.states.get(switch_id).attributes.get("feedback_status") == "active")
+        await gx.control(soc=95)
+        await eventually(lambda: (RAM, 0) in writes)
+        async with asyncio.timeout(3):
+            while (await status(hass))["commands"]["ram"]["state"] != "confirmed":
+                await asyncio.sleep(0.01)
+        await eventually(lambda: hass.states.is_state("sensor.victron_charge_control_desired_action", "idle"))
+        await set_mode(hass, "off")
+        await eventually(lambda: writes.count((RAM, 0)) == 2)
+        async with asyncio.timeout(3):
+            while (await status(hass))["cleanup"]:
+                await asyncio.sleep(0.01)
+        assert (await status(hass))["mode"] == "off"
+        if record:
+            rows = await saved_rows(hass)
+            assert any(item["value"] == "grid_and_battery" for item in changes(rows, "feedback_source"))
+            assert any(item["value"] == "active" for item in changes(rows, "feedback_status"))
+            assert [item["value"] for item in changes(rows, "mode")] == ["force_charge", "off"]
+            assert any(item["value"] == 2500 for item in changes(rows, "grid_power"))
+            assert any(item["value"] == 2500 for item in changes(rows, "battery_power"))
+        assert not any("Received SUBSCRIBE" in line for line in gx.trace[marker:])
+        reads = [topic for _, topic in traffic(gx)[before:] if topic.startswith("R/")]
+        assert reads and writes == [(RAM, 3000), (RAM, 3000), (RAM, 0), (RAM, 0)]
+        return reads, writes.copy()
+
+    disabled = await cycle(False)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await gx.control(soc=65, restart=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    assert await cycle(True) == disabled
