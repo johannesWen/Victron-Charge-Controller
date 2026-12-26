@@ -53,7 +53,9 @@ Active administrators and Home Assistant automations can use these actions. User
 | --- | --- |
 | `victron_charge_control.start_recording` | Optional `duration_minutes` (whole minutes from 15 to 1,440) and `profile`. Returns the session ID and UTC deadline. Overrides apply only to this session. A second start fails and leaves the first recording unchanged. |
 | `victron_charge_control.stop_recording` | No inputs. Stop and save early. Returns the session summary, including any loss or error. Fails if idle. |
-| `victron_charge_control.recording_status` | No inputs. Returns the active or most recent session and storage status. |
+| `victron_charge_control.recording_status` | No inputs. Returns the active or most recent session, ring coverage and storage status. |
+| `victron_charge_control.mark_event` | Optional `comment` of up to 500 plain-text characters. Marks the active recording, the enabled ring buffer or both. Returns operational status. Fails if neither is available. Leave credentials and identifiers out. |
+| `victron_charge_control.save_ring_buffer` | Optional `lookback_minutes` (1–60 whole minutes). Omit to save all available history. Returns a new private session with `reason: ring`, `session_id`, UTC `started_at` and `ended_at`, `duration_seconds`, requested `lookback_minutes` and `truncated`. Fails if the buffer is empty. |
 
 The initial duration is 60 minutes. Choose `high_detail` (every second, the initial default), `standard` (every 5 seconds) or `long_term` (every 30 seconds). All profiles include the starting state and observed input changes between samples.
 
@@ -67,9 +69,23 @@ For example, use this step in an automation sequence to record six hours. The re
   response_variable: capture
 ```
 
-All three actions return operational fields only when a response is requested.
+For an incident automation, enable the [ring buffer](../dashboard-card.md#recent-history-and-markers) first. These steps mark the incident and save up to ten minutes, leaving any timed recording running.
 
-- `active`, `session_id`, `started_at`, `deadline`, `profile`, `duration_minutes`, `elapsed_seconds` and `remaining_seconds` describe timing. Check `active` before using the deadline. The final `reason` is `completed`, `stopped`, `interrupted` or `error`.
+```yaml
+- action: victron_charge_control.mark_event
+  data:
+    comment: "Unexpected change in grid power"
+- action: victron_charge_control.save_ring_buffer
+  data:
+    lookback_minutes: 10
+  response_variable: history
+```
+
+All five actions return operational fields only when a response is requested. Keep automation definitions and traces private because they can contain the action inputs.
+
+- `ring_enabled` and `ring_minutes` describe the shared configuration. Check `ring_started_at` and `ring_coverage_seconds` for current availability, `ring_bytes` for budgeted memory use and `ring_memory_limited` for early eviction. A saved window is `truncated` if its duration falls short of the requested lookback or, when omitted, the configured duration.
+
+- `active`, `session_id`, `started_at`, `deadline`, `profile`, `duration_minutes`, `elapsed_seconds` and `remaining_seconds` describe timing. Check `active` before using the deadline. For timed sessions, the final `reason` is `completed`, `stopped`, `interrupted` or `error`.
 - Compare `samples` with `expected_samples`. A sample is due at each full interval after the starting state. Unavailable inputs still count as recorded samples. A missing row increments `dropped_samples`. Missing changes count separately in `dropped_events`. A true `unknown_loss` means additional losses cannot be counted reliably.
 - `size_bytes` measures compressed session data. `storage_bytes` includes the database and indexes. `recording_count` counts saved sessions. Check `last_error` for recording failures independently of GX control status. Automations can use `last_error_code` to distinguish failures without matching message text.
 

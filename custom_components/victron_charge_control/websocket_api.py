@@ -16,7 +16,7 @@ from homeassistant.util import dt as dt_util
 from .const import DOMAIN
 from .victron.status import gx_status
 from .forecast import ForecastSnapshot
-from .recording import OPTIONS, RecordingError
+from .recording import COMMENT, LOOKBACK, OPTIONS, RecordingError, whole_number
 from .services import _get_coordinator
 
 RECORDING_COMMAND = f"{DOMAIN}/recording"
@@ -26,12 +26,6 @@ COMMAND = "victron_charge_control/solar_forecast"
 GX_COMMAND = f"{DOMAIN}/gx_control_status"
 
 
-def _integer(value):
-    if type(value) is not int:
-        raise vol.Invalid("Expected a whole number")
-    return value
-
-
 @callback
 def async_register_commands(hass: HomeAssistant) -> None:
     """Register once by command name, including after config-entry reloads."""
@@ -39,11 +33,15 @@ def async_register_commands(hass: HomeAssistant) -> None:
         hass, RECORDING_COMMAND, websocket_recording,
         websocket_api.BASE_COMMAND_MESSAGE_SCHEMA.extend({
             "type": RECORDING_COMMAND,
-            vol.Optional("action"): vol.In(["status", "configure", "start", "stop"]),
+            vol.Optional("action"): vol.In(["status", "configure", "start", "stop", "mark", "save"]),
+            vol.Optional("ring_enabled"): bool,
+            vol.Optional("ring_minutes"): vol.All(whole_number, vol.In([5, 15, 30, 60])),
+            vol.Optional("lookback_minutes"): LOOKBACK,
+            vol.Optional("comment"): COMMENT,
             **OPTIONS,
-            vol.Optional("retention_days"): vol.All(_integer, vol.Range(min=1, max=30)),
-            vol.Optional("storage_limit_mb"): vol.All(_integer, vol.Range(min=100, max=2000)),
-            vol.Optional("recording_limit"): vol.All(_integer, vol.Range(min=1, max=100)),
+            vol.Optional("retention_days"): vol.All(whole_number, vol.Range(min=1, max=30)),
+            vol.Optional("storage_limit_mb"): vol.All(whole_number, vol.Range(min=100, max=2000)),
+            vol.Optional("recording_limit"): vol.All(whole_number, vol.Range(min=1, max=100)),
         }),
     )
     websocket_api.async_register_command(

@@ -4120,6 +4120,8 @@ class VictronChargeControllerCard extends LitElement {
         background: var(--vcc-bg); color: inherit; font: inherit;
       }
       .recording input { width: 7em; }
+      .recording input[type=text] { flex: 1 1 12em; }
+      .record-note { white-space: pre-wrap; overflow-wrap: anywhere; }
       .recording button { font-weight: 500; cursor: pointer; }
       .recording button:hover { border-color: var(--vcc-accent); }
       .recording button:disabled { opacity: 0.5; cursor: default; }

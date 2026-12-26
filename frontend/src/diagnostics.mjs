@@ -13,6 +13,8 @@ const RECORDING_ERRORS = new Map([
   ['recording_already_running', 'A recording is already running'],
   ['recording_protected_limit', 'Protected recordings prevent cleanup. Unprotect a recording or raise the limits.'],
   ['recording_invalid_settings', 'Settings require configure or start'],
+  ['ring_empty', 'The ring buffer is empty'],
+  ['marker_inactive', 'No active recording or enabled ring buffer'],
   ['recording_inactive', 'No active recording'],
   ['recording_start_failed', 'Could not start recording'],
 ]);
@@ -148,7 +150,9 @@ function decisionEvidence(page, index) {
   `;
 }
 
-function evidence({ kind, data }) {
+function evidence({ kind, data, private_note }) {
+  if (kind === 'marker') return html`<strong>Event marker</strong>
+    ${private_note ? html`<p class="record-note">${private_note}</p>` : nothing}`;
   if (kind === 'decision') return nothing;
   if (kind === 'settings') return settingsEvidence(data);
   if (kind === 'command' || kind === 'safety') return gxEvidence({ kind, data }, timestamp);
@@ -180,11 +184,21 @@ export class DiagnosticsView {
           this.deleting = null;
         }
         if (!state?.recordings.some(session => session.session_id === this.detail?.id)) this.detail = null;
-        if (!this.pending) this.state = state;
+        if (!this.pending) this.setState(state);
         requestUpdate();
       }, 5000, { expirePending: true },
     );
     this.poller.setActive(true, connection);
+  }
+
+  setState(state) {
+    if (!state?.settings.ring_enabled) this.lookback = '';
+    if (this.state?.settings.ring_enabled !== state?.settings.ring_enabled
+      || this.state?.status.active !== state?.status.active
+      || (state?.status.active && this.state?.status.session_id !== state.status.session_id)) {
+      this.note = '';
+    }
+    this.state = state;
   }
 
   async command(action, fields = {}) {
@@ -204,7 +218,8 @@ export class DiagnosticsView {
       const type = ['protect', 'unprotect', 'delete'].includes(action) ? RECORDING_TYPE + '_manage' : RECORDING_TYPE;
       const result = await this.callWS({ type, action, ...fields });
       if (this.pending !== pending) return;
-      this.state = result;
+      this.setState(result);
+      if (action === 'mark') this.note = '';
     } catch (error) {
       if (this.pending !== pending) return;
       this.error = RECORDING_ERRORS.get(error?.code) ?? 'Recording request failed.';
@@ -330,9 +345,56 @@ export class DiagnosticsView {
             <option value=${i} ?selected=${index === i}>#${item.sequence} · ${gxLabel(item) ?? item.kind} · +${item.elapsed_seconds} s</option>`)}
         </select>
       </label>
+      ${row.context ? html`<p>Context from before the recording window</p>` : nothing}
       <p>${timestamp(row.timestamp)} · Local UTC${row.local_offset}</p>
       ${decisionEvidence(page, index)}
       ${evidence(row)}
+    `;
+  }
+
+  history({ ring_enabled, ring_minutes }, status) {
+    const minutes = Number(this.lookback);
+    const invalid = this.lookback === null
+      || (this.lookback && (!Number.isInteger(minutes) || minutes < 1 || minutes > 60));
+    return html`
+      <div class="section-header">Recent history <span>Memory only · 32 MB</span></div>
+      <label>Buffer duration
+        <select .value=${live(String(ring_minutes))} ?disabled=${!!this.pending}
+          @change=${event => this.command('configure', { ring_minutes: Number(event.target.value) })}>
+          ${[5, 15, 30, 60].map(value => html`
+            <option value=${value} ?selected=${value === ring_minutes}>${value} min</option>`)}
+        </select>
+      </label>
+      <button ?disabled=${!!this.pending} @click=${() => this.command('configure', { ring_enabled: !ring_enabled })}>
+        ${ring_enabled ? 'Disable and clear ring buffer' : 'Enable ring buffer'}
+      </button>
+      ${ring_enabled ? html`
+        <p>${duration(status.ring_coverage_seconds)} available of ${ring_minutes} min
+          ${status.ring_memory_limited ? ' · Limited by 32 MB budget' : nothing}</p>
+        <label>Lookback in minutes
+          <input type="number" inputmode="numeric" min="1" max="60" placeholder="All" .value=${live(this.lookback ?? '')} ?disabled=${!!this.pending}
+            @input=${event => {
+              // Browsers also report an empty string while editing an incomplete number.
+              this.lookback = event.target.validity?.badInput ? null : event.target.value;
+              this.requestUpdate();
+            }}>
+        </label>
+        ${invalid ? html`<p role="alert">Choose 1 to 60 whole minutes or leave blank for all history.</p>` : nothing}
+        <button class="record-action" ?disabled=${!!this.pending || invalid}
+          @click=${() => !invalid && this.command('save', minutes ? { lookback_minutes: minutes } : {})}>Save Recent History</button>
+      ` : nothing}
+    `;
+  }
+
+  marker() {
+    return html`
+      <label>Private note (optional)
+        <input type="text" maxlength="500" autocomplete="off" ?disabled=${!!this.pending}
+          .value=${live(this.note ?? '')} @input=${event => { this.note = event.target.value; }}>
+      </label>
+      <p>Do not enter credentials or identifiers.</p>
+      <button class="record-action" ?disabled=${!!this.pending}
+        @click=${() => this.command('mark', this.note ? { comment: this.note } : {})}>Mark Event</button>
     `;
   }
 
@@ -390,7 +452,7 @@ export class DiagnosticsView {
 
   saved(session) {
     const open = this.detail?.id === session.session_id;
-    const reasons = { completed: 'Completed', stopped: 'Stopped early', interrupted: 'Interrupted · Partial', error: 'Recording error' };
+    const reasons = { ring: session.truncated ? 'Recent history · Truncated' : 'Recent history', completed: 'Completed', stopped: 'Stopped early', interrupted: 'Interrupted · Partial', error: 'Recording error' };
     return html`
       <article>
         <div class="record-title">
@@ -402,6 +464,7 @@ export class DiagnosticsView {
           }}>${open ? 'Close' : 'Inspect'}</button>
         </div>
         <div>${reasons[session.reason]} · ${duration(session.duration_seconds)} · ${size(session.size_bytes)}</div>
+        ${session.ended_at ? html`<div>Until ${timestamp(session.ended_at)}</div>` : nothing}
         <div>${PROFILES[session.profile]} · ${session.protected ? 'Protected' : 'Unprotected'}</div>
         ${this.management(session)}
         <div class="record-stats">${counts(session)}</div>
@@ -419,6 +482,8 @@ export class DiagnosticsView {
       <section class="recording section">
         ${this.state.status.active ? this.active(this.state.status) : this.idle(this.state.settings)}
         ${message ? html`<p role="alert">${message}</p>` : nothing}
+        ${this.history(this.state.settings, this.state.status)}
+        ${this.state.status.active || this.state.settings.ring_enabled ? this.marker() : nothing}
         ${this.retention(this.state.settings)}
         <div class="section-header">Saved recordings <span>${size(this.state.status.storage_bytes)} used</span></div>
         ${this.state.recordings.length ? this.state.recordings.map(session => this.saved(session))

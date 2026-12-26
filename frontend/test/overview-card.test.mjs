@@ -2154,3 +2154,75 @@ test('A selected reading explains its previous decision with the original settin
   await control('Recorded row', '@change')({ target: { value: '2' } });
   assert.match(read(), /Settings unavailable/);
 });
+
+test('Diagnostics saves a selected history window and shows a private marker at its exact time', async t => {
+  const recorder = idle();
+  Object.assign(recorder.settings, { ring_enabled: false, ring_minutes: 15 });
+  const marker = {
+    sequence: 0, timestamp: '2026-10-25T01:03:04.123456+00:00', local_offset: '+01:00',
+    elapsed_seconds: 18, kind: 'marker', data: {}, private_note: 'Check the meter',
+  };
+  const { read, messages, control } = await diagnostics(t, ({ action, type, ...data }) => {
+    if (type === recordingType + '_details') return { rows: [marker], next_offset: null };
+    if (action === 'configure') Object.assign(recorder.settings, data);
+    if (recorder.settings.ring_enabled) {
+      Object.assign(recorder.status, { ring_coverage_seconds: 75.1, ring_memory_limited: true });
+    }
+    if (action === 'save') recorder.recordings = [{
+      ...completed, reason: 'ring', ended_at: '2026-10-25T01:03:18.123456+00:00', truncated: true,
+    }];
+    return structuredClone(recorder);
+  });
+  assert.doesNotMatch(read(), /Save Recent History|Mark Event/);
+  await control('Enable ring buffer')();
+  await control('Buffer duration', '@change')({ target: { value: '30' } });
+  assert.equal(recorder.settings.ring_minutes, 30);
+  assert.match(read(), /00:01:15 available.*32 MB/);
+  assert.match(read(), /credentials or identifiers/);
+  control('Private note', '@input')({ target: { value: marker.private_note } });
+  await control('Mark Event')();
+  assert.deepEqual(messages.find(m => m.action === 'mark'), {
+    type: recordingType, action: 'mark', comment: marker.private_note,
+  });
+  control('Lookback', '@input')({ target: { value: '3' } });
+  await control('Save Recent History')();
+  assert.deepEqual(messages.find(m => m.action === 'save'), {
+    type: recordingType, action: 'save', lookback_minutes: 3,
+  });
+  assert.match(read(), /Recent history · Truncated.*01:03:18.123456 UTC/);
+  assert.doesNotMatch(read(), /Check the meter/);
+  await control('Inspect')();
+  assert.match(read(), /01:03:04.123456 UTC.*Check the meter/);
+});
+
+test('Clearing the ring also resets the pending lookback and private note', async t => {
+  const recorder = idle();
+  Object.assign(recorder.settings, { ring_enabled: true, ring_minutes: 15 });
+  recorder.status.ring_coverage_seconds = 42;
+  const { read, messages, control } = await diagnostics(t, ({ action, type, ...data }) => {
+    if (action === 'configure') Object.assign(recorder.settings, data);
+    return structuredClone(recorder);
+  });
+  for (const value of ['3', '61']) {
+    control('Lookback', '@input')({ target: { value } });
+    control('Private note', '@input')({ target: { value: 'discard' } });
+    await control('Disable and clear ring buffer')();
+    await control('Enable ring buffer')();
+    assert.doesNotMatch(read(), /Choose 1 to 60/);
+    await control('Save Recent History')();
+    await control('Mark Event')();
+  }
+  assert.deepEqual(messages.filter(m => ['save', 'mark'].includes(m.action)),
+    ['save', 'mark', 'save', 'mark'].map(action => ({ type: recordingType, action })));
+});
+
+test('An incomplete numeric lookback does not save all buffered history', async t => {
+  const recorder = idle();
+  Object.assign(recorder.settings, { ring_enabled: true, ring_minutes: 5 });
+  recorder.status.ring_coverage_seconds = 42;
+  const { read, messages, control } = await diagnostics(t, () => recorder);
+  control('Lookback', '@input')({ target: { value: '', validity: { badInput: true } } });
+  assert.match(read(), /Choose 1 to 60/);
+  await control('Save Recent History')();
+  assert.ok(!messages.some(m => m.action === 'save'));
+});
