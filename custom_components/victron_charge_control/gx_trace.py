@@ -19,6 +19,7 @@ class GXTrace:
         self.previous_safety = None
         self.latest = {}
         self.suppressed = {}
+        self.rechecked = {}
 
     def safety(self, status: Status | None) -> None:
         """Capture changes even while control is Off or waiting for cleanup."""
@@ -67,18 +68,25 @@ class GXTrace:
         try:
             if transition == "suppressed":
                 role = context["role"]
-                evidence = self._reference() | context
+                previous = self.latest.get(role)
+                linked = command and previous and command.sequence == previous[0] and command.value == context["effective"]
+                evidence = self._reference() | context | {"command_id": previous[1]["command_id"] if linked else None}
                 if evidence == self.suppressed.get(role):
                     return
                 self.suppressed[role] = evidence
                 status = self.runtime.status
                 self.on_event("command", {
-                    **evidence, "command_id": None, "transition": transition,
+                    **evidence, "transition": transition,
                     "measured": self.power(status),
                     "limits": self.control.command_limits(status),
                     "observed": self._observation(status.readings[role] if status else None),
                 })
             else:
+                if transition == "recheck_verified":
+                    # The policy continues to accept the result on subsequent ticks.
+                    if self.rechecked.get(command.role) == command.sequence:
+                        return
+                    self.rechecked[command.role] = command.sequence
                 self.on_event("command", self._command(transition, command, **context))
         except Exception:
             self.on_event("command", None)

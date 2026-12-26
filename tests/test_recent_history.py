@@ -3,9 +3,11 @@
 import asyncio
 from datetime import datetime, timedelta
 import json
+import logging
 import shutil
 from threading import Event
 
+from aiohttp import ClientSession
 import pytest
 import voluptuous as vol
 from homeassistant.const import EVENT_CALL_SERVICE
@@ -22,7 +24,80 @@ from .test_gx_stop_rehearsal import wait_for_status
 from .test_recording import action, recording_rows, websocket
 
 
-async def test_markers_are_ordered_and_notes_are_private(controller_hass, gx, monkeypatch, caplog):
+MARKERS = "/api/victron_charge_control/markers"
+
+
+async def auth_headers(hass, user):
+    refresh = await hass.auth.async_create_refresh_token(user, client_id="https://example.test")
+    return {"Authorization": f"Bearer {hass.auth.async_create_access_token(refresh)}"}
+
+
+@pytest.fixture
+async def marker_api(controller_hass):
+    hass = controller_hass
+    owner = await hass.auth.async_create_user("Operator")
+    await hass.http.start()
+    try:
+        async with ClientSession(
+            base_url=f"http://127.0.0.1:{hass.http.server_port}", headers=await auth_headers(hass, owner)
+        ) as client:
+            yield client
+    finally:
+        await hass.http.stop()
+
+
+async def test_card_notes_stay_out_of_logs_and_websocket_frames(controller_hass, gx, marker_api, caplog):
+    hass = controller_hass
+    note = "private event description"
+    viewer = await hass.auth.async_create_user("Viewer")
+    denied = await auth_headers(hass, viewer)
+    async with bound_entry(hass, gx):
+        caplog.set_level(logging.DEBUG)
+        async with marker_api.post(MARKERS, json={"comment": note}) as response:
+            assert response.status == 400 and (await response.json())["code"] == "marker_inactive"
+        await action(hass, "start_recording")
+        for value in (note * 30, {"nested": note}):
+            async with marker_api.post(MARKERS, json={"comment": value}) as response:
+                assert response.status == 400 and note not in await response.text()
+        async with marker_api.post(MARKERS, json={"comment": note}, headers=denied) as response:
+            assert response.status == 403
+        async with marker_api.post(MARKERS, json={"comment": note}) as response:
+            assert response.status == 200 and note not in await response.text()
+        saved = await action(hass, "stop_recording")
+        session_id = saved["session_id"]
+        rows = await recording_rows(hass, session_id)
+        [marker] = [row for row in rows if row["kind"] == "marker"]
+        assert marker["has_note"] and note not in repr(rows)
+        params = {"session_id": session_id, "offset": marker["sequence"], "limit": 1}
+        async with marker_api.get(MARKERS, params=params, headers=denied) as response:
+            assert response.status == 403
+        async with marker_api.get(MARKERS, params=params) as response:
+            assert response.headers["Cache-Control"] == "no-store"
+            assert await response.json() == {str(marker["sequence"]): note}
+        async with marker_api.get(MARKERS, params=params | {"limit": 101}) as response:
+            assert response.status == 400
+        async with marker_api.get(MARKERS, params=params | {"session_id": "0" * 32}) as response:
+            assert response.status == 404
+        assert note not in caplog.text
+    async with marker_api.get(MARKERS, params=params) as response:
+        assert response.status == 404
+
+
+async def page_notes(client, session_id, offset):
+    async with client.get(MARKERS, params={"session_id": session_id, "offset": offset, "limit": 100}) as response:
+        assert response.status == 200
+        return await response.json()
+
+
+async def rows_with_notes(hass, client, session_id):
+    rows = await recording_rows(hass, session_id)
+    for offset in range(0, len(rows), 100):
+        for sequence, note in (await page_notes(client, session_id, offset)).items():
+            rows[int(sequence)]["private_note"] = note
+    return rows
+
+
+async def test_markers_are_ordered_and_notes_are_private(controller_hass, gx, marker_api, monkeypatch, caplog):
     hass = controller_hass
     note = "<private> unplugged"
     async with bound_entry(hass, gx):
@@ -37,7 +112,7 @@ async def test_markers_are_ordered_and_notes_are_private(controller_hass, gx, mo
         card = await websocket(hass, action="mark")
         assert card["success"]
         saved = await action(hass, "stop_recording")
-        rows = await recording_rows(hass, saved["session_id"])
+        rows = await rows_with_notes(hass, marker_api, saved["session_id"])
         first, second = [row for row in rows if row["kind"] == "marker"]
         assert first["sequence"] < second["sequence"]
         assert first["timestamp"] == second["timestamp"] == instant.isoformat(timespec="microseconds")
@@ -46,7 +121,7 @@ async def test_markers_are_ordered_and_notes_are_private(controller_hass, gx, mo
         assert note not in repr(events) + caplog.text + repr(hass.states.async_all())
 
 
-async def test_ring_opt_in_save_and_restart(controller_hass, gx):
+async def test_ring_opt_in_save_and_restart(controller_hass, gx, marker_api):
     hass = controller_hass
     async with bound_entry(hass, gx) as entry:
         initial = await action(hass, "recording_status")
@@ -63,7 +138,7 @@ async def test_ring_opt_in_save_and_restart(controller_hass, gx):
         saved = await action(hass, "save_ring_buffer", context=Context(parent_id="automation"))
         assert saved["reason"] == "ring" and saved["truncated"] and saved["lookback_minutes"] == 5
         assert saved["started_at"] <= saved["ended_at"] and note not in json.dumps(saved)
-        rows = await recording_rows(hass, saved["session_id"])
+        rows = await rows_with_notes(hass, marker_api, saved["session_id"])
         assert rows[0]["kind"] == "baseline" and rows[0]["elapsed_seconds"] == 0
         assert {row["kind"] for row in rows} >= {"settings", "safety"}
         assert [row["private_note"] for row in rows if row["kind"] == "marker"] == [note]
@@ -72,7 +147,7 @@ async def test_ring_opt_in_save_and_restart(controller_hass, gx):
         assert status["ring_enabled"] and status["ring_minutes"] == 5
         snapshot = (await websocket(hass, action="save", lookback_minutes=1))["result"]["recordings"][0]
         assert snapshot["lookback_minutes"] == 1 and snapshot["truncated"]
-        assert not any(row["kind"] == "marker" for row in await recording_rows(hass, snapshot["session_id"]))
+        assert not any(row["kind"] == "marker" for row in await rows_with_notes(hass, marker_api, snapshot["session_id"]))
         status = (await websocket(hass, action="configure", ring_enabled=False))["result"]["status"]
         assert status["ring_bytes"] == 0
         with pytest.raises(ServiceValidationError, match="empty"):
@@ -80,7 +155,7 @@ async def test_ring_opt_in_save_and_restart(controller_hass, gx):
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
-async def test_time_eviction_and_lookback_preserve_context(controller_hass, gx, monkeypatch):
+async def test_time_eviction_and_lookback_preserve_context(controller_hass, gx, marker_api, monkeypatch):
     hass = controller_hass
     await start(hass, gx)
     assert (await websocket(hass, action="configure", ring_enabled=True))["success"]
@@ -107,7 +182,7 @@ async def test_time_eviction_and_lookback_preserve_context(controller_hass, gx, 
         interval = datetime.fromisoformat(saved["ended_at"]) - datetime.fromisoformat(saved["started_at"])
         assert interval == timedelta(minutes=minutes)
         assert saved["samples"] and saved["dropped_samples"] > 0
-        rows = await recording_rows(hass, saved["session_id"])
+        rows = await rows_with_notes(hass, marker_api, saved["session_id"])
         assert [row["private_note"] for row in rows if row["kind"] == "marker"] == expected
         assert rows[0]["kind"] == "baseline" and rows[0]["data"]["mode"]["value"] == "off"
         assert rows[0]["timestamp"] == saved["started_at"]
@@ -118,9 +193,12 @@ async def test_time_eviction_and_lookback_preserve_context(controller_hass, gx, 
         assert any(r["kind"] == "command" and r["data"]["role"] == "ram" for r in prior)
         decision = next(r for r in prior if r["kind"] == "decision")
         assert any(r["kind"] == "settings" and r["data"]["revision"] == decision["data"]["revision"] for r in prior)
+        page = (await websocket(hass, "recording_details", session_id=saved["session_id"], limit=1))["result"]
+        assert page["preceding_decision"] == decision
+        assert page["revisions"][decision["data"]["revision"]]["values"]["control_mode"] == "off"
 
 
-async def test_memory_limit_shortens_coverage_without_losing_baseline(controller_hass, gx):
+async def test_memory_limit_shortens_coverage_without_losing_baseline(controller_hass, gx, marker_api):
     hass = controller_hass
     async with bound_entry(hass, gx):
         assert (await websocket(hass, action="configure", ring_enabled=True, ring_minutes=60))["success"]
@@ -139,13 +217,13 @@ async def test_memory_limit_shortens_coverage_without_losing_baseline(controller
         assert first[0]["kind"] == "baseline" and first[0]["data"]["mode"]["value"] == "off"
         assert {row["kind"] for row in first} >= {"settings", "safety", "marker"}
         assert "oldest" not in repr(first)
-        last = await websocket(hass, "recording_details", session_id=saved["session_id"], offset=saved["total_rows"] - 10)
-        assert any(row.get("private_note") == "newest" for row in last["result"]["rows"])
+        notes = await page_notes(marker_api, saved["session_id"], saved["total_rows"] - 10)
+        assert "newest" in notes.values()
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
 @pytest.mark.parametrize("ring_first", [False, True])
-async def test_overlapping_capture_keeps_one_stream(controller_hass, gx, ring_first):
+async def test_overlapping_capture_keeps_one_stream(controller_hass, gx, marker_api, ring_first):
     hass = controller_hass
     await start(hass, gx)
 
@@ -182,7 +260,7 @@ async def test_overlapping_capture_keeps_one_stream(controller_hass, gx, ring_fi
     assert [topic for topic in before if topic.endswith(RAM) and topic.startswith("W/")] == [
         f"W/aabbccddeeff/{RAM}", f"W/aabbccddeeff/{RAM}",
     ]
-    snapshots = [await recording_rows(hass, summary["session_id"]) for summary in [saved, timed]]
+    snapshots = [await rows_with_notes(hass, marker_api, summary["session_id"]) for summary in [saved, timed]]
     for rows in snapshots:
         assert [r["private_note"] for r in rows if r["kind"] == "marker"].count("both") == 1
         assert {r["kind"] for r in rows} >= {"settings", "safety", "command", "decision"}
@@ -207,14 +285,14 @@ async def test_history_fields_cannot_be_persisted_as_settings(controller_hass, g
         for value in ("a" * 501, {"nested": "note"}):
             with pytest.raises(vol.Invalid):
                 await action(hass, "mark_event", comment=value)
-            assert not (await websocket(hass, action="mark", comment=value))["success"]
+        assert not (await websocket(hass, action="mark", comment="unused"))["success"]
         for fields in ({"ring_minutes": 10}, {"ring_minutes": 5.0}, {"ring_enabled": 1},
                        {"comment": "must stay private"}, {"lookback_minutes": 1}):
             assert not (await websocket(hass, action="configure", **fields))["success"]
         assert "must stay private" not in repr(await websocket(hass))
 
 
-async def test_mark_during_slow_save_uses_action_time_and_next_window(controller_hass, gx, monkeypatch):
+async def test_mark_during_slow_save_uses_action_time_and_next_window(controller_hass, gx, marker_api, monkeypatch):
     hass = controller_hass
     async with bound_entry(hass, gx):
         assert (await websocket(hass, action="configure", ring_enabled=True))["success"]
@@ -236,5 +314,5 @@ async def test_mark_during_slow_save_uses_action_time_and_next_window(controller
                 resume.set()
                 before = await in_progress
         after = await action(hass, "save_ring_buffer")
-        assert "during save" not in repr(await recording_rows(hass, before["session_id"]))
-        assert "during save" in repr(await recording_rows(hass, after["session_id"]))
+        assert "during save" not in repr(await rows_with_notes(hass, marker_api, before["session_id"]))
+        assert "during save" in repr(await rows_with_notes(hass, marker_api, after["session_id"]))

@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from dev.gx.tests.test_protocol import RAM, connection
+from dev.gx.tests.test_protocol import RAM, connection, traffic
 
 from .test_gx_actions import OPTIMIZED, set_mode
 from .test_gx_flow import controller_hass as controller_hass, gx as gx
@@ -237,3 +237,30 @@ async def test_permanent_idle_request_retains_pre_step_value(controller_hass, gx
     assert idle["requested"] == 37 and idle["device"]["step"] == 10
     assert idle["effective"] == idle["observed"]["value"] == 30
     assert writes == [(PERMANENT, 30), (RAM, 30)]
+
+
+async def test_late_idle_recheck_keeps_original_timeout(controller_hass, gx):
+    hass = controller_hass
+    await start(hass, gx)
+    await action(hass, "start_recording", profile="long_term")
+    await gx.control(write_mode="timeout")
+    await set_mode(hass, "manual")
+    await wait_for_status(hass, lambda s: s["commands"]["permanent"]["state"] == "timeout")
+    await gx.control(write_mode="normal")
+    before = len(traffic(gx))
+    async with connection(gx, "late-setting") as publisher:
+        publisher.publish(f"W/aabbccddeeff/{PERMANENT}", '{"value":0}')
+        await wait_for_status(hass, lambda s: s["observed"]["ram"] == 0)
+    assert sum(topic == f"R/aabbccddeeff/{PERMANENT}" for _, topic in traffic(gx)[before:]) == 1
+    rows = await saved_rows(hass)
+    timeout, recheck, observed = [
+        item for item in commands(rows, "permanent")
+        if item["transition"] in ("timeout", "recheck", "recheck_verified")
+    ]
+    assert timeout["transition"] == "timeout" and not timeout["observed"]
+    assert recheck["transition"] == "recheck" and observed["transition"] == "recheck_verified"
+    assert recheck["observed"]["received_at"] < observed["observed"]["received_at"]
+    assert observed["state"] == "timeout" and observed["observed"]["value"] == 0
+    assert timeout["command_id"] == recheck["command_id"] == observed["command_id"]
+    assert not commands(rows, "permanent", "confirmed")
+    assert all(item["command_id"] == timeout["command_id"] for item in commands(rows, "permanent", "suppressed"))

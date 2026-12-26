@@ -16,7 +16,7 @@ from homeassistant.util import dt as dt_util
 from .const import DOMAIN
 from .victron.status import gx_status
 from .forecast import ForecastSnapshot
-from .recording import COMMENT, LOOKBACK, OPTIONS, RecordingError, whole_number
+from .recording import LOOKBACK, OPTIONS, RecordingError, whole_number
 from .services import _get_coordinator
 
 RECORDING_COMMAND = f"{DOMAIN}/recording"
@@ -37,7 +37,6 @@ def async_register_commands(hass: HomeAssistant) -> None:
             vol.Optional("ring_enabled"): bool,
             vol.Optional("ring_minutes"): vol.All(whole_number, vol.In([5, 15, 30, 60])),
             vol.Optional("lookback_minutes"): LOOKBACK,
-            vol.Optional("comment"): COMMENT,
             **OPTIONS,
             vol.Optional("retention_days"): vol.All(whole_number, vol.Range(min=1, max=30)),
             vol.Optional("storage_limit_mb"): vol.All(whole_number, vol.Range(min=100, max=2000)),
@@ -157,6 +156,10 @@ async def websocket_recording(
     action = "details" if msg["type"] == DETAILS_COMMAND else msg.get("action", "status")
     try:
         result = await recorder.execute(action, fields, card=True)
+        if action == "details":
+            for row in result["rows"]:
+                if row.pop("private_note", None):
+                    row["has_note"] = True
     except RecordingError as err:
         connection.send_error(msg["id"], err.code, str(err))
     else:

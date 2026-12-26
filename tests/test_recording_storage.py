@@ -266,21 +266,61 @@ async def test_mid_capture_permission_failure_preserves_evidence(controller_hass
         assert await recording_rows(hass, started["session_id"])
 
 
-async def test_missing_deadline_does_not_restart_or_block_controller(controller_hass, gx, tmp_path):
+@pytest.mark.parametrize("damage", [
+    "json_remove(summary, '$.deadline')",
+    "json_remove(summary, '$.duration_seconds')",
+    "json_set(summary, '$.duration_seconds', -1)",
+    "json_set(summary, '$.duration_seconds', 'invalid')",
+    "json_set(summary, '$.duration_seconds', 99999)",
+    "json_remove(summary, '$.dropped_events')",
+    "json_remove(summary, '$.size_bytes')",
+    "json_remove(summary, '$.samples')",
+    "json_remove(summary, '$.expected_samples')",
+    "json_remove(summary, '$.started_at')",
+    "json_remove(summary, '$.session_id')",
+    "json_remove(summary, '$.total_rows')",
+    "json_remove(summary, '$.reason')",
+])
+async def test_damaged_checkpoint_does_not_restart_or_block_controller(controller_hass, gx, tmp_path, damage):
     hass = controller_hass
     async with bound_entry(hass, gx) as entry:
         started = await action(hass, "start_recording")
         await hass.config_entries.async_unload(entry.entry_id)
 
-        def remove_deadline():
+        def damage_checkpoint():
             path = next((tmp_path / f".{DOMAIN}").glob("*.sqlite"))
             with sqlite3.connect(path) as db:
-                db.execute("UPDATE sessions SET summary = json_remove(summary, '$.deadline')")
+                db.execute(f"UPDATE sessions SET summary = {damage}")
             db.close()
 
-        await asyncio.to_thread(remove_deadline)
+        await asyncio.to_thread(damage_checkpoint)
         assert await hass.config_entries.async_setup(entry.entry_id)
         saved = await action(hass, "recording_status")
         assert not saved["active"] and saved["reason"] == "interrupted" and saved["unknown_loss"]
         assert await recording_rows(hass, started["session_id"])
         assert (await status(hass))["mode"] == "off"
+
+
+async def test_corrupt_middle_block_preserves_readable_prefix(controller_hass, gx, tmp_path):
+    hass = controller_hass
+    async with bound_entry(hass, gx) as entry:
+        await action(hass, "start_recording")
+        for _ in range(70):
+            await action(hass, "mark_event")
+        saved = await action(hass, "stop_recording")
+        await hass.config_entries.async_unload(entry.entry_id)
+
+        def damage_middle():
+            path = next((tmp_path / f".{DOMAIN}").glob("*.sqlite"))
+            with sqlite3.connect(path) as db:
+                db.execute("UPDATE evidence SET payload = x'789c' WHERE last_row = "
+                           "(SELECT last_row FROM evidence ORDER BY last_row DESC LIMIT 1 OFFSET 1)")
+            db.close()
+
+        await asyncio.to_thread(damage_middle)
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        partial = await action(hass, "recording_status")
+        assert partial["reason"] == "interrupted" and partial["unknown_loss"]
+        rows = await recording_rows(hass, saved["session_id"], limit=50)
+        assert len(rows) == partial["total_rows"] < saved["total_rows"]
+        assert rows[0]["kind"] == "baseline" and rows[-1]["kind"] == "marker"

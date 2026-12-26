@@ -3,6 +3,7 @@ import { html, nothing } from 'lit';
 import { live } from 'lit/directives/live.js';
 import { WebSocketPoller } from './websocket-poller.mjs';
 
+const MARKERS = 'victron_charge_control/markers';
 const RECORDING_TYPE = 'victron_charge_control/recording';
 
 const RECORDING_ERRORS = new Map([
@@ -156,9 +157,9 @@ function decisionEvidence(page, index) {
   `;
 }
 
-function evidence({ kind, data, private_note }) {
+function evidence({ kind, data, has_note }, note) {
   if (kind === 'marker') return html`<strong>Event marker</strong>
-    ${private_note ? html`<p class="record-note">${private_note}</p>` : nothing}`;
+    ${has_note ? html`<p class="record-note">${note ?? 'Private note unavailable.'}</p>` : nothing}`;
   if (kind === 'decision') return nothing;
   if (kind === 'settings') return settingsEvidence(data);
   if (kind === 'command' || kind === 'safety') return gxEvidence({ kind, data }, timestamp);
@@ -179,7 +180,8 @@ function counts(row) {
 }
 
 export class DiagnosticsView {
-  constructor(callWS, requestUpdate, connection) {
+  constructor(callWS, callApi, requestUpdate, connection) {
+    this.callApi = callApi;
     this.callWS = callWS;
     this.requestUpdate = requestUpdate;
     this.poller = new WebSocketPoller(
@@ -222,7 +224,9 @@ export class DiagnosticsView {
     this.requestUpdate();
     try {
       const type = ['protect', 'unprotect', 'delete'].includes(action) ? RECORDING_TYPE + '_manage' : RECORDING_TYPE;
-      const result = await this.callWS({ type, action, ...fields });
+      const result = action === 'mark' && fields.comment
+        ? await this.callApi('POST', MARKERS, fields)
+        : await this.callWS({ type, action, ...fields });
       if (this.pending !== pending) return;
       this.setState(result);
       if (action === 'mark') this.note = '';
@@ -303,6 +307,10 @@ export class DiagnosticsView {
     this.requestUpdate();
     try {
       detail.page = await this.callWS({ type: RECORDING_TYPE + '_details', session_id: id, offset, limit: PAGE_SIZE });
+      if (this.detail === detail && detail.page.rows.some(row => row.has_note)) {
+        const path = `${MARKERS}?session_id=${encodeURIComponent(id)}&offset=${offset}&limit=${PAGE_SIZE}`;
+        detail.notes = await this.callApi('GET', path).catch(() => null);
+      }
     } catch {
       detail.error = true;
     }
@@ -354,7 +362,7 @@ export class DiagnosticsView {
       ${row.context ? html`<p>Context from before the recording window</p>` : nothing}
       <p>${timestamp(row.timestamp)} · Local UTC${row.local_offset}</p>
       ${decisionEvidence(page, index)}
-      ${evidence(row)}
+      ${evidence(row, detail.notes?.[row.sequence])}
     `;
   }
 
