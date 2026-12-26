@@ -62,10 +62,14 @@ class Archive:
         self.unknown_loss = False
         self.file = None
 
-    def rows(self, kind=None):
-        sequence = 0
-        for last, payload in self.store.payloads(self.session):
+    def rows(self, kind=None, offset=0, through=None):
+        sequence = offset
+        for last, payload in self.store.payloads(self.session, offset):
             for row in decode(payload):
+                if offset and row["sequence"] < offset:
+                    continue
+                if through is not None and sequence > through:
+                    return
                 if row["sequence"] != sequence:
                     raise ValueError
                 sequence += 1
