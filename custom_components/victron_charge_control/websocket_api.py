@@ -14,14 +14,18 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
-from .victron.status import gx_status
+from .export_api import instant
 from .forecast import ForecastSnapshot
 from .recording import LOOKBACK, RecordingError
-from .recording_store import SETTINGS
+from .recording_chart import investigate
+from .recording_store import SETTINGS, whole_number
 from .services import _get_coordinator
+from .victron.status import gx_status
 
 RECORDING_COMMAND = f"{DOMAIN}/recording"
 MANAGE_COMMAND = f"{DOMAIN}/recording_manage"
+CHART_COMMAND = f"{DOMAIN}/recording_chart"
+POINT_COMMAND = f"{DOMAIN}/recording_point"
 DETAILS_COMMAND = f"{DOMAIN}/recording_details"
 COMMAND = "victron_charge_control/solar_forecast"
 GX_COMMAND = f"{DOMAIN}/gx_control_status"
@@ -57,6 +61,21 @@ def async_register_commands(hass: HomeAssistant) -> None:
             vol.Optional("limit", default=100): vol.All(int, vol.Range(min=1, max=100)),
         }),
     )
+    cursor = {
+        vol.Exclusive("at", "cursor"): vol.All(str, instant),
+        vol.Exclusive("sequence", "cursor"): vol.All(whole_number, vol.Range(min=0, max=2**31 - 1)),
+    }
+    for command, extra in ((CHART_COMMAND, {}), (POINT_COMMAND, cursor)):
+        websocket_api.async_register_command(
+            hass, command, websocket_recording,
+            websocket_api.BASE_COMMAND_MESSAGE_SCHEMA.extend({
+                "type": command,
+                vol.Required("session_id"): vol.Match(r"^[0-9a-f]{32}$"),
+                vol.Optional("start"): vol.All(str, instant),
+                vol.Optional("end"): vol.All(str, instant),
+                **extra,
+            }),
+        )
     websocket_api.async_register_command(
         hass, COMMAND, websocket_solar_forecast,
         websocket_api.BASE_COMMAND_MESSAGE_SCHEMA.extend({"type": COMMAND}),
@@ -151,7 +170,10 @@ async def websocket_recording(
     fields = {k: v for k, v in msg.items() if k not in ("type", "id", "action")}
     action = "details" if msg["type"] == DETAILS_COMMAND else msg.get("action", "status")
     try:
-        result = await recorder.execute(action, fields, card=True)
+        if msg["type"] in (CHART_COMMAND, POINT_COMMAND):
+            result = await investigate(recorder, fields, point=msg["type"] == POINT_COMMAND)
+        else:
+            result = await recorder.execute(action, fields, card=True)
         if action == "details":
             for row in result["rows"]:
                 if row.pop("private_note", None):

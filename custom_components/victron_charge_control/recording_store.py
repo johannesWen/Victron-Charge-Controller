@@ -404,11 +404,10 @@ class RecordingStore:
                 "SELECT CAST(summary AS BLOB) FROM sessions WHERE id=?", (session["session_id"],),
             ).fetchone()[0]
 
-    def payloads(self, session):
+    def payloads(self, session, offset=0):
         """Read a completed recording in short transactions, releasing writers between blocks."""
         self._check_path()
         with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
-            offset = 0
             while offset < session["total_rows"]:
                 blocks = db.execute(
                     "SELECT last_row, payload FROM evidence WHERE id=? AND last_row>=? AND last_row<? "
