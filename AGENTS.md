@@ -1,5 +1,38 @@
 # Repository agent instructions
 
+## Start here for every task
+
+1. Read the [knowledge index](knowledge/README.md). Pick the route for the
+   task or file and load only the relevant topics. Follow links into the
+   implementation, callers and tests before relying on a description.
+2. Before changing SOC, setpoints, scheduling, persisted control state, sensor
+   validity, GX communication or control timing, read the
+   [invariants](knowledge/safety/invariants.md),
+   [failure modes](knowledge/safety/failure-modes.md) and
+   [change checklist](knowledge/safety/change-checklist.md).
+3. Check intent against the applicable requirements, decisions and boundary
+   tests. When sources disagree, investigate the discrepancy. Report unresolved
+   conflicts and avoid encoding a suspected defect as the intended rule.
+4. Make the smallest complete change, check affected callers and run the
+   relevant validation below. Keep all hardware tests on isolated simulators.
+
+## Keep knowledge current
+
+- Every agent assesses knowledge impact before finishing. For features, changes
+  to rules, interfaces, persistence, dependencies, tests, builds or releases,
+  update affected topics and links in the same change. Check moved paths on
+  refactors and remove obsolete guidance when removing features.
+- Use the [authoring guide](knowledge/maintenance/contributing.md) for new
+  decisions and recurring pitfalls. Prefer updating a single existing source.
+  Correct stale claims you encounter, consolidate duplication and keep
+  historical decisions linked to their successors.
+- Run `python .github/scripts/validate_knowledge.py` after knowledge, entry
+  point or linked path changes. Review the diff for accuracy. Use the
+  [audit procedure](knowledge/maintenance/audit.md) for deeper checks.
+- Include **Knowledge impact** in the handoff or PR description. Name updated
+  topics and why they changed, or give a short reason no update was needed.
+  For read-only work, report any gaps without editing files.
+
 ## GitHub pull request labels
 
 When opening or updating a PR, read the current labels on every issue the PR
