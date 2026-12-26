@@ -750,7 +750,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             return MISSING
         return status.grid_power if role == "grid_power" else status.readings[role]
 
-    def _report_time(self, stamp: float) -> datetime:
+    def gx_report_time(self, stamp: float) -> datetime:
         # Keep identical timestamps stable across subsequent snapshots and align
         # GX monotonic time with last_reported from an optional external meter.
         if self._clock_origin is None:
@@ -797,7 +797,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             reading = self.gx_reading(role)
             if reading.value is None:
                 return None
-            return PowerReport(reading.value, self._report_time(reading.received_at))
+            return PowerReport(reading.value, self.gx_report_time(reading.received_at))
         state = self.hass.states.get(self._grid_power_entity)
 
         if state is None or state.attributes.get("unit_of_measurement") not in ("W", "kW"):
@@ -1084,6 +1084,17 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         ):
             return "grid_and_battery"
         return "battery_only"
+
+    @property
+    def feedback_reports(self) -> tuple[PowerReport | None, PowerReport | None]:
+        """Last accepted battery and optional meter reports, independent of newer inputs."""
+        if self._battery_feedback is None:
+            return None, None
+        grid, battery = self._battery_feedback
+        return (
+            PowerReport(battery, self._battery_last_report),
+            PowerReport(grid, self._grid_last_report) if self._grid_last_report else None,
+        )
 
     @property
     def battery_feedback_status(self) -> str:
@@ -2979,7 +2990,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def _ram_sent(self, previous: float | None, target: int, sent_at: float) -> None:
         """Only use actual bounded sends as the reference for measured feedback."""
         action = ACTION_IDLE if self._control.mode == MODE_OFF else self._ram_action
-        now = self._report_time(sent_at)
+        now = self.gx_report_time(sent_at)
         if previous is None:
             previous = self._last_applied_setpoint
         if target != previous and (action == ACTION_IDLE or target == 0):

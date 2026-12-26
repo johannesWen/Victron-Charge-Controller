@@ -11,9 +11,12 @@ from homeassistant.helpers.event import async_track_state_change_event, async_tr
 from homeassistant.util import dt as dt_util
 
 from .const import CONTROL_MODES
-from .coordinator import MAX_POWER_REPORT_AGE, VictronChargeControlCoordinator
+from .coordinator import MAX_POWER_REPORT_AGE, PowerReport, VictronChargeControlCoordinator
 from .forecast import ForecastSnapshot
-from .victron.metrics import MISSING, ROLES, SERVICES, Reading, Status
+from .victron.metrics import MISSING, ROLES, SERVICES, Reading, Reports, Status, grid_power
+
+
+PHASE_ROLES = ("phases", "L1", "L2", "L3")
 
 
 def _utc(stamp: datetime | None) -> str | None:
@@ -59,6 +62,16 @@ def _external(role, state, stamp):
     return _value(
         value, unit, source="ha", state=quality, reported=stamp, received=stamp,
         age=age.total_seconds() if age is not None else None,
+    )
+
+
+def _feedback(report: PowerReport | None, source: str) -> dict:
+    if report is None:
+        return _value(None, "W", state="inactive")
+    return _value(
+        report.watts, "W", source=source, received=report.reported,
+        reported=report.reported if source == "ha" else None,
+        age=(dt_util.utcnow() - report.reported).total_seconds(),
     )
 
 
@@ -109,8 +122,9 @@ class Measurements:
         self.grid_source = source if source in ("meter", "phases", "external", "none") else None
         count = binding.get("phase_count")
         self.phase_count = int(count) if source == "phases" and count in ("1", "3") else None
+        self.binding = binding
+        self.phases = Reports(self.runtime.control.now)
         self.on_change = on_change
-        self.origin = dt_util.utcnow() - timedelta(seconds=self.runtime.control.now())
 
         self.external = {
             role: entity for role, entity in (
@@ -161,11 +175,13 @@ class Measurements:
         if (role := self.roles.get(path)) is None:
             return None
         event = {role: self._gx(role, reading, True)}
-        if (
-            (self.grid_source == "phases" and role in ("phases", "L1", "L2", "L3"))
-            or (self.grid_source == "meter" and role == "meter_power")
-        ) and (status := self.runtime.status):
-            event["grid_power"] = self._gx("grid_power", status.grid_power, True)
+        if self.grid_source == "meter" and role == "meter_power":
+            event["grid_power"] = event[role]
+        elif self.grid_source == "phases" and role in PHASE_ROLES:
+            # During synchronization the client cache already holds later reports.
+            self.phases.readings[path] = reading
+            delivered = {key: self.phases.read(key) for key in PHASE_ROLES}
+            event["grid_power"] = self._gx("grid_power", grid_power(self.binding, delivered), True)
         return event
 
     def _gx(self, role: str, reading: Reading, connected: bool) -> dict:
@@ -174,7 +190,7 @@ class Measurements:
         return _value(
             reading.value, "W" if role == "grid_power" else ROLES[role].unit,
             source="gx", state=state if connected else "disconnected",
-            received=self.origin + timedelta(seconds=stamp) if stamp is not None else None,
+            received=self.coordinator.gx_report_time(stamp) if stamp is not None else None,
             age=self.runtime.control.now() - stamp if stamp is not None else None,
         )
 
@@ -184,6 +200,7 @@ class Measurements:
         forecast = coordinator.forecast_coordinator.data
         channels = self.runtime.channels
         feedback = coordinator.feedback_source
+        battery, grid = coordinator.feedback_reports
         return {
             "mode": _value(coordinator.control_mode if coordinator.control_mode in CONTROL_MODES else None),
             "min_soc": _value(coordinator.min_soc, "%"),
@@ -197,6 +214,8 @@ class Measurements:
             "gx_connected": _value(bool(status)),
             "hub_connected": _value(channels["hub"]),
             "observer_connected": _value(channels["observer"]),
+            "feedback_battery_power": _feedback(battery, "gx"),
+            "feedback_grid_power": _feedback(grid, "ha" if coordinator.grid_power_entity else "gx"),
             "feedback_status": _value(coordinator.battery_feedback_status),
             "feedback_source": _value(feedback, state=None if feedback else "inactive"),
             "grid_consumer_offset": _value(coordinator.grid_consumer_offset, "W"),
@@ -217,10 +236,30 @@ class Measurements:
         current = self._derived(status)
         changed = {
             role: item for role, item in current.items()
-            if any(item[key] != self.previous[role][key] for key in ("value", "state", "reported_at"))
+            if any(item[key] != self.previous[role][key] for key in ("value", "state", "reported_at", "received_at"))
         }
         if "gx_connected" in changed and not status:
             changed.update(self._native(status))
+            self.phases.readings.clear()
+        # Reports (including equal values) record recovery. Expiry has no report
+        # of its own, so observe it independently on existing controller updates.
+        stale = set()
+        if status:
+            readings = status.readings
+            if "grid_power" not in self.external:
+                readings = readings | {"grid_power": status.grid_power}
+            for role, reading in readings.items():
+                if role not in self.external and reading.state == "stale":
+                    stale.add(role)
+                    if role not in self.stale:
+                        changed[role] = self._gx(role, reading, True)
+        if entity := self.external.get("grid_power"):
+            state = self.coordinator.hass.states.get(entity)
+            if state and (grid := _external("grid_power", state, state.last_reported))["state"] == "stale":
+                stale.add("grid_power")
+                if "grid_power" not in self.stale:
+                    changed["grid_power"] = grid
+        self.stale = stale
         self.previous = current
         return changed
 
@@ -236,8 +275,6 @@ class Measurements:
     def snapshot(self) -> dict:
         status = self.runtime.status
         current = self._derived(status)
-        if self.previous is None:
-            self.previous = current
         data = {
             **current,
             **self._native(status),
@@ -250,4 +287,9 @@ class Measurements:
         for role, entity in self.external.items():
             state = self.coordinator.hass.states.get(entity)
             data[role] = _external(role, state, state.last_reported if state else self.removed.get(entity))
+        if self.previous is None:
+            self.previous = current
+            if status and self.grid_source == "phases":
+                self.phases.readings.update({ROLES[role].path: status.readings[role] for role in PHASE_ROLES})
+            self.stale = {role for role, item in data.items() if item["state"] == "stale"}
         return data

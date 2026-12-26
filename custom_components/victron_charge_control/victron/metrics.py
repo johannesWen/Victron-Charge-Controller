@@ -179,7 +179,7 @@ class Reports:
             role for role, definition in ROLES.items()
             if definition.required and readings[role].state not in ("valid", "inactive")
         ]
-        return Status(readings, blockers, _grid_power(binding, readings), check_guards(readings))
+        return Status(readings, blockers, grid_power(binding, readings), check_guards(readings))
 
 
 MISSING = Reading("missing", None, None, None, None)
@@ -208,7 +208,7 @@ class Status:
         return errors
 
 
-def _grid_power(binding: dict, readings: dict[str, Reading]) -> Reading:
+def grid_power(binding: dict, readings: dict[str, Reading]) -> Reading:
     """A phase sum is only as fresh as the oldest contributing power report."""
     if binding.get("grid_source") == "meter":
         return readings["meter_power"]

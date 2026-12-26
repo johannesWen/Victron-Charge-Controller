@@ -71,7 +71,7 @@ All three actions return operational fields only when a response is requested.
 
 - `active`, `session_id`, `started_at`, `deadline`, `profile`, `duration_minutes`, `elapsed_seconds` and `remaining_seconds` describe timing. Check `active` before using the deadline. The final `reason` is `completed`, `stopped`, `interrupted` or `error`.
 - Compare `samples` with `expected_samples`. A sample is due at each full interval after the starting state. Unavailable inputs still count as recorded samples. A missing row increments `dropped_samples`. Missing changes count separately in `dropped_events`. A true `unknown_loss` means additional losses cannot be counted reliably.
-- `size_bytes` measures compressed session data. `storage_bytes` includes the database and indexes. `recording_count` counts saved sessions. Check `last_error` for recording failures independently of GX control status.
+- `size_bytes` measures compressed session data. `storage_bytes` includes the database and indexes. `recording_count` counts saved sessions. Check `last_error` for recording failures independently of GX control status. Automations can use `last_error_code` to distinguish failures without matching message text.
 
 ### Storage and interruptions
 

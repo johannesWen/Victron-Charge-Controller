@@ -1970,7 +1970,7 @@ test('Diagnostics reports a duplicate start without losing the running session o
   const { control, read } = await diagnostics(t, ({ action }) => {
     if (action === 'start') {
       recorder.status = activeRecording;
-      throw { code: 'recording_error', message: 'A recording is already running' };
+      throw { code: 'recording_already_running', message: 'private-error' };
     }
     if (action === 'stop') throw new Error('private-error');
     return structuredClone(recorder);
@@ -1985,9 +1985,14 @@ test('Diagnostics reports a duplicate start without losing the running session o
 
 test('Diagnostics reports storage errors separately from GX status and rejects invalid durations locally', async t => {
   const recorder = idle();
-  recorder.status.last_error = 'Insufficient recording space';
+  recorder.status.last_error_code = 'recording_insufficient_space';
+  recorder.status.last_error = 'private-error';
   const { control, read, messages } = await diagnostics(t, () => recorder);
   assert.match(read(), /GX offline.*Insufficient recording space/);
+  assert.doesNotMatch(read(), /private-error/);
+  recorder.status.last_error_code = 'private-error-code';
+  assert.match(read(), /Recording failed/);
+  assert.doesNotMatch(read(), /private-error/);
   const duration = control('Duration in minutes', '@change');
   for (const value of ['14', '1441', '120.5', '']) {
     await duration({ target: { value } });

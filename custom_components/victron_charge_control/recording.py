@@ -37,6 +37,27 @@ OPTIONS = {
 ACTIONS = {"start_recording": "start", "stop_recording": "stop", "recording_status": "status"}
 
 
+ERROR_MESSAGES = {
+    "recording_insufficient_space": "Insufficient recording space",
+    "recording_storage_unavailable": "Recording storage unavailable",
+    "recording_shutting_down": "Controller is shutting down",
+    "recording_not_found": "Recording not found",
+    "recording_already_running": "A recording is already running",
+    "recording_limit_reached": "Recording limit reached",
+    "recording_invalid_settings": "Settings require configure or start",
+    "recording_inactive": "No active recording",
+    "recording_start_failed": "Could not start recording",
+}
+
+
+class RecordingError(ServiceValidationError):
+    """Expose a stable reason to the card and a readable message to HA actions."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(ERROR_MESSAGES[code])
+
+
 class Recorder:
     """Serialize actions while keeping control callbacks independent of disk I/O."""
 
@@ -53,7 +74,7 @@ class Recorder:
         self.settings = {"duration_minutes": 60, "profile": "high_detail"}
         self.recordings: list[dict] = []
         self.current: dict | None = None
-        self.error: str | None = None
+        self.error_code: str | None = None
         for service, operation in ACTIONS.items():
             async_register_admin_service(
                 self.hass, DOMAIN, service, self._service,
@@ -80,18 +101,21 @@ class Recorder:
         try:
             return await self.hass.async_add_executor_job(operation, *args)
         except OverflowError:
-            self.error = "Insufficient recording space"
+            self.error_code = "recording_insufficient_space"
         except (OSError, sqlite3.Error, zlib.error, KeyError, ValueError, TypeError):
-            self.error = "Recording storage unavailable"
-        raise ServiceValidationError(self.error)
+            self.error_code = "recording_storage_unavailable"
+        raise RecordingError(self.error_code)
 
     async def execute(self, operation: str, options: dict, *, card: bool = False) -> dict:
         if operation == "status" and self.loaded and not options:
             # Progress and losses must remain visible even if an executor write stalls.
             return self._status(card)
+        # A previous batch may still hold the lock. Stop observing immediately.
+        if operation == "stop" and not options and self.current and not self.closed:
+            self._end_capture("stopped")
         async with self.lock:
             if self.closed:
-                raise ServiceValidationError("Controller is shutting down")
+                raise RecordingError("recording_shutting_down")
             if not self.loaded:
                 try:
                     stored, self.recordings = await self._io(self.store.load)
@@ -100,22 +124,22 @@ class Recorder:
                         raise
                 else:
                     self.settings.update(stored)
-                    self.error = None
+                    self.error_code = None
                     self.loaded = True
             if operation == "details":
                 if not any(item["session_id"] == options["session_id"] for item in self.recordings):
-                    raise ServiceValidationError("Recording not found")
+                    raise RecordingError("recording_not_found")
                 return await self._io(
                     self.store.page, options["session_id"], options["offset"], options["limit"]
                 )
             if operation == "start" and self.current:
-                raise ServiceValidationError("A recording is already running")
+                raise RecordingError("recording_already_running")
             if operation == "start" and len(self.recordings) >= MAX_RECORDINGS:
-                self.error = "Recording limit reached"
-                raise ServiceValidationError(self.error)
+                self.error_code = "recording_limit_reached"
+                raise RecordingError(self.error_code)
             if card and options:
                 if operation not in {"configure", "start"}:
-                    raise ServiceValidationError("Settings require configure or start")
+                    raise RecordingError("recording_invalid_settings")
                 settings = self.settings | options
                 await self._io(self.store.configure, settings)
                 self.settings = settings
@@ -123,7 +147,7 @@ class Recorder:
                 await self._start(self.settings | options)
             elif operation == "stop":
                 if not self.current:
-                    raise ServiceValidationError("No active recording")
+                    raise RecordingError("recording_inactive")
                 await self._finish("stopped")
             return self._status(card)
 
@@ -132,7 +156,8 @@ class Recorder:
 
     def _status(self, card: bool) -> dict:
         session = self.current or (self.recordings[0] if self.recordings else {})
-        elapsed = self._elapsed() if self.current else session.get("duration_seconds", 0)
+        collecting = self.current and not session["reason"]
+        elapsed = self._elapsed() if collecting else session.get("duration_seconds", 0)
         status = {
             **self.settings,
             "session_id": None, "started_at": None, "deadline": None,
@@ -141,10 +166,11 @@ class Recorder:
             **session,
             "active": bool(self.current),
             "elapsed_seconds": elapsed,
-            "remaining_seconds": max(0, math.ceil(self.duration - elapsed)) if self.current else 0,
+            "remaining_seconds": max(0, math.ceil(self.duration - elapsed)) if collecting else 0,
             "recording_count": len(self.recordings),
             "storage_bytes": self.store.size,
-            "last_error": self.error,
+            "last_error": ERROR_MESSAGES.get(self.error_code),
+            "last_error_code": self.error_code,
         }
         if card:
             return {"settings": self.settings, "status": status, "recordings": self.recordings}
@@ -156,7 +182,7 @@ class Recorder:
         self.duration = settings["duration_minutes"] * 60
         self.interval = INTERVALS[settings["profile"]]
         self.zone = ZoneInfo(self.hass.config.time_zone)
-        self.error = None
+        self.error_code = None
         self.source = None
         try:
             self.source = Measurements(self.coordinator, self._change)
@@ -165,8 +191,8 @@ class Recorder:
         except Exception:
             if self.source:
                 self.source.stop()
-            self.error = "Could not start recording"
-            raise ServiceValidationError(self.error) from None
+            self.error_code = "recording_start_failed"
+            raise RecordingError(self.error_code) from None
         self.current = {
             **settings, "session_id": uuid4().hex,
             "started_at": now.isoformat(timespec="microseconds"),
@@ -183,10 +209,12 @@ class Recorder:
         self.unsubscribe = self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self._shutdown)
         self.timer = self.hass.loop.call_at(self.start_time + 1, self._tick)
         if not await self._write():
-            raise ServiceValidationError(self.error)
+            raise RecordingError(self.error_code)
 
     async def _shutdown(self, _event=None) -> None:
         self.closed = True
+        if self.current:
+            self._end_capture("interrupted")
         async with self.lock:
             if self.current:
                 await self._finish("interrupted")
@@ -237,7 +265,8 @@ class Recorder:
         first = (self.current["expected_samples"] + 1) * self.interval
         self.current["expected_samples"] = expected
         data = None
-        if len(self.pending) < MAX_PENDING and self._elapsed() < self.duration + self.interval:
+        # Allow one scheduler tick of jitter, independent of the sampling profile.
+        if len(self.pending) < MAX_PENDING and self._elapsed() < self.duration + 1:
             try:
                 data = self.source.snapshot()
             except Exception:
@@ -253,11 +282,12 @@ class Recorder:
 
     def _tick(self) -> None:
         """Align timers to the monotonic start, independent of writer latency."""
-        elapsed = min(self._elapsed(), self.duration)
-        self._sample(elapsed)
+        elapsed = self._elapsed()
         if elapsed >= self.duration:
+            self._end_capture("completed")
             self.hass.async_create_task(self._complete(self.current))
             return
+        self._sample(elapsed)
         self.timer = self.hass.loop.call_at(self.start_time + int(elapsed) + 1, self._tick)
         if self.pending or self.gap:
             self._schedule_write()
@@ -269,14 +299,15 @@ class Recorder:
 
     async def _flush(self, session: dict) -> None:
         async with self.lock:
-            if self.current is session:
+            if self.current is session and not session["reason"]:
                 await self._write()
                 self.writing = False
 
     async def _write(self) -> bool:
-        elapsed = min(self.duration, self._elapsed())
-        self._flush_gap(elapsed)
-        self.current["duration_seconds"] = elapsed
+        if not self.current["reason"]:
+            elapsed = min(self.duration, self._elapsed())
+            self._flush_gap(elapsed)
+            self.current["duration_seconds"] = elapsed
         rows, self.pending = self.pending, []
         try:
             self.checkpoint = await self._io(self.store.append, self.current.copy(), rows)
@@ -310,10 +341,18 @@ class Recorder:
         self.unsubscribe()
         self.source.stop()
 
-    async def _finish(self, reason: str) -> None:
+    def _end_capture(self, reason: str) -> None:
+        if self.current["reason"]:
+            return
+        elapsed = min(self.duration, self._elapsed())
         self._detach()
-        self._sample(min(self.duration, self._elapsed()))
-        self.current["reason"] = "completed" if self._elapsed() >= self.duration else reason
+        self._sample(elapsed)
+        self._flush_gap(elapsed)
+        self.current["duration_seconds"] = elapsed
+        self.current["reason"] = "completed" if elapsed >= self.duration else reason
+
+    async def _finish(self, reason: str) -> None:
+        self._end_capture(reason)
         if await self._write():
             self.recordings.insert(0, self.current)
             self.current = None

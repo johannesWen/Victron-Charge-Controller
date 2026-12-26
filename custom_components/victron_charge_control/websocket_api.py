@@ -11,13 +11,12 @@ import voluptuous as vol
 from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ServiceValidationError
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .victron.status import gx_status
 from .forecast import ForecastSnapshot
-from .recording import OPTIONS
+from .recording import OPTIONS, RecordingError
 from .services import _get_coordinator
 
 RECORDING_COMMAND = f"{DOMAIN}/recording"
@@ -141,7 +140,7 @@ async def websocket_recording(
     action = "details" if msg["type"] == DETAILS_COMMAND else msg.get("action", "status")
     try:
         result = await recorder.execute(action, fields, card=True)
-    except ServiceValidationError as err:
-        connection.send_error(msg["id"], "recording_error", str(err))
+    except RecordingError as err:
+        connection.send_error(msg["id"], err.code, str(err))
     else:
         connection.send_result(msg["id"], result)
