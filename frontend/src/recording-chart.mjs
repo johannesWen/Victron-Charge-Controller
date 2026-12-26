@@ -1,4 +1,5 @@
 import { html, svg, nothing } from 'lit';
+import { createRef, ref } from 'lit/directives/ref.js';
 
 const PLOTS = [
   ['Power', 'W', { grid_power: 'Grid', battery_power: 'Battery', solar_surplus: 'Solar surplus' }],
@@ -6,7 +7,10 @@ const PLOTS = [
   ['Setpoint', 'W', { target_setpoint: 'Calculated', sent: 'Sent', observed: 'Observed' }],
   ['Prices', 'EUR/kWh', { buy_price: 'Buy', sell_price: 'Sell' }],
 ];
-const STATES = { mode: 'Mode', desired_action: 'Desired Action', dispatch: 'Dispatch', plan: 'Plan' };
+const STATES = {
+  mode: 'Mode', desired_action: 'Desired Action', dispatch: 'Dispatch',
+  scheduled: 'Scheduled demand', plan: 'Fixed plan',
+};
 const COLORS = ['#2584d5', '#d97510', '#139978', '#b9529e', '#9170db'];
 
 // Keep ordering and inclusive boundaries even for multiple events in one millisecond.
@@ -106,6 +110,7 @@ const SEVERITY = { critical: 'Critical', warning: 'Warning', observation: 'Obser
 export class RecordingChart {
   constructor(session_id, callWS, update, exports, notes) {
     this.session_id = session_id;
+    this.cursor = createRef();
     this.callWS = callWS;
     this.update = update;
     this.notes = notes;
@@ -164,8 +169,8 @@ export class RecordingChart {
         <p>These are leads for investigation. Select one to inspect the recorded evidence.</p>
         <div class="plot-findings">
           ${findings.map(item => html`
-            <button aria-current=${this.selection?.item === item} @click=${event => {
-              event?.currentTarget.closest('article').querySelector('.plot-slider').focus();
+            <button aria-current=${this.selection?.item === item} @click=${() => {
+              this.cursor.value?.focus();
               return this.select(item);
             }}>
               <strong data-severity=${item.severity}>${SEVERITY[item.severity]}</strong> · ${item.rule} v${item.version}
@@ -185,6 +190,9 @@ export class RecordingChart {
     const { markers } = this.data;
     if (!markers.length) return nothing;
     return html`
+      ${markers.some(m => m.group_end) ? html`
+        <p>Some gaps are grouped. Only the first gap in each group is shaded. Select a group to zoom in.</p>
+      ` : nothing}
       <label>Jump to marker
         <select @change=${event => {
           const item = markers.find(m => m.sequence === Number(event.target.value));
@@ -206,12 +214,17 @@ export class RecordingChart {
     if (selection.error) return html`<p role="alert">Could not load this point.</p>`;
     if (!selection.point) return html`<p role="status">Loading evidence…</p>`;
     const { previous, next } = selection.point;
+    const group = selection.item.group_end ? selection.item : this.data.markers.find(m =>
+      m.group_end && micros(m.gap_start) <= micros(at) && micros(at) <= micros(m.group_end));
     const step = (name, sequence) => html`
       <button ?disabled=${sequence == null} @click=${() => this.select({ sequence, timestamp: at })}>${name}</button>`;
     return html`
       <div class="record-presets">${step('Previous row', previous)}${step('Next row', next)}</div>
       ${this.data.markers.some(m => m.gap_start && micros(m.gap_start) <= micros(at) && micros(at) < micros(m.gap_end))
         ? html`<p>Cursor inside a gap. Earlier evidence may be outdated.</p>` : nothing}
+      ${group ? html`
+        <button @click=${() => this.load({ start: group.gap_start, end: group.group_end })}>Zoom to grouped gaps</button>
+      ` : nothing}
       ${pointEvidence(selection.point, selection.note)}
     `;
   }
@@ -238,7 +251,7 @@ export class RecordingChart {
         ${this.plots}
         <div class="plot-cursor" style=${'left:' + position * 100 + '%'}></div>
       </div>
-      <input class="plot-slider" aria-label="Chart cursor" aria-valuetext=${timestamp(at)}
+      <input ${ref(this.cursor)} class="plot-slider" aria-label="Chart cursor" aria-valuetext=${timestamp(at)}
         type="range" min="0" max="1000" .value=${String(Math.round(position * 1000))}
         @input=${event => {
           this.selection = { timestamp: atPosition(this.data, event.target.value / 1000), dragging: true };

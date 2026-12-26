@@ -851,7 +851,7 @@ class Recorder:
                     self.current["early_stop"] = True
                     self._row("incident", {
                         "phase": "early_stop", "version": 1, "incident_id": event["incident_id"], "fault": event["fault"],
-                    }, elapsed, dt_util.utcnow())
+                    }, elapsed, datetime.fromisoformat(self.current["started_at"]) + timedelta(seconds=elapsed))
                     break
 
     async def _finish(self, reason: str) -> None:

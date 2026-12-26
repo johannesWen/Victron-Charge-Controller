@@ -6,13 +6,14 @@ from datetime import datetime, timedelta
 import pytest
 from homeassistant.util import dt as dt_util
 
-from dev.gx.tests.test_protocol import traffic
+from dev.gx.tests.test_protocol import RAM, connection, eventually, traffic
 
 from .test_gx_actions import OPTIMIZED, set_mode
 from .test_gx_flow import controller_hass as controller_hass, gx as gx
+from .test_gx_replay import ACTION, slot_hour as slot_hour
 from .test_gx_stop_rehearsal import wait_for_status
 from .test_measurements import setup
-from .test_recording import action, websocket
+from .test_recording import action, recording_rows, websocket
 
 pytestmark = pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
 
@@ -282,3 +283,124 @@ async def test_zoom_preserves_effective_plan_and_mode_and_marks_safety_faults(co
     assert zoom["series"]["plan"] == [[stamp, 1]]
     assert zoom["series"]["mode"] == [[stamp, "manual"]]
     assert "grid_power" not in zoom["series"] and "sent" not in zoom["series"]
+
+
+@pytest.mark.parametrize("mode", ["manual", "auto"])
+async def test_chart_tracks_recorded_slot_demand_without_fixed_plan(controller_hass, gx, mode, slot_hour):
+    hass = controller_hass
+    hass.states.async_set("sensor.surplus", "1000", {"unit_of_measurement": "W"})
+    await setup(hass, gx, solar_surplus_entity="sensor.surplus")
+    await action(hass, "start_recording")
+    await set_mode(hass, mode)
+    for slot in ("charge", "pv_charge", "discharge"):
+        await hass.services.async_call("victron_charge_control", "set_hour_action", {
+            "hour": slot_hour, "action": slot,
+        }, blocking=True)
+        await eventually(lambda: hass.states.is_state(ACTION, slot))
+        await action(hass, "mark_event")
+    saved = await action(hass, "stop_recording")
+    options = {"session_id": saved["session_id"]}
+    chart = (await websocket(hass, "recording_chart", **options))["result"]
+    assert {v for _, v in chart["series"]["scheduled"]} >= {"charge", "pv_charge", "discharge"}
+    stamp = chart["end"]
+    zoom = (await websocket(hass, "recording_chart", start=stamp, end=stamp, **options))["result"]
+    assert zoom["series"]["scheduled"] == [[stamp, "discharge"]]
+
+
+async def test_nearby_gaps_keep_exact_bounds_and_zoom_recovers_grouped_intervals(controller_hass, gx, monkeypatch):
+    hass = controller_hass
+    await setup(hass, gx)
+    clock, utc, jump = hass.loop.time, dt_util.utcnow, 0
+    monkeypatch.setattr(hass.loop, "time", lambda: clock() + jump)
+    monkeypatch.setattr(dt_util, "utcnow", lambda: utc() + timedelta(seconds=jump))
+    await action(hass, "start_recording", duration_minutes=1440)
+    for jump in (4, 8, 12, 16, 20, 7200):
+        await asyncio.sleep(.05)
+    saved = await action(hass, "stop_recording")
+    options = {"session_id": saved["session_id"]}
+    chart = (await websocket(hass, "recording_chart", **options))["result"]
+    gaps = [m for m in chart["markers"] if m["kind"] == "gap"]
+    assert sum(m["count"] for m in gaps) == 6
+    origin = datetime.fromisoformat(chart["start"])
+
+    def at(seconds):
+        return (origin + timedelta(seconds=seconds)).isoformat(timespec="microseconds")
+
+    assert gaps[0]["gap_start"] == at(1) and gaps[0]["gap_end"] == at(3)
+    assert gaps[1]["gap_start"] == at(5) and gaps[1]["gap_end"] == at(7)
+    [group] = [m for m in gaps if m["count"] > 1]
+    assert group["gap_start"] == at(13) and group["group_end"] == at(19)
+    zoom = (await websocket(hass, "recording_chart", start=at(13), end=at(19), **options))["result"]
+    assert [(m["gap_start"], m["gap_end"]) for m in zoom["markers"] if m["kind"] == "gap"] == [
+        (at(13), at(15)), (at(17), at(19)),
+    ]
+
+
+async def test_observed_target_uses_receipt_time_without_replaying_cached_confirmation(controller_hass, gx):
+    hass = controller_hass
+    await setup(hass, gx)
+    await action(hass, "start_recording", profile="long_term")
+    await set_mode(hass, "force_charge")
+    await wait_for_status(hass, lambda s: s["commands"]["ram"]["state"] == "confirmed")
+    saved = await action(hass, "stop_recording")
+    options = {"session_id": saved["session_id"]}
+    rows = await recording_rows(hass, saved["session_id"])
+    ram = {r["data"]["transition"]: r for r in rows if r["kind"] == "command" and r["data"]["role"] == "ram"}
+    received = ram["readback"]["data"]["observed"]["received_at"]
+    chart = (await websocket(hass, "recording_chart", **options))["result"]
+    assert [received, 3000] in chart["series"]["observed"]
+    for phase in ("readback", "confirmed"):
+        stamp = ram[phase]["timestamp"]
+        assert received < stamp
+        zoom = (await websocket(hass, "recording_chart", start=stamp, end=stamp, **options))["result"]
+        assert "observed" not in zoom["series"]
+
+
+async def test_command_limit_retains_older_selection_and_latest_transitions(controller_hass, gx):
+    hass = controller_hass
+    await setup(hass, gx)
+    await set_mode(hass, "manual")
+    await wait_for_status(hass, lambda s: s["observed"]["ram"] == 0)
+    await action(hass, "start_recording")
+    async with connection(gx, "test-reports") as publisher:
+        await gx.control(write_mode="timeout")
+        await set_mode(hass, "force_charge")
+        await wait_for_status(hass, lambda s: s["commands"]["ram"]["state"] == "sent")
+        # A burst of distinct readbacks before the requested target arrives.
+        for value in [*range(1, 120), 3000]:
+            publisher.publish(f"N/aabbccddeeff/{RAM}", '{"value": %d}' % value)
+            if value % 10 == 0:
+                await asyncio.sleep(.01)
+        await wait_for_status(hass, lambda s: s["observed"]["ram"] == 3000)
+        await gx.control(write_mode="normal")
+    saved = await action(hass, "stop_recording")
+    rows = await recording_rows(hass, saved["session_id"])
+    ref = next(r["data"]["decision_id"] for r in rows if r["kind"] == "command"
+               and r["data"]["role"] == "ram" and r["data"]["transition"] == "sent")
+    commands = [r for r in rows if r["kind"] == "command" and r["data"]["decision_id"] == ref]
+    assert len(commands) >= 101
+    for count in (100, 101):
+        options = {"session_id": saved["session_id"], "end": commands[count - 1]["timestamp"]}
+        assert (await websocket(hass, "recording_chart", **options))["success"]
+        point = (await websocket(hass, "recording_point", sequence=commands[0]["sequence"], **options))["result"]
+        assert point["commands_truncated"] is (count == 101)
+        expected = [commands[0], *commands[count - 99:count]]
+        assert [r["sequence"] for r in point["commands"]] == [r["sequence"] for r in expected]
+
+
+async def test_incident_recovery_and_early_stop_are_changes_not_new_faults(controller_hass, gx):
+    hass = controller_hass
+    await setup(hass, gx)
+    assert (await websocket(hass, action="configure", automatic_enabled=True, before_minutes=0))["success"]
+    for lost in (True, False):
+        await gx.control(lost_soc=lost)
+        await wait_for_status(hass, lambda s: ("soc" in s["required_unavailable"]) == lost)
+        await hass.async_block_till_done()
+    saved = await action(hass, "stop_recording")
+    rows = await recording_rows(hass, saved["session_id"])
+    incidents = [r for r in rows if r["kind"] == "incident"]
+    assert [r["data"]["phase"] for r in incidents] == ["trigger", "recovered", "early_stop"]
+    for row, kind in zip(incidents, ("fault", "change", "change"), strict=True):
+        bounds = {"session_id": saved["session_id"], "start": row["timestamp"], "end": row["timestamp"]}
+        chart = (await websocket(hass, "recording_chart", **bounds))["result"]
+        assert any(m["kind"] == kind and m["sequence"] == row["sequence"] for m in chart["markers"])

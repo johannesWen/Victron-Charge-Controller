@@ -271,6 +271,9 @@ async def test_overlapping_capture_keeps_one_stream(controller_hass, gx, marker_
     new_destination = snapshots[int(ring_first)]
     context = [r for r in new_destination if r.get("context")]
     assert {r["kind"] for r in context} >= {"settings", "safety", "command", "decision"}
+    session = timed if ring_first else saved
+    chart = (await websocket(hass, "recording_chart", session_id=session["session_id"]))["result"]
+    assert chart["series"]["dispatch"][0] == [chart["start"], "charge"]
     if ring_first:
         assert "manual only" not in repr(snapshots[0]) and "manual only" in repr(snapshots[1])
 

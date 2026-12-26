@@ -158,6 +158,13 @@ The first row is the baseline. A sample is a snapshot at the configured interval
 - SOC and its limits are percentages. Energy is in kWh. Costs and revenue use EUR. Multiply prices in EUR/kWh by 100 to compare them with ct/kWh in Plan.
 - A target setpoint is a request. Compare it with measured power and check the GX status independently. A recorder error concerns data capture. Review any GX safety stop separately.
 
+### Charts & findings
+
+1. Under **Saved recordings**, select **Inspect** and then **Charts & findings**. Select a [finding](troubleshooting.md#interpret-recording-findings) or use **Jump to marker** to open the original event. Tap any chart or move the cursor to inspect the last row at or before that UTC time. **Previous row** and **Next row** step through the original evidence.
+2. Compare **Scheduled demand** with **Desired Action** and **Dispatch**. In Auto and Manual, demand reflects the recorded slot after permissions and before SOC protection. **Fixed plan** identifies the selected preset when present. A gap can hide later decisions or GX responses.
+3. Move the cursor to one edge of the incident and select **Set start** or **Set end**. Repeat for the other edge. **Whole recording** resets the range. Long ranges retain extrema and group nearby markers. A count opens the first event in a group. For grouped gaps, only the first interval is shaded. Select **Zoom to grouped gaps** to inspect the others.
+4. The card lists the first 50 findings and up to 100 linked command transitions per point. Narrow the range to see omitted evidence. Findings are recalculated for each range, so a pattern that began earlier may disappear. Choose **Export this range**, then **Preview export** to check the interval and privacy choices before **Copy report** or **Download ZIP**.
+
 ### Explain a setpoint
 
 Choose a **Recorded row** and check **Last decision**. Its sequence number and time belong to the controller decision, which may precede the selected measurement. A gap can hide later decisions. Before the first captured decision, the card reports that none is available. The card never reruns control or fills missing settings from the live installation.

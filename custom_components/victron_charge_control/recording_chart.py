@@ -6,13 +6,26 @@ from datetime import datetime, timedelta
 import sqlite3
 import zlib
 
-from .export_fields import evidence
 from .recording import RecordingError
 from .recording_export import Archive
 from .recording_store import supported
 
 BUCKETS = 128
 COMMAND_LIMIT = 100
+GAPS_PER_BUCKET = 4
+
+
+def hide_private_note(row):
+    """WebSocket clients fetch note text separately over authenticated HTTP."""
+    if row.pop("private_note", None):
+        row["has_note"] = True
+
+
+def _scheduled(decision):
+    demand = decision.get("demand") or {}
+    if demand.get("mode") in ("manual", "auto"):
+        return next((slot for slot in ("charge", "pv_charge", "discharge") if demand.get(slot)), "idle")
+    return None
 
 
 def _values(row):
@@ -30,12 +43,11 @@ def _values(row):
     elif kind == "decision":
         yield "target_setpoint", data.get("target_setpoint_w")
         yield "dispatch", data.get("dispatch")
+        yield "scheduled", _scheduled(data)
         yield "desired_action", data.get("desired_action")
     elif kind == "command" and data["role"] == "ram":
         if data["transition"] == "sent":
             yield "sent", data.get("effective")
-        if observed := data.get("observed"):
-            yield "observed", observed["value"] if observed["state"] == "valid" else None
 
 
 class _Bucket:
@@ -75,7 +87,9 @@ def _marker(row):
         if data.get("latched") or data.get("conflicts") or data.get("conflict") or not data.get("connected"):
             return "fault"
         return "change"
-    if kind == "incident" or (kind == "command" and data["transition"] in ("failed", "timeout", "mismatch")):
+    if kind == "incident":
+        return "fault" if data.get("phase") in ("trigger", "repeat") else "change"
+    if kind == "command" and data["transition"] in ("failed", "timeout", "mismatch"):
         return "fault"
     if (kind == "settings" and data.get("changes")) or (kind == "change" and ("mode" in data or "desired_action" in data)):
         return "change"
@@ -93,42 +107,66 @@ class _Span:
     high: str = ""
 
 
+def _seed_states(archive, buckets):
+    # Only state bands carry forward into a zoom, never measurements.
+    settings = (archive.settings or {}).get("values", {})
+    prior = archive.before.get("decision", {}).get("data", {})
+    for role, value in (
+        ("mode", settings.get("control_mode")), ("plan", settings.get("active_fixed_plan")),
+        ("desired_action", prior.get("desired_action")), ("dispatch", prior.get("dispatch")),
+        ("scheduled", _scheduled(prior)),
+    ):
+        if value is not None and role not in buckets:
+            buckets[role][0].add(-1, archive.start.isoformat(timespec="microseconds"), value)
+
+
 def _chart(archive, spans):
     # At most 2048 hints, even for an entire day. Command outcomes can
     # precede or follow a decision, so keep the range of linked IDs per span.
     stride = max(64, archive.session["total_rows"] // 2048 + 1)
     buckets = defaultdict(lambda: defaultdict(_Bucket))
     markers = {}
+    gap_counts = defaultdict(int)
     findings = archive.analysis
     width = max((archive.end - archive.start).total_seconds(), 1e-6) / BUCKETS
+
+    def bucket(at):
+        seconds = (at - archive.start).total_seconds()
+        return min(BUCKETS - 1, max(0, int(seconds / width)))
+
+    seeded = False
     for row in archive.rows():
-        if row.pop("private_note", None):
-            row["has_note"] = True
+        hide_private_note(row)
         findings.observe(row)
         seq, stamp = row["sequence"], row["timestamp"]
-        if not spans and archive.settings:
-            # Seed state bands from the same prior context as a range report.
-            # Never plot a measurement, command or calculation at an invented time.
-            settings = archive.settings["values"]
-            prior = archive.before.get("decision", {}).get("data", {})
-            for role, value in (
-                ("mode", settings.get("control_mode")), ("plan", settings.get("active_fixed_plan")),
-                ("desired_action", prior.get("desired_action")), ("dispatch", prior.get("dispatch")),
-            ):
-                if value is not None:
-                    buckets[role][0].add(-1, archive.start.isoformat(timespec="microseconds"), value)
+        # A saved ring carries its preceding context after the baseline.
+        if not seeded and row["kind"] != "baseline":
+            seeded = True
+            _seed_states(archive, buckets)
         if not spans or seq - spans[-1].first >= stride:
             spans.append(_Span(seq, stamp, seq))
         span = spans[-1]
         span.last = seq
         if row["kind"] == "command" and (ref := row["data"].get("decision_id")):
             span.low, span.high = min(span.low or ref, ref), max(span.high, ref)
-        seconds = (datetime.fromisoformat(stamp) - archive.start).total_seconds()
-        index = min(BUCKETS - 1, max(0, int(seconds / width)))
+        index = bucket(datetime.fromisoformat(stamp))
+        # Other command transitions can repeat an old cached observation.
+        data = row["data"]
+        if row["kind"] == "command" and data["role"] == "ram" and data["transition"] == "readback":
+            observed = data.get("observed") or {}
+            if received := observed.get("received_at"):
+                at = datetime.fromisoformat(received)
+                if archive.start <= at <= archive.end:
+                    value = observed["value"] if observed["state"] == "valid" else None
+                    buckets["observed"][bucket(at)].add(seq, received, value)
         for role, value in _values(row):
             buckets[role][index].add(seq, stamp, value)
         if kind := _marker(row):
-            marker = markers.setdefault((index, kind), {
+            slot = 0
+            if kind == "gap":
+                gap_counts[index] += 1
+                slot = min(gap_counts[index], GAPS_PER_BUCKET)
+            marker = markers.setdefault((index, kind, slot), {
                 "timestamp": stamp, "sequence": seq, "count": 0, "kind": kind,
             })
             marker["count"] += 1
@@ -137,9 +175,14 @@ def _chart(archive, spans):
                 high = archive.origin + timedelta(seconds=row["data"]["to_seconds"])
                 start = max(low, archive.start).isoformat(timespec="microseconds")
                 marker.setdefault("gap_start", start)
-                marker.setdefault("gap_end", high.isoformat(timespec="microseconds"))
+                # Keep the first exact interval separate from the extent of
+                # any overflow group. Never shade the good samples between gaps.
+                key = "gap_end" if marker["count"] == 1 else "group_end"
+                marker[key] = high.isoformat(timespec="microseconds")
                 for bins in buckets.values():
                     bins[index].add(seq, start, None)
+    if not seeded:
+        _seed_states(archive, buckets)
     return {
         "start": archive.start.isoformat(timespec="microseconds"),
         "end": archive.end.isoformat(timespec="microseconds"),
@@ -216,8 +259,7 @@ def _point(archive, fields, spans):
     commands = []
     truncated = False
     if selected:
-        if selected.pop("private_note", None):
-            selected["has_note"] = True
+        hide_private_note(selected)
         page = archive.store.page(archive.session["session_id"], selected["sequence"], 1)
         decision = page.get("preceding_decision")
         if selected["kind"] == "decision":
@@ -229,14 +271,10 @@ def _point(archive, fields, spans):
         decision = None
     settings = None
     if decision:
-        decision = evidence(decision)
+        decision = archive.linked_evidence(decision)
         if revision := decision["data"].get("revision"):
             if linked := archive.store.reference(archive.session, revision, decision["sequence"]):
-                settings = evidence(linked)
-        for linked in (decision, settings):
-            if linked and datetime.fromisoformat(linked["timestamp"]) < archive.start:
-                linked["context"] = True
-                linked["data"].pop("changes", None)
+                settings = archive.linked_evidence(linked)
         if ref := decision["data"].get("decision_id"):
             # Bound a long-lived dispatch to the latest transitions, keeping
             # the selected command visible even if it is older.

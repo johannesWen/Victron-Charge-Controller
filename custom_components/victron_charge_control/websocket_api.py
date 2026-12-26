@@ -17,7 +17,7 @@ from .const import DOMAIN
 from .export_api import instant
 from .forecast import ForecastSnapshot
 from .recording import LOOKBACK, RecordingError
-from .recording_chart import investigate
+from .recording_chart import hide_private_note, investigate
 from .recording_store import SETTINGS, whole_number
 from .services import _get_coordinator
 from .victron.status import gx_status
@@ -176,8 +176,7 @@ async def websocket_recording(
             result = await recorder.execute(action, fields, card=True)
         if action == "details":
             for row in result["rows"]:
-                if row.pop("private_note", None):
-                    row["has_note"] = True
+                hide_private_note(row)
     except RecordingError as err:
         connection.send_error(msg["id"], err.code, str(err))
     else:
