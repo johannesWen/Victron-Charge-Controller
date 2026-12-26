@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, timedelta
+import json
 import shutil
 import sqlite3
 from threading import Event
@@ -13,6 +14,7 @@ from .test_gx_actions import OPTIMIZED, bound_entry, notifications as notificati
 from .test_gx_flow import controller_hass as controller_hass, gx as gx
 from .test_gx_replay import start, switch, writes as writes
 from .test_gx_stop_rehearsal import wait_for_status
+from .test_recent_history import marker_api as marker_api
 from .test_recording import action, recording_rows, websocket
 from .test_recording_entities import ACTIVE, COUNT, REMAINING, enable_entities
 
@@ -197,12 +199,18 @@ async def test_restart_marks_automatic_gap_and_only_resumes_manual_deadline(cont
         await wait_for_status(hass, lambda s: s["latched"] and s["mode"] == "off" and s["reason"] == stopped["reason"])
 
 
-async def test_second_failed_verification_groups_with_watchdog(controller_hass, gx, notifications, writes):
+@pytest.mark.parametrize("history", [False, True])
+async def test_second_failed_verification_groups_with_watchdog(
+    controller_hass, gx, notifications, writes, marker_api, history,
+):
+    from .test_recording_export import download
+
     hass = controller_hass
     async with bound_entry(hass, gx):
         await set_mode(hass, "manual")
         await wait_for_status(hass, lambda s: s["observed"]["ram"] == 0)
-        await configure(hass, automatic_enabled=True, before_minutes=0, after_minutes=0)
+        await configure(hass, automatic_enabled=True, ring_enabled=history, before_minutes=5 if history else 0,
+                        after_minutes=0)
         await gx.control(write_mode="reject")
         await set_mode(hass, "force_charge")
         await wait_for_status(hass, lambda s: s["commands"]["ram"]["state"] == "mismatch")
@@ -214,6 +222,15 @@ async def test_second_failed_verification_groups_with_watchdog(controller_hass, 
         assert [w for _, w in writes].count(3000) == 2
         session = await saved(hass)
         assert {e["fault"] for e in session["incidents"]} == {"verification", "watchdog"}
+        files = await download(marker_api, session)
+        diagnostics = json.loads(files["diagnostics.json"])
+        assert diagnostics["status"]["latched"] and diagnostics["last_watchdog"]
+        commands = [json.loads(row) for row in files["commands.jsonl"].splitlines()]
+        [timeout] = [row for row in commands if row["data"]["transition"] == "timeout"]
+        verification, watchdog = session["incidents"]
+        assert timeout["timestamp"] == verification["timestamp"] < watchdog["timestamp"]
+        assert diagnostics["last_watchdog"]["timestamp"] == watchdog["timestamp"]
+        assert not timeout["context"] and not diagnostics["last_watchdog"]["context"]
         assert len([n for n in notifications.values() if "Diagnostics" in n["message"]]) == 1
 
 

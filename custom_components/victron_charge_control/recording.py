@@ -52,6 +52,17 @@ LOOKBACK = vol.All(whole_number, vol.Range(min=1, max=60))
 COMMENT = vol.All(str, vol.Length(max=500))
 
 
+@dataclass
+class _Occurrence:
+    """Keep each triggering observation and its own clocks until the writer starts."""
+
+    faults: list[tuple[str, str]]
+    at: float
+    now: datetime
+    kind: str
+    data: dict
+
+
 @dataclass(repr=False)
 class _PrivateNote:
     """Hide note text in HA service call representations."""
@@ -355,9 +366,14 @@ class Recorder:
         status.pop("incidents", None)
         return status
 
-    async def _start(self, settings: dict, resume: dict | None = None, occurrence=None) -> None:
-        faults, self.start_time, now = occurrence or ((), self.hass.loop.time(), dt_util.utcnow())
-        self.duration = settings["after_minutes" if faults else "duration_minutes"] * 60
+    async def _start(self, settings: dict, resume: dict | None = None, triggers=()) -> None:
+        if triggers:
+            first, last = triggers[0][1], triggers[-1][1]
+            self.start_time, now = first.at, first.now
+            self.duration = last.at - first.at + settings["after_minutes"] * 60
+        else:
+            self.start_time, now = self.hass.loop.time(), dt_util.utcnow()
+            self.duration = settings["duration_minutes"] * 60
         self.interval = INTERVALS[settings["profile"]]
         self.error_code = None
         self.current = resume.copy() if resume else {
@@ -411,11 +427,15 @@ class Recorder:
             self.current = None
             raise
         self.timer = self.hass.loop.call_at(self.start_time + history + int(elapsed - history) + 1, self._tick)
-        if faults:
+        if triggers:
             self.current["automatic"] = True
-            for fault, phase in faults:
-                self._incident(fault, phase, self.start_time, now)
-            if not self.duration:
+            previous = None
+            for fault, event in triggers:
+                if event is not previous:
+                    self._row(event.kind, event.data, event.at - self.start_time, event.now)
+                    previous = event
+                self._incident(fault, event, starting=True)
+            if not settings["after_minutes"]:
                 await self._finish("completed")
                 return
         if not await self._write():
@@ -435,6 +455,8 @@ class Recorder:
             elif ring is False:
                 self._row("baseline", baseline, elapsed, now)
                 for item in preceding(self.latest):
+                    if item.at >= self.start_time + elapsed:
+                        continue
                     self.pending.append({
                         **orjson.loads(item.raw), "sequence": self.current["total_rows"],
                         "elapsed_seconds": elapsed, "context": True,
@@ -459,7 +481,8 @@ class Recorder:
             self._attach(None, 0, dt_util.utcnow())
         self.rules = IncidentRules(self.source.trace.previous_safety, self.coordinator)
 
-    def _incident(self, fault, phase, at, now):
+    def _incident(self, fault, event, *, starting=False):
+        at, now = event.at, event.now
         before = self.settings["before_minutes"] * 60
         after = self.settings["after_minutes"] * 60
         elapsed = max(0, min(self.duration, at - self.start_time))
@@ -467,7 +490,7 @@ class Recorder:
         automatic = self.current.get("automatic")
         if self.ring and before > elapsed and not self.current.get("incidents") and self.ring.start < self.start_time:
             self.history = self.ring.snapshot(
-                self.start_time, start, (before - elapsed) / 60, prefix=True, include_trigger=automatic,
+                self.start_time, start, (before - elapsed) / 60, prefix=True,
             )
         if elapsed + after > self.duration:
             if not automatic:
@@ -479,13 +502,13 @@ class Recorder:
                 self.current["coverage_limited"] = True
             self.current["deadline"] = (start + timedelta(seconds=self.duration)).isoformat(timespec="microseconds")
         data = {
-            "version": 1, "incident_id": uuid4().hex, "fault": fault, "phase": phase,
+            "version": 1, "incident_id": uuid4().hex, "fault": fault, "phase": "trigger",
             "requested_before_seconds": before, "requested_after_seconds": after,
             "cooldown_seconds": self.cooldowns.duration(fault, at, self.settings["cooldown_minutes"]),
             "before_seconds": min(before, elapsed + (self.history[0]["duration_seconds"] if self.history else 0)),
         }
         # Keep sequence time monotonic when other evidence arrived while the worker waited.
-        order = min(self.duration, self._elapsed()) if at > self.start_time else 0
+        order = elapsed if starting else min(self.duration, self._elapsed())
         self._row("incident", data, order, now)
         remember_incident(self.current, data, now)
         self.cooldowns.add(self.current, data, at)
@@ -494,44 +517,47 @@ class Recorder:
         """One bounded worker, independent of the report and control callbacks."""
         while self.occurrences:
             async with self._update():
-                faults, at, now = self.occurrences[0]
+                batch = [self.occurrences[0]]
                 # A verification failure and its resulting safety stop can
                 # arrive in the same control tick, even with zero posthistory.
                 while len(self.occurrences) > 1:
-                    following, stamp, _ = self.occurrences[1]
-                    if stamp - at > .1 or any(item[1] != "trigger" for item in faults + following):
+                    following = self.occurrences[1]
+                    if following.at - batch[0].at > .1 or any(
+                        phase != "trigger" for _, phase in batch[-1].faults + following.faults
+                    ):
                         break
-                    faults.extend(following)
+                    batch.append(following)
                     self.occurrences.popleft()
                 try:
                     if not self.closed and self.rules:
-                        await self._group(faults, at, now)
+                        await self._group(batch)
                 except RecordingError:
                     # _io has already published the storage error.
                     pass
                 finally:
                     self.occurrences.popleft()
 
-    async def _group(self, faults, at, now):
+    async def _group(self, batch):
         triggers = []
-        for fault, phase in faults:
-            if group := self.cooldowns.group(fault, at):
-                session_id, event = group
-                marker = {**event, "phase": "repeat" if phase == "trigger" else phase}
-                if self.current and self.current["session_id"] == session_id and not self.current["reason"]:
-                    self._event("incident", marker)
-                    remember_incident(self.current, marker, now)
-                else:
-                    await self._follow_up(session_id, marker, now)
-            elif phase == "trigger":
-                triggers.append((fault, phase))
+        for occurrence in batch:
+            for fault, phase in occurrence.faults:
+                if group := self.cooldowns.group(fault, occurrence.at):
+                    session_id, event = group
+                    marker = {**event, "phase": "repeat" if phase == "trigger" else phase}
+                    if self.current and self.current["session_id"] == session_id and not self.current["reason"]:
+                        self._event("incident", marker)
+                        remember_incident(self.current, marker, occurrence.now)
+                    else:
+                        await self._follow_up(session_id, marker, occurrence.now)
+                elif phase == "trigger":
+                    triggers.append((fault, occurrence))
         if not triggers:
             return
         if not self.current:
-            await self._start(self.settings, occurrence=(triggers, at, now))
+            await self._start(self.settings, triggers=triggers)
         elif not self.current["reason"]:
-            for fault, phase in triggers:
-                self._incident(fault, phase, at, now)
+            for fault, occurrence in triggers:
+                self._incident(fault, occurrence)
             await self._write()
 
     async def _follow_up(self, session_id, marker, now):
@@ -649,7 +675,7 @@ class Recorder:
             faults = [(fault, phase) for fault, phase in self.rules.observe(kind, data, at)
                       if self.settings["trigger_" + fault]]
             if faults and len(self.occurrences) < TIMELINE_LIMIT:
-                self.occurrences.append((faults, at, now))
+                self.occurrences.append(_Occurrence(faults, at, now, kind, data))
                 if len(self.occurrences) == 1:
                     self.hass.async_create_task(self._capture(), eager_start=False)
         if not self.current or self.current["reason"]:
