@@ -405,7 +405,9 @@ class Recorder:
             remaining = (datetime.fromisoformat(self.current["deadline"]) - now).total_seconds()
             elapsed = min(self.duration, max(resume["duration_seconds"], self.duration - remaining))
             self.start_time -= elapsed
-            expected = resume.get("history_expected_samples", 0) + int((elapsed - history) // self.interval)
+            # Restore the live schedule at the precision of the stored UTC deadline.
+            live = round(elapsed - history, 6)
+            expected = resume.get("history_expected_samples", 0) + int(live // self.interval)
             missed = expected - resume["expected_samples"]
             self._row("gap", {
                 "reason": "restart", "from_seconds": resume["duration_seconds"], "to_seconds": elapsed,
