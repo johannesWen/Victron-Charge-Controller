@@ -372,7 +372,7 @@ class Recorder:
         if triggers:
             first, last = triggers[0][1], triggers[-1][1]
             self.start_time, now = first.at, first.now
-            self.duration = last.at - first.at + settings["after_minutes"] * 60
+            self.duration = settings["after_minutes"] * 60
         else:
             self.start_time, now = self.hass.loop.time(), dt_util.utcnow()
             self.duration = settings["duration_minutes"] * 60
@@ -438,6 +438,8 @@ class Recorder:
                     previous = event
                 self._incident(fault, event, starting=True)
             if not settings["after_minutes"]:
+                # Include the last observation without extending the trigger deadline.
+                self.duration = last.at - first.at
                 await self._finish("completed")
                 return
         if not await self._write():
@@ -487,7 +489,15 @@ class Recorder:
         at, now = event.at, event.now
         before = self.settings["before_minutes"] * 60
         after = self.settings["after_minutes"] * 60
-        elapsed = max(0, min(self.duration, at - self.start_time))
+        elapsed = max(0, at - self.start_time)
+        # Keep sequence time monotonic when other evidence arrived while the worker waited.
+        order = elapsed if starting else min(self.duration, self._elapsed())
+        # An earlier trigger in this same batch may just have started its cooldown.
+        if group := self.cooldowns.group(fault, at):
+            marker = {**group[1], "phase": "repeat"}
+            self._row("incident", marker, order, now)
+            remember_incident(self.current, marker, now)
+            return
         start = datetime.fromisoformat(self.current["started_at"])
         automatic = self.current.get("automatic")
         if self.ring and before > elapsed and not self.current.get("incidents") and self.ring.start < self.start_time:
@@ -507,8 +517,6 @@ class Recorder:
             "cooldown_seconds": self.cooldowns.duration(fault, at, self.settings["cooldown_minutes"]),
             "before_seconds": min(before, elapsed + (self.history[0]["duration_seconds"] if self.history else 0)),
         }
-        # Keep sequence time monotonic when other evidence arrived while the worker waited.
-        order = elapsed if starting else min(self.duration, self._elapsed())
         self._row("incident", data, order, now)
         remember_incident(self.current, data, now)
         self.cooldowns.add(self.current, data, at)

@@ -539,3 +539,40 @@ async def test_rejected_capture_retries_during_original_cooldown(controller_hass
         await sensor_loss(True)
         assert (await action(hass, "recording_status"))["recording_count"] == 3
         assert len([n for n in notifications.values() if "Diagnostics" in n["message"]]) == 2
+
+
+async def test_two_required_losses_share_one_trigger_in_a_burst(controller_hass, gx, monkeypatch, notifications):
+    from dev.gx.tests.test_protocol import CGWACS, SOC, connection
+
+    hass = controller_hass
+    async with bound_entry(hass, gx), connection(gx, "sensor-loss") as client:
+        await configure(hass, ring_enabled=True, automatic_enabled=True, cooldown_minutes=1, after_minutes=1)
+        started, resume = Event(), Event()
+        disk_usage = shutil.disk_usage
+
+        def slow_disk(path):
+            started.set()
+            resume.wait(5)
+            return disk_usage(path)
+
+        monkeypatch.setattr(shutil, "disk_usage", slow_disk)
+        saving = asyncio.create_task(action(hass, "save_ring_buffer"))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            for path in (SOC, f"{CGWACS}/AcPowerSetPoint"):
+                client.publish(f"N/aabbccddeeff/{path}", b"")
+            await wait_for_status(hass, lambda s: set(s["required_unavailable"]) == {"soc", "permanent"})
+        finally:
+            resume.set()
+            await saving
+        await hass.async_block_till_done()
+        status = (await websocket(hass))["result"]["status"]
+        trigger, repeat = status["incidents"]
+        assert [trigger["phase"], repeat["phase"]] == ["trigger", "repeat"]
+        assert repeat["incident_id"] == trigger["incident_id"]
+        start = datetime.fromisoformat(trigger["timestamp"])
+        assert datetime.fromisoformat(status["deadline"]) == start + timedelta(minutes=1)
+        session = await action(hass, "stop_recording")
+        rows = await recording_rows(hass, session["session_id"])
+        losses = [row for row in rows if row["kind"] == "safety" and row["data"]["required_unavailable"]]
+        assert [row["timestamp"] for row in losses] == [trigger["timestamp"], repeat["timestamp"]]
