@@ -264,17 +264,18 @@ class RecordingStore:
                 if len(rows) > limit:
                     break
             result = {"rows": rows[:limit], "next_offset": offset + limit if len(rows) > limit else None}
-            if offset and rows and db.execute("SELECT 1 FROM sqlite_master WHERE name='context_blocks'").fetchone():
-                result.update(page_context(db, session_id, offset, result["rows"]))
+            if rows and db.execute("SELECT 1 FROM sqlite_master WHERE name='context_blocks'").fetchone():
+                result.update(page_context(db, session_id, offset, result["rows"], total))
             return result
 
 
 def index_context(db, session_id, block):
-    """Index each revision and just the first decision of each compressed block."""
+    """Index exact references and the first decision per block for time-based seeks."""
     references = {}
     for row in block:
         if row["kind"] == "decision":
             references.setdefault("decision", row["sequence"])
+            references[row["data"]["decision_id"]] = row["sequence"]
         elif row["kind"] == "settings":
             references[row["data"]["revision"]] = row["sequence"]
     if references:
@@ -283,28 +284,35 @@ def index_context(db, session_id, block):
         ))
 
 
-def page_context(db, session_id, offset, rows):
-    """Resolve the last known decision and its settings without scanning earlier pages."""
-    def preceding(reference, kind):
+def page_context(db, session_id, offset, rows, total):
+    """Resolve prior and command-linked decisions within the intact recording."""
+    def lookup(reference, before=total):
         block = db.execute(
-            "SELECT payload FROM context_blocks JOIN evidence USING (id, last_row) "
-            "WHERE id=? AND reference=? AND first_row<? ORDER BY first_row DESC LIMIT 1",
-            (session_id, reference, offset),
+            "SELECT first_row, payload FROM context_blocks JOIN evidence USING (id, last_row) "
+            "WHERE id=? AND reference=? AND first_row<? AND last_row<? ORDER BY first_row DESC LIMIT 1",
+            (session_id, reference, before, total),
         ).fetchone()
         if block:
-            for row in reversed(decode(block[0])):
-                if row["sequence"] < offset and row["kind"] == kind and (
-                    kind == "decision" or row["data"]["revision"] == reference
-                ):
+            first, payload = block
+            for row in reversed(decode(payload)):
+                if reference == "decision":
+                    if row["sequence"] < before and row["kind"] == "decision":
+                        return row
+                elif row["sequence"] == first:
                     return row
         return None
 
-    decision = preceding("decision", "decision")
+    decision = lookup("decision", offset)
+    # Synchronous writes can precede their decision row. Confirmations may
+    # arrive after another dispatch. Only the recorded ID links the two.
+    requested = {row["data"]["decision_id"] for row in rows if row["kind"] == "command"}
+    local = {row["data"]["decision_id"] for row in rows if row["kind"] == "decision"}
+    linked = {ref: match for ref in requested - local if ref and (match := lookup(ref))}
     revisions = {}
     available = {row["data"]["revision"] for row in rows if row["kind"] == "settings"}
-    for row in [decision, *rows]:
+    for row in [decision, *rows, *linked.values()]:
         if row and row["kind"] == "decision" and (ref := row["data"].get("revision")) and ref not in available:
             available.add(ref)
-            if revision := preceding(ref, "settings"):
+            if revision := lookup(ref, row["sequence"]):
                 revisions[ref] = revision["data"]
-    return {"preceding_decision": decision, "revisions": revisions}
+    return {"preceding_decision": decision, "linked_decisions": linked, "revisions": revisions}
