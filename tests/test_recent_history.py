@@ -1,6 +1,7 @@
 """Recent diagnostic history through HA services and the administrator card."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 import json
 import logging
@@ -34,7 +35,12 @@ async def auth_headers(hass, user):
 
 @pytest.fixture
 async def marker_api(controller_hass):
-    hass = controller_hass
+    async with admin_client(controller_hass) as client:
+        yield client
+
+
+@asynccontextmanager
+async def admin_client(hass):
     owner = await hass.auth.async_create_user("Operator")
     await hass.http.start()
     try:

@@ -126,6 +126,26 @@ async def test_force_discharge_stages_and_cutoff(gx, controller_hass, writes):
     assert not any(path == HOLD for path, _ in writes)
 
 
+async def test_solar_only_release_after_min_soc(gx, controller_hass, writes):
+    """Revisit 20.1% after touching Min SOC and stay solar-only through 22%."""
+    hass = controller_hass
+    hass.states.async_set("sensor.surplus", "1500", {"unit_of_measurement": "W"})
+    await start(hass, gx, solar_surplus_entity="sensor.surplus")
+    await hass.services.async_call("number", "set_value", {
+        "entity_id": "number.victron_charge_control_min_soc", "value": 20,
+    }, blocking=True)
+    await select_mode(hass, "force_discharge")
+    await wait_for_write(writes, RAM, -4500)
+
+    for soc, target in ((20.1, -4500), (20, -1500), (20.1, -1500), (22, -1500), (22.1, -4500)):
+        await gx.control(soc=soc)
+        await eventually(lambda: hass.states.is_state("sensor.victron_charge_control_battery_soc", str(soc)))
+        assert hass.states.is_state(ACTION, "discharge")
+        assert float(hass.states.get("sensor.victron_charge_control_target_setpoint").state) == target
+        await eventually(lambda: writes[-1] == (RAM, target))
+    assert [value for path, value in writes if path == RAM] == [-4500, -1500, -4500]
+
+
 async def test_manual_permissions_pv_charge_and_consumer(gx, controller_hass, writes, slot_hour):
     hass = controller_hass
     hass.states.async_set("sensor.surplus", "1000", {"unit_of_measurement": "W"})
