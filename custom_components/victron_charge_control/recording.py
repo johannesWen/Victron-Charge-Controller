@@ -481,7 +481,7 @@ class Recorder:
         data = {
             "version": 1, "incident_id": uuid4().hex, "fault": fault, "phase": phase,
             "requested_before_seconds": before, "requested_after_seconds": after,
-            "cooldown_seconds": self.settings["cooldown_minutes"] * 60,
+            "cooldown_seconds": self.cooldowns.duration(fault, at, self.settings["cooldown_minutes"]),
             "before_seconds": min(before, elapsed + (self.history[0]["duration_seconds"] if self.history else 0)),
         }
         # Keep sequence time monotonic when other evidence arrived while the worker waited.
@@ -767,6 +767,8 @@ class Recorder:
                 with suppress(RecordingError):
                     await self._io(self.store.interrupt, partial)
                 self.recordings = [partial, *self.recordings]
+            else:
+                self.cooldowns.rejected(self.current["session_id"])
             self.history = None
             self.pending.clear()
             self.current = None

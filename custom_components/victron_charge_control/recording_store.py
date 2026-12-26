@@ -98,7 +98,8 @@ def valid_checkpoint(session):
                         and "trigger_" + event["fault"] in TRIGGERS
                         and type(event["incident_id"]) is str
                         and event["phase"] in ("trigger", "repeat", "recovered")
-                        and 60 <= event["cooldown_seconds"] <= 86400
+                        and type(event["cooldown_seconds"]) in (int, float)
+                        and 0 < event["cooldown_seconds"] <= 86400
                         and 0 <= event["requested_after_seconds"] <= 1800 for event in events
                     )):
                 return False

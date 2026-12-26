@@ -121,6 +121,18 @@ class Cooldowns:
     def __init__(self):
         self.by_fault = {}
 
+    def rejected(self, session_id):
+        """Keep the original expiry without routing events to an unsaved session."""
+        for fault, (expiry, target, _) in self.by_fault.items():
+            if target == session_id:
+                self.by_fault[fault] = (expiry, None, None)
+
+    def duration(self, fault, at, minutes):
+        # Persist only the remaining cooldown when a repeat can finally be saved.
+        if (group := self.by_fault.get(fault)) and group[1] is None and at < group[0]:
+            return group[0] - at
+        return minutes * 60
+
     def add(self, session, event, at):
         self.by_fault[event["fault"]] = (at + event["cooldown_seconds"], session["session_id"], event)
 
@@ -132,6 +144,6 @@ class Cooldowns:
                     self.add(session, event, at - age)
 
     def group(self, fault, at):
-        if (group := self.by_fault.get(fault)) and at < group[0]:
+        if (group := self.by_fault.get(fault)) and group[1] is not None and at < group[0]:
             return group[1:]
         return None

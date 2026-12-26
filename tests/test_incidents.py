@@ -485,3 +485,40 @@ async def test_live_gap_moves_with_its_sample_when_history_is_prepended(controll
         assert history["dropped_samples"] == 3 and live["dropped_samples"] == 2
         assert live["from_seconds"] == pytest.approx(9, abs=.5)
         assert live["to_seconds"] == pytest.approx(14, abs=.5)
+
+
+async def test_rejected_capture_retries_during_original_cooldown(controller_hass, gx, notifications, monkeypatch):
+    hass = controller_hass
+    async with bound_entry(hass, gx):
+        await action(hass, "start_recording")
+        manual = await action(hass, "stop_recording")
+        await websocket(hass, "recording_manage", action="protect", session_id=manual["session_id"])
+        await configure(hass, automatic_enabled=True, before_minutes=0, after_minutes=0,
+                        cooldown_minutes=1, recording_limit=1)
+        clock, jump = hass.loop.time, 0
+        monkeypatch.setattr(hass.loop, "time", lambda: clock() + jump)
+
+        async def sensor_loss(active):
+            await gx.control(lost_soc=active)
+            await wait_for_status(hass, lambda s: ("soc" in s["required_unavailable"]) == active)
+            await hass.async_block_till_done()
+
+        await sensor_loss(True)
+        assert (await action(hass, "recording_status"))["last_error_code"] == "recording_protected_limit"
+        await configure(hass, recording_limit=3)
+        await sensor_loss(False)
+        jump = 30
+        await sensor_loss(True)
+        status = await action(hass, "recording_status")
+        assert status["recording_count"] == 2 and not status["last_error_code"]
+        await sensor_loss(False)
+        await sensor_loss(True)
+        await sensor_loss(False)
+        rows = await recording_rows(hass, status["session_id"])
+        assert [row["data"]["phase"] for row in rows if row["kind"] == "incident"] == [
+            "trigger", "recovered", "repeat", "recovered",
+        ]
+        jump = 61
+        await sensor_loss(True)
+        assert (await action(hass, "recording_status"))["recording_count"] == 3
+        assert len([n for n in notifications.values() if "Diagnostics" in n["message"]]) == 2
