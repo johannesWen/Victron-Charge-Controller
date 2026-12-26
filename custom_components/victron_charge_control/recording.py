@@ -183,16 +183,6 @@ class Recorder:
         self.interval = INTERVALS[settings["profile"]]
         self.zone = ZoneInfo(self.hass.config.time_zone)
         self.error_code = None
-        self.source = None
-        try:
-            self.source = Measurements(self.coordinator, self._change)
-            baseline = self.source.snapshot()
-            self.source.start()
-        except Exception:
-            if self.source:
-                self.source.stop()
-            self.error_code = "recording_start_failed"
-            raise RecordingError(self.error_code) from None
         self.current = {
             **settings, "session_id": uuid4().hex,
             "started_at": now.isoformat(timespec="microseconds"),
@@ -204,7 +194,17 @@ class Recorder:
         self.pending: list[dict] = []
         self.gap: dict | None = None
         self.writing = False
-        self._row("baseline", baseline, 0, now)
+        self.source = None
+        try:
+            self.source = Measurements(self.coordinator, self._change, self._event)
+            self._row("baseline", self.source.snapshot(), 0, now)
+            self.source.start()
+        except Exception:
+            if self.source:
+                self.source.stop()
+            self.current = None
+            self.error_code = "recording_start_failed"
+            raise RecordingError(self.error_code) from None
         self.checkpoint = None
         self.unsubscribe = self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self._shutdown)
         self.timer = self.hass.loop.call_at(self.start_time + 1, self._tick)
@@ -244,6 +244,9 @@ class Recorder:
             self.gap = None
 
     def _change(self, data: dict | None) -> None:
+        self._event("change", data)
+
+    def _event(self, kind: str, data: dict | None) -> None:
         """Never wait for the writer or create a task per input report."""
         elapsed = self._elapsed()
         if not self.current or self.current["reason"] or elapsed >= self.duration:
@@ -252,7 +255,7 @@ class Recorder:
             self._loss("dropped_events", 1, elapsed, elapsed)
             return
         self._flush_gap(elapsed)
-        self._row("change", data, elapsed, dt_util.utcnow())
+        self._row(kind, data, elapsed, dt_util.utcnow())
         if len(self.pending) >= MAX_PENDING // 2:
             self._schedule_write()
 
@@ -321,7 +324,7 @@ class Recorder:
                     expected_samples=self.current["expected_samples"],
                     dropped_samples=self.current["expected_samples"] - partial["samples"],
                     dropped_events=self.current["dropped_events"] + sum(
-                        row["kind"] == "change" for row in rows + self.pending
+                        row["kind"] in {"change", "command", "safety"} for row in rows + self.pending
                     ),
                 )
                 self.recordings.insert(0, partial)

@@ -7,6 +7,8 @@ import { normalizeView } from '../src/view.mjs';
 import * as forecast from '../src/solar-forecast.mjs';
 
 // Capture real Lit bindings so tests can invoke the rendered control handlers.
+const gxEvidenceSource = readFileSync(new URL('../src/gx-evidence.mjs', import.meta.url), 'utf8')
+  .replace(/^import .*;\r?\n/gm, '').replaceAll('export function', 'function');
 const diagnosticsSource = readFileSync(new URL('../src/diagnostics.mjs', import.meta.url), 'utf8')
   .replace(/^import .*;\r?\n/gm, '').replace('export class', 'class');
 const source = readFileSync(new URL('../src/victron-charge-controller-card.js', import.meta.url), 'utf8')
@@ -32,6 +34,7 @@ function setup({ mode = 'auto', charge = 'on', discharge = 'off', prefix = 'gara
     document: { addEventListener() {}, removeEventListener() {} },
     window: { removeEventListener() {} }, setTimeout, clearTimeout,
   });
+  vm.runInContext(gxEvidenceSource, context);
   vm.runInContext(diagnosticsSource, context);
   vm.runInContext(source, context);
   const card = new context.Card();
@@ -2034,4 +2037,50 @@ test('Diagnostics waits for a custom duration when Start immediately follows the
   save();
   await Promise.all([changing, starting]);
   assert.match(read(), /Remaining 00:38:00/);
+});
+
+test('Recording timeline separates requested, effective, observed and measured power from a GX stop', async t => {
+  const command = { ...baseline, kind: 'command', data: {
+    role: 'ram', transition: 'confirmed', command_id: 'cmd-1', decision_id: 'decision-2',
+    requested: -3000, effective: -400, observed: { value: -400, state: 'valid', received_at: baseline.timestamp },
+    measured: { grid_power: baseline.data.grid_power, battery_power: { state: 'missing', value: null } },
+    device: { minimum: -32767, maximum: 32767, step: 1 }, limits: { feed_in: 400 },
+    reads: 1, delay_seconds: 0.6, refresh: true, sent_at: baseline.timestamp,
+  } };
+  const safety = { ...baseline, kind: 'safety', sequence: 1, data: {
+    connected: false, channels: { observer: false, hub: true }, mode: 'off', latched: true, previous_mode: 'manual',
+    reason: 'GX connection lost', blocker: 'GX disconnected', cleanup: ['ram'], required_unavailable: ['soc'],
+    warnings: { ram: 'Verification mismatch' }, stop_id: 'private-id', last_communication: baseline.timestamp,
+  } };
+  const { read, control } = await diagnostics(t, message =>
+    message.type === recordingType ? catalog : { rows: [command, safety], next_offset: null });
+  await control('Inspect')();
+  for (const label of ['RAM setpoint · confirmed', 'Requested −3000 W', 'Effective −400 W',
+    'Observed −400 W', 'Measured grid 0 W', 'Measured battery missing', 'Refresh', '0.6 s',
+    'cmd-1', 'decision-2', 'matching observation', 'writer', 'achieved power']) {
+    assert.ok(read().includes(label), label);
+  }
+  await control('Recorded row', '@change')({ target: { value: '1' } });
+  assert.match(read(), /GX safety stop.*GX connection lost.*GX disconnected/);
+  assert.match(read(), /Observer disconnected/);
+  assert.match(read(), /Pending cleanup RAM setpoint/);
+  assert.match(read(), /Verification mismatch/);
+  assert.doesNotMatch(read(), /private-id|Recording error/);
+});
+
+test('GX timeline distinguishes inactive RAM, actual zero, zero export and unlimited feed-in', async t => {
+  const measured = { grid_power: baseline.data.grid_power, battery_power: baseline.data.grid_power };
+  const rows = [
+    { role: 'ram', requested: 0, effective: 0, observed: { value: null, state: 'inactive' } },
+    { role: 'feed_in', requested: 0, effective: 0, observed: { value: -1, state: 'valid' } },
+  ].map((data, sequence) => ({
+    ...baseline, sequence, kind: 'command', data: { ...data, measured, transition: 'readback' },
+  }));
+  const { read, control } = await diagnostics(t, message =>
+    message.type === recordingType ? catalog : { rows, next_offset: null });
+  await control('Inspect')();
+  assert.match(read(), /Effective 0 W Observed inactive/);
+  assert.match(read(), /Decision unavailable/);
+  await control('Recorded row', '@change')({ target: { value: '1' } });
+  assert.match(read(), /Effective 0 W \(zero export\) Observed Unlimited \(−1\)/);
 });
