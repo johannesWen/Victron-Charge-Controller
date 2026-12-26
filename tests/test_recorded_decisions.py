@@ -1,6 +1,7 @@
 """Recorded historical control evidence through the authenticated card API."""
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,8 @@ from .test_gx_flow import controller_hass as controller_hass, gx as gx, gx_entry
 from .test_gx_replay import ACTION, switch, wait_for_write, writes as writes
 from .test_measurements import saved_rows, setup
 from .test_recording import action, recording_rows, websocket
+from .test_recording_export import download
+from .test_recent_history import marker_api as marker_api
 from .test_tariffs import SELL, publish_intervals, set_tariff
 
 pytestmark = pytest.mark.parametrize("gx", [{"reports": {
@@ -21,7 +24,7 @@ pytestmark = pytest.mark.parametrize("gx", [{"reports": {
 }}], indirect=True)
 
 
-async def test_same_soc_retains_the_actual_latch_history(controller_hass, gx, writes):
+async def test_same_soc_retains_the_actual_latch_history(controller_hass, gx, writes, marker_api):
     hass = controller_hass
     hass.states.async_set("sensor.surplus", "1500", {"unit_of_measurement": "W"})
     await setup(hass, gx, solar_surplus_entity="sensor.surplus")
@@ -39,8 +42,14 @@ async def test_same_soc_retains_the_actual_latch_history(controller_hass, gx, wr
     await gx.control(soc=18)
     await eventually(lambda: hass.states.is_state(ACTION, "idle"))
     await eventually(lambda: (RAM, 0) in writes)
-    rows = await saved_rows(hass)
+    saved = await action(hass, "stop_recording")
+    rows = await recording_rows(hass, saved["session_id"])
     decisions = [row["data"] for row in rows if row["kind"] == "decision"]
+    archive = await download(marker_api, saved)
+    exported = [json.loads(line)["data"] for line in archive["decisions.jsonl"].splitlines()]
+    assert [(d["soc"], d["latches"], d["target_setpoint_w"]) for d in exported] == [
+        (d["soc"], d["latches"], d["target_setpoint_w"]) for d in decisions
+    ]
     approaches = [d for d in decisions if d["soc"] == 20.1]
     assert approaches
     assert any("min_soc" in d["reasons"] and d["desired_action"] == "idle" for d in decisions)
