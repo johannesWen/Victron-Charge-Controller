@@ -16,7 +16,8 @@ from homeassistant.util import dt as dt_util
 from .const import DOMAIN
 from .victron.status import gx_status
 from .forecast import ForecastSnapshot
-from .recording import LOOKBACK, OPTIONS, RecordingError, whole_number
+from .recording import LOOKBACK, RecordingError
+from .recording_store import SETTINGS
 from .services import _get_coordinator
 
 RECORDING_COMMAND = f"{DOMAIN}/recording"
@@ -34,13 +35,8 @@ def async_register_commands(hass: HomeAssistant) -> None:
         websocket_api.BASE_COMMAND_MESSAGE_SCHEMA.extend({
             "type": RECORDING_COMMAND,
             vol.Optional("action"): vol.In(["status", "configure", "start", "stop", "mark", "save"]),
-            vol.Optional("ring_enabled"): bool,
-            vol.Optional("ring_minutes"): vol.All(whole_number, vol.In([5, 15, 30, 60])),
             vol.Optional("lookback_minutes"): LOOKBACK,
-            **OPTIONS,
-            vol.Optional("retention_days"): vol.All(whole_number, vol.Range(min=1, max=30)),
-            vol.Optional("storage_limit_mb"): vol.All(whole_number, vol.Range(min=100, max=2000)),
-            vol.Optional("recording_limit"): vol.All(whole_number, vol.Range(min=1, max=100)),
+            **SETTINGS,
         }),
     )
     websocket_api.async_register_command(

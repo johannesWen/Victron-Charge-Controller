@@ -1,12 +1,14 @@
 """Private, incremental diagnostic records. All methods run in the HA executor."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import shutil
 import sqlite3
 import zlib
+
+import voluptuous as vol
 
 from homeassistant.util import dt as dt_util
 
@@ -17,6 +19,27 @@ RESERVE = 128_000_000
 # Leave room for an in-flight batch before enforcing the 2 GB maximum on commit.
 MAX_BYTES = 2_000_000_000 + RESERVE
 BLOCK_BYTES = 1_048_576
+
+
+def whole_number(value):
+    if type(value) is not int:
+        raise vol.Invalid("Expected a whole number")
+    return value
+
+
+OPTIONS = {
+    vol.Optional("duration_minutes"): vol.All(whole_number, vol.Range(min=15, max=1440)),
+    vol.Optional("profile"): vol.All(str, vol.In(INTERVALS)),
+}
+SETTINGS = {
+    **OPTIONS,
+    vol.Optional("ring_enabled"): bool,
+    vol.Optional("ring_minutes"): vol.All(whole_number, vol.In([5, 15, 30, 60])),
+    vol.Optional("retention_days"): vol.All(whole_number, vol.Range(min=1, max=30)),
+    vol.Optional("storage_limit_mb"): vol.All(whole_number, vol.Range(min=100, max=2000)),
+    vol.Optional("recording_limit"): vol.All(whole_number, vol.Range(min=1, max=100)),
+}
+_VALIDATORS = {str(name): vol.Schema(rule) for name, rule in SETTINGS.items()}
 
 
 def blocks(rows):
@@ -48,23 +71,27 @@ def counter(value):
     return type(value) is int and value >= 0
 
 
-def resumable(session):
-    """Only resume a timed session with intact timing and sample counters."""
+def valid_checkpoint(session):
+    """Check catalog metadata before scheduling expiry or resuming a timed session."""
     try:
         start = datetime.fromisoformat(session["started_at"])
-        deadline = datetime.fromisoformat(session["deadline"])
-        minutes = session["duration_minutes"]
-        return (
-            start.tzinfo is not None and type(minutes) is int and 15 <= minutes <= 1440
-            and type(session["duration_seconds"]) in (int, float)
-            and 0 <= session["duration_seconds"] <= minutes * 60
+        duration = session["duration_seconds"]
+        if not (
+            start.tzinfo is not None and type(duration) in (int, float) and 0 <= duration <= 86400
             and type(session["unknown_loss"]) is bool
             and all(counter(session[key]) for key in (
                 "expected_samples", "samples", "dropped_samples", "dropped_events", "size_bytes",
             ))
-            and deadline == start + timedelta(minutes=minutes)
-            and session["profile"] in INTERVALS
             and session["expected_samples"] == session["samples"] + session["dropped_samples"]
+        ):
+            return False
+        if session["reason"] is not None:
+            return True
+        minutes = session["duration_minutes"]
+        return (
+            session["total_rows"] > 0 and type(minutes) is int and 15 <= minutes <= 1440
+            and duration <= minutes * 60 and session["profile"] in INTERVALS
+            and datetime.fromisoformat(session["deadline"]) == start + timedelta(minutes=minutes)
         )
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
@@ -169,7 +196,17 @@ class RecordingStore:
 
     def _settings(self, db):
         result = db.execute("SELECT value FROM settings WHERE id = 1").fetchone()
-        return RETENTION | (json.loads(result[0]) if result else {})
+        stored = json.loads(result[0]) if result else {}
+        settings = RETENTION.copy()
+        if isinstance(stored, dict):
+            for name, validate in _VALIDATORS.items():
+                if name in stored:
+                    with suppress(vol.Invalid):
+                        settings[name] = validate(stored[name])
+        # Do not silently extend an opted-in history window after damage.
+        if "ring_minutes" not in settings:
+            settings.pop("ring_enabled", None)
+        return settings
 
     def _delete(self, db, session_id):
         # A large deletion can journal the old pages and move the tail of
@@ -215,8 +252,7 @@ class RecordingStore:
                 count += len(block)
             except (zlib.error, ValueError, KeyError, IndexError, TypeError):
                 break
-        if (not intact or count != total or samples != session.get("samples")
-                or (session["reason"] is None and (not count or not resumable(session)))):
+        if not intact or count != total or samples != session.get("samples") or not valid_checkpoint(session):
             expected = session.get("expected_samples")
             expected = max(samples, expected) if counter(expected) else samples
             session.update(
