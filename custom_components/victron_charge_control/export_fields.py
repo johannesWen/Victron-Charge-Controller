@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 from .const import CONTROL_MODES, MAX_FIXED_PLANS
 from .diagnostics import filtered_identity
+from .incidents import TRIGGERS
 from .recorded_decisions import _SETTINGS, _SLOTS, _tariff
 from .victron.control import _stop_reason
 from .victron.metrics import ROLES
@@ -67,9 +68,12 @@ _FIELDS = {
     "warnings": ROLES, "channels": ("hub", "observer"),
     "gap": ("reason", "from_seconds", "to_seconds", "dropped_samples", "dropped_events", "unknown_loss"),
     "marker": (),
+    "incident": ("version", "incident_id", "fault", "phase", "requested_before_seconds",
+                 "requested_after_seconds", "before_seconds", "cooldown_seconds"),
 }
 _FIELDS["previous_latches"] = _FIELDS["latches"]
 _LABELS = {
+    *(key.removeprefix("trigger_") for key in TRIGGERS), "trigger", "repeat", "recovered", "early_stop", "cooldown",
     *CONTROL_MODES, *ROLES, "grid_power", "meter", "external", "none", "ha", "gx", "forecast", "controller",
     "", "%", "W", "kWh", "EUR", "EUR/kWh", "charge", "pv_charge", "discharge", "idle", "blocked",
     "user", "automation", "schedule", "restoration", "integration", "watchdog", "unknown",
@@ -131,7 +135,7 @@ def _field(key, value):
         return _tariff(value)
     if key in ("decision_id", "revision") and re.fullmatch(r"[a-f0-9]{16}-[dr][0-9]+", value):
         return value
-    if key == "command_id" and re.fullmatch(r"[a-f0-9]{32}", value):
+    if key in ("command_id", "incident_id") and re.fullmatch(r"[a-f0-9]{32}", value):
         return value
     if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.+-]+Z?", value):
         return datetime.fromisoformat(value).isoformat(timespec="microseconds")
@@ -140,7 +144,7 @@ def _field(key, value):
 
 def evidence(row):
     kind = row["kind"]
-    if kind not in ("baseline", "sample", "change", "decision", "command", "safety", "settings", "marker", "gap"):
+    if kind not in ("baseline", "sample", "change", "decision", "command", "safety", "settings", "marker", "gap", "incident"):
         raise ValueError
     return {
         "sequence": int(row["sequence"]), "timestamp": datetime.fromisoformat(row["timestamp"]).isoformat(timespec="microseconds"),

@@ -203,7 +203,7 @@ class Recorder:
             with suppress(RecordingError):
                 await self._io(self.store.cleanup)
         self._schedule_cleanup()
-        if self.settings["ring_enabled"] or interrupted:
+        if self.settings["ring_enabled"] or self.settings["automatic_enabled"] or interrupted:
             await self._prepare_capture()
         if self.settings["ring_enabled"] and not self.closed:
             self._enable_ring()
@@ -275,7 +275,7 @@ class Recorder:
                 raise RecordingError("recording_invalid_settings")
             if operation == "start" and self.current:
                 raise RecordingError("recording_already_running")
-            if operation == "start" or options.get("ring_enabled"):
+            if operation == "start" or options.get("ring_enabled") or options.get("automatic_enabled"):
                 await self._prepare_capture()
             if card and options:
                 if operation not in {"configure", "start"}:

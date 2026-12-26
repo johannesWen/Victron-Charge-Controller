@@ -185,12 +185,12 @@ Version 1 ZIPs include the following files.
 
 | Member | How to use it |
 | --- | --- |
-| `metadata.json` | Check the capture environment, version, UTC interval, profile, units, signs and coverage. |
+| `metadata.json` | Check the capture environment, version, UTC interval, profile, units, signs and coverage. The High Detail history prefix and sampling duration are listed separately. |
 | `configuration.json` | Start with the effective readings and technical settings. Follow later revision IDs in the events. |
 | `measurements.csv` | Plot a reading alongside its unit and state. A blank numeric value can mean unavailable or inactive. A recorded zero is a value. |
 | `decisions.jsonl` | Inspect the recorded demand, SOC protection, calculation and settings revision. |
 | `commands.jsonl` | Match transitions by command ID, then follow the decision ID. A matching readback confirms an observed setting only. |
-| `events.jsonl` | Read the safety, marker, settings, input and gap events in sequence. |
+| `events.jsonl` | Read safety, marker, settings, incident, input and gap events in sequence. Follow the incident ID through trigger, repeat and recovery. |
 | `diagnostics.json` | Check the last available technical status, capabilities, interval counters and watchdog evidence. |
 | `report.md` | Review the environment, settings, losses, first 50 findings and first 200 relevant events before sharing. |
 

@@ -196,10 +196,13 @@ class Archive:
             if detail == self.last_decision:
                 return
             self.last_decision = detail
+        if kind == "incident":
+            detail = f'{data["fault"]} · {data["phase"]} · rules v{data["version"]}'
         if kind == "gap":
             self.drops.update({key: data[key] for key in ("dropped_events", "dropped_samples")})
             self.unknown_loss |= data["unknown_loss"]
-            severity = "warning"
+            if data.get("reason") != "cooldown":
+                severity = "warning"
             detail = data.get("reason", "missing observations")
         line = f'- {row["timestamp"]} #{row["sequence"]} {kind} {detail}'
         if severity:
@@ -224,7 +227,15 @@ class Archive:
         coverage["completeness"] = (
             coverage["samples"] / coverage["expected_samples"] if coverage["expected_samples"] else None
         )
+        # A merged ring prefix is always High Detail. Cooldown markers after
+        # sampling stopped do not create an expectation of missing readings.
+        low = (self.start - self.origin).total_seconds()
+        high = (self.end - self.origin).total_seconds()
+        history = max(0, min(high, session.get("history_seconds", 0)) - low)
+        sampling = max(0, min(high, session.get("sampling_seconds", high)) - low)
         return {
+            "history_seconds": history, "history_interval_seconds": 1 if history else None,
+            "sampling_seconds": sampling,
             **environment(session.get("environment", {})), "format_version": 1, "recording_format": session.get("recording_format", 0),
             "variant": self.options["variant"], "include_notes": self.options["include_notes"],
             "start": _iso(self.start), "end": _iso(self.end), "profile": session["profile"],

@@ -9,7 +9,7 @@ from zipfile import ZipFile
 import pytest
 from homeassistant.setup import async_setup_component
 
-from .test_gx_actions import OPTIMIZED, set_mode
+from .test_gx_actions import OPTIMIZED, notifications as notifications, set_mode
 from .test_gx_stop_rehearsal import wait_for_status
 from .test_measurements import setup
 from .test_recording import action, recording_rows, websocket
@@ -402,3 +402,40 @@ async def test_export_rejects_an_outdated_card_preview(controller_hass, gx, mark
         async with marker_api.post(EXPORT, json={**options, "action": method}) as reply:
             assert reply.status == 412
     assert await download(marker_api, session, expected_rows=session["total_rows"])
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+@pytest.mark.parametrize("history", [False, True])
+async def test_export_grouped_automatic_incident_and_sampling_intervals(
+    controller_hass, gx, marker_api, notifications, history,
+):
+    from .test_incidents import configure, saved
+
+    hass = controller_hass
+    await setup(hass, gx)
+    await configure(
+        hass, automatic_enabled=True, ring_enabled=history, before_minutes=5 if history else 0,
+        after_minutes=0, profile="standard",
+    )
+    if history:
+        await asyncio.sleep(1.05)
+    await gx.control(lost_soc=True)
+    await wait_for_status(hass, lambda s: "soc" in s["required_unavailable"])
+    session = await saved(hass)
+    await gx.control(lost_soc=False)
+    await wait_for_status(hass, lambda s: not s["required_unavailable"])
+    await hass.async_block_till_done()
+    files = await download(marker_api, session)
+    meta = json.loads(files["metadata.json"])
+    assert meta["profile"] == "standard" and meta["interval_seconds"] == 5
+    assert meta["build"]["version"] and meta["firmware"]
+    assert meta["coverage"]["samples"] == meta["coverage"]["expected_samples"] == int(history)
+    if history:
+        assert meta["history_interval_seconds"] == 1 and meta["history_seconds"] >= 1
+    events = [json.loads(row) for row in files["events.jsonl"].splitlines()]
+    incidents = [r["data"] for r in events if r["kind"] == "incident"]
+    assert [r["phase"] for r in incidents] == ["trigger", "recovered"]
+    assert all(r["fault"] == "required_sensor" and r["version"] == 1 for r in incidents)
+    assert incidents[0]["incident_id"] == incidents[1]["incident_id"] == session["incidents"][0]["incident_id"]
+    assert any(r["data"].get("reason") == "cooldown" for r in events)
+    assert b"required_sensor" in files["report.md"] and b"recovered" in files["report.md"]
