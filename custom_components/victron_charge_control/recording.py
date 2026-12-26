@@ -88,6 +88,7 @@ ERROR_MESSAGES = {
     "recording_not_found": "Recording not found",
     "recording_already_running": "A recording is already running",
     "recording_protected_limit": "Protected recordings prevent cleanup. Unprotect a recording or raise the limits.",
+    "recording_invalid_range": "Select a time within this recording",
     "recording_invalid_settings": "Settings require configure or start",
     "recording_ring_required": "Enable a ring covering the requested prehistory or set history to zero",
     "ring_empty": "The ring buffer is empty",
@@ -116,6 +117,8 @@ class Recorder:
             f".{DOMAIN}", f"{sha256(entry.entry_id.encode()).hexdigest()[:16]}.sqlite"
         )))
         self.lock = asyncio.Lock()
+        self.investigation_lock = asyncio.Lock()
+        self.chart_index = None, []
         self.build = None
         self.loaded = False
         self.closed = False
@@ -848,7 +851,7 @@ class Recorder:
                     self.current["early_stop"] = True
                     self._row("incident", {
                         "phase": "early_stop", "version": 1, "incident_id": event["incident_id"], "fault": event["fault"],
-                    }, elapsed, dt_util.utcnow())
+                    }, elapsed, datetime.fromisoformat(self.current["started_at"]) + timedelta(seconds=elapsed))
                     break
 
     async def _finish(self, reason: str) -> None:

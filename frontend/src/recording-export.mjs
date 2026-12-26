@@ -96,7 +96,11 @@ export class RecordingExport {
     }
   }
 
-  render(session, counts, timestamp) {
+  close(session_id) {
+    if (this.form?.session_id === session_id) this.form = null;
+  }
+
+  render(session, counts, timestamp, range) {
     const open = session.session_id === this.form?.session_id;
     const form = this.form;
     const preview = form?.preview;
@@ -110,10 +114,10 @@ export class RecordingExport {
       <button aria-expanded=${open} @click=${() => {
         this.form = open ? null : {
           session_id: session.session_id, rows: session.total_rows, variant: 'support', include_notes: false,
-          start: '', end: '', context: '0',
+          start: range?.start ?? '', end: range?.end ?? '', context: '0',
         };
         this.update();
-      }}>${open ? 'Close export' : 'Export recording'}</button>
+      }}>${open ? 'Close export' : range ? 'Export this range' : 'Export recording'}</button>
       ${open ? html`
         <p>Consumption patterns, exact times and prices can reveal household activity. Review any free text before sharing.</p>
         ${form.unsupported ? button('Download Personal original', 'original') : html`

@@ -16,17 +16,20 @@ from .recording_export import Archive
 from .recording_store import supported, whole_number
 
 
-def _instant(value):
-    stamp = datetime.fromisoformat(value)
-    if stamp.tzinfo is None:
-        raise vol.Invalid("UTC offset required")
-    return stamp.astimezone(UTC)
+def instant(value):
+    try:
+        stamp = datetime.fromisoformat(value)
+        if stamp.tzinfo is None:
+            raise vol.Invalid("UTC offset required")
+        return stamp.astimezone(UTC)
+    except (ValueError, OverflowError):
+        raise vol.Invalid("Invalid timestamp") from None
 
 
 _REQUEST = vol.Schema({
     vol.Required("action"): vol.In(["preview", "report", "download", "original"]),
-    vol.Optional("start"): vol.All(str, _instant),
-    vol.Optional("end"): vol.All(str, _instant),
+    vol.Optional("start"): vol.All(str, instant),
+    vol.Optional("end"): vol.All(str, instant),
     vol.Optional("context_seconds", default=0): vol.All(whole_number, vol.Range(min=0, max=86400)),
     vol.Optional("include_notes", default=False): bool,
     vol.Optional("expected_rows"): vol.All(whole_number, vol.Range(min=0)),
