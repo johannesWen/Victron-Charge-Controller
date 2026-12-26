@@ -160,12 +160,12 @@ async def test_active_admin_only_and_limited_automation_results(controller_hass,
         assert not (await action(hass, "recording_status", context=admin))["active"]
         owner.is_active = False
         for user in (owner, viewer):
-            for operation in ("status", "configure", "start", "stop"):
+            for operation in ("status", "configure", "start", "stop", "save", "mark"):
                 denied = await websocket(hass, user=user, action=operation)
                 assert denied["error"]["code"] == "unauthorized"
             denied = await websocket(hass, "recording_details", user=user, session_id="0" * 32)
             assert denied["error"]["code"] == "unauthorized"
-            for service in ("recording_status", "start_recording", "stop_recording"):
+            for service in ("recording_status", "start_recording", "stop_recording", "mark_event", "save_ring_buffer"):
                 with pytest.raises(Unauthorized):
                     await action(hass, service, context=Context(user_id=user.id))
         automation = Context(parent_id="automation")
@@ -186,6 +186,8 @@ async def test_ha_action_descriptions_and_field_validation(controller_hass, gx):
             ("start_recording", {"duration_minutes", "profile"}),
             ("stop_recording", set()),
             ("recording_status", set()),
+            ("mark_event", {"comment"}),
+            ("save_ring_buffer", {"lookback_minutes"}),
         ):
             assert set(services[service]["fields"]) == fields
             key = f"component.{DOMAIN}.services.{service}"

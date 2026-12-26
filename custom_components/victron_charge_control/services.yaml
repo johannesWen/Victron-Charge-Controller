@@ -352,3 +352,21 @@ start_recording:
 stop_recording: {}
 
 recording_status: {}
+
+mark_event:
+  fields:
+    comment:
+      selector:
+        text:
+          multiline: true
+
+save_ring_buffer:
+  fields:
+    lookback_minutes:
+      selector:
+        number:
+          min: 1
+          max: 60
+          step: 1
+          mode: box
+          unit_of_measurement: min

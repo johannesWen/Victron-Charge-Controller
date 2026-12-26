@@ -105,6 +105,14 @@ Select **Diagnostics** in the editor or set `view: diagnostics`. Recording start
 
 Recordings stay on the Home Assistant host, separate from HA Recorder and the standard diagnostics download. Keep them private. Even filtered readings, prices and exact times can reveal household activity. For automation, see [Diagnostic recording actions](reference/actions.md#diagnostic-recording).
 
+### Recent history and markers
+
+**Enable ring buffer** starts capturing recent history in memory. It starts off. Choose 5, 15 (default), 30 or 60 minutes. The buffer takes a snapshot every second and keeps events between samples. It discards the oldest history when it reaches the selected duration or 32 MB. Check the available time, especially after startup or a burst of reports. Disabling the buffer, restarting Home Assistant or reloading the integration clears unsaved history. Home Assistant remembers your settings.
+
+Select **Mark Event** to flag an observation in the timed recording, the ring buffer or both. A marker in the buffer alone expires with the surrounding history. The optional private note accepts up to 500 characters. Leave credentials and identifiers out. To see the precise UTC time, local offset and note, inspect the saved recording and select the marker under **Recorded row**.
+
+Select **Save Recent History** to create a private recording without emptying the buffer or interrupting a timed session. Leave **Lookback** blank for all available history or enter 1–60 minutes. Check the saved start and end times. **Truncated** means the available window was shorter than requested. Rows labeled as earlier context retain their original timestamps so you can interpret the first readings.
+
 ### Managing saved recordings
 
 In **Saved recordings**, compare the sample counts and percentage with the size and loss indicators. Select **Protect Recording** to keep evidence through automatic cleanup. **Unprotect** makes it eligible for cleanup immediately. To remove a recording yourself, choose **Delete recording** and then **Confirm deletion**. This also works for a protected recording. Only active administrators can manage saved recordings.

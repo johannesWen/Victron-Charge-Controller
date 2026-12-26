@@ -579,9 +579,29 @@
       "name": "Stop and save diagnostic recording",
       "description": "End the current recording early and return its saved status and coverage."
     },
+    "mark_event": {
+      "name": "Mark event",
+      "description": "Place a timestamped marker in the active recording, the enabled ring buffer or both.",
+      "fields": {
+        "comment": {
+          "name": "Private note",
+          "description": "Optional plain text up to 500 characters. Do not enter credentials or identifiers."
+        }
+      }
+    },
+    "save_ring_buffer": {
+      "name": "Save recent history",
+      "description": "Save buffered history as a private recording. Returns actual time bounds and whether the window was truncated.",
+      "fields": {
+        "lookback_minutes": {
+          "name": "Lookback in minutes",
+          "description": "Choose 1 to 60 whole minutes or omit to save all available history."
+        }
+      }
+    },
     "recording_status": {
       "name": "Get diagnostic recording status",
-      "description": "Check remaining time, recorded and missed samples, storage and errors. Results exclude measurements."
+      "description": "Check remaining time, recorded and missed samples, ring coverage, storage and errors. Results exclude measurements."
     },
     "set_gx_mode": {
       "name": "Set GX mode",
