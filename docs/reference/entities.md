@@ -13,6 +13,44 @@ These sensors report the current GX session and selected grid source. Renaming o
 | Observed permanent setpoint, Observed RAM setpoint | Latest grid settings. `observation_state` distinguishes an inactive override from a valid number. |
 | Observed maximum feed-in, Observed discharge hold | Additional diagnostics, disabled by default. |
 
+## Recording diagnostics
+
+These eight entities start disabled on installation and upgrade. Open **Settings → Devices & services → Victron Charge Control**, select the controller device, show disabled entities and enable the ones you need. Enabling them preserves your [recording settings](actions.md#diagnostic-recording) and sends no extra requests to the GX.
+
+| Entity | Meaning |
+| --- | --- |
+| Recording Active | On while a recording is open, including finalization. |
+| Ring Buffer Active | Shows `ring_active` from `recording_status`. Check `ring_coverage_seconds` for actual coverage in memory. |
+| Recording Error | On when `recording_status` reports a recorder error. A GX safety stop alone leaves it off. |
+| Recording Remaining | Seconds left until the deadline, zero when idle or finalizing. |
+| Recordings Count | Number of saved recordings, including partial and protected sessions. |
+| Recording Storage Used | Size of the private database in decimal MB, including settings, indexes and in-progress writes. It can stay above zero after deleting all recordings. |
+| Last Recording | UTC start time of the most recently saved recording (`last_recording`), `unknown` when none are stored. |
+| Dropped Samples | Known missing samples in the active recording, otherwise the most recently saved one. Zero when no recording exists. |
+
+If Home Assistant cannot load the catalog, `recorder_available` is false in `recording_status`. Recording Error turns on and the other seven entities are `unavailable`. Restore storage access and run `victron_charge_control.recording_status` to retry. The entities expose no comments, recording IDs, links or file paths. Changes in recording state and sample loss are reported promptly. During recording, routine progress updates arrive roughly every 30 seconds. Use `recording_status` for an up-to-date countdown.
+
+### Recording storage alert
+
+Enable **Recording Error** and **Recording Storage Used**. Paste this example into a new automation's YAML editor and adjust the entity IDs if you renamed them. It posts a Home Assistant notification when the recorder reports a problem or usage crosses 400 MB, 80% of the default limit. Adjust the threshold if you change the limit.
+
+```yaml
+alias: Check Victron recording storage
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.victron_charge_control_recording_error
+    to: "on"
+  - trigger: numeric_state
+    entity_id: sensor.victron_charge_control_recording_storage_used
+    above: 400
+actions:
+  - action: persistent_notification.create
+    data:
+      notification_id: victron_recording_alert
+      title: Check Victron recordings
+      message: Open Diagnostics to check recorder errors and available storage.
+```
+
 ## Controller entities
 
 | Entity | Platform | Description |

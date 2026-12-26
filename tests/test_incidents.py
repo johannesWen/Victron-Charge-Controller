@@ -9,6 +9,7 @@ from .test_gx_flow import controller_hass as controller_hass, gx as gx
 from .test_gx_replay import start, switch, writes as writes
 from .test_gx_stop_rehearsal import wait_for_status
 from .test_recording import action, recording_rows, websocket
+from .test_recording_entities import ACTIVE, COUNT, REMAINING, enable_entities
 
 pytestmark = pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
 
@@ -360,3 +361,17 @@ async def test_cooldown_history_bounded_and_protected_limit_blocks_new_incidents
         assert not status["active"] and status["recording_count"] == 1
         assert status["last_error_code"] == "recording_protected_limit"
         assert len([n for n in notifications.values() if "Diagnostics" in n["message"]]) == 1
+
+
+async def test_entities_follow_automatic_session(controller_hass, gx):
+    hass = controller_hass
+    async with bound_entry(hass, gx) as entry:
+        await enable_entities(hass, entry)
+        await configure(hass, automatic_enabled=True, before_minutes=0)
+        await gx.control(lost_soc=True)
+        await wait_for_status(hass, lambda s: "soc" in s["required_unavailable"])
+        await hass.async_block_till_done()
+        assert hass.states.is_state(ACTIVE, "on")
+        assert hass.states.is_state(REMAINING, "300")
+        await action(hass, "stop_recording")
+        assert hass.states.is_state(ACTIVE, "off") and hass.states.is_state(COUNT, "1")

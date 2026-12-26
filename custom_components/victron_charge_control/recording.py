@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -23,6 +23,7 @@ from homeassistant.components import persistent_notification
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import ServiceCall, SupportsResponse
 from homeassistant.exceptions import ServiceValidationError, Unauthorized
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.util import dt as dt_util
 
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from .coordinator import VictronChargeControlCoordinator
 
 MAX_PENDING = 128
+ENTITY_PROGRESS_SECONDS = 30
 ACTIONS = {
     "start_recording": "start", "stop_recording": "stop", "recording_status": "status",
     "mark_event": "mark", "save_ring_buffer": "save",
@@ -100,6 +102,8 @@ class Recorder:
         self.lock = asyncio.Lock()
         self.loaded = False
         self.closed = False
+        self._next_progress = 0
+        self._signal = f"{DOMAIN}_recording_{entry.entry_id}"
         self.expiry = None
         self.settings = {
             **AUTOMATIC, **RETENTION, "duration_minutes": 60, "profile": "high_detail",
@@ -123,6 +127,22 @@ class Recorder:
                 supports_response=SupportsResponse.OPTIONAL,
             )
         entry.async_on_unload(self.close)
+
+    @asynccontextmanager
+    async def _update(self, *, progress: bool = False):
+        """Publish the resulting state even when a write fails."""
+        async with self.lock:
+            count = len(self.recordings)
+            error = self.error_code
+            try:
+                yield
+            finally:
+                if not progress or error != self.error_code or count != len(self.recordings):
+                    self._notify_entities()
+
+    def _notify_entities(self) -> None:
+        self._next_progress = self.hass.loop.time() + ENTITY_PROGRESS_SECONDS
+        async_dispatcher_send(self.hass, self._signal, self._metrics())
 
     async def close(self) -> None:
         """Save the current recording on unload."""
@@ -190,7 +210,7 @@ class Recorder:
             self.expiry = self.hass.loop.call_later(delay, lambda: self.hass.async_create_task(self._expire()))
 
     async def _expire(self) -> None:
-        async with self.lock:
+        async with self._update():
             if not self.closed:
                 with suppress(RecordingError):
                     await self._io(self.store.cleanup)
@@ -207,7 +227,7 @@ class Recorder:
         # A previous batch may still hold the lock. Stop observing immediately.
         if operation == "stop" and not options and self.current and not self.closed:
             self._end_capture("stopped")
-        async with self.lock:
+        async with self._update(progress=operation == "details"):
             if self.closed:
                 raise RecordingError("recording_shutting_down")
             if not self.loaded:
@@ -271,6 +291,22 @@ class Recorder:
     def _elapsed(self) -> float:
         return self.hass.loop.time() - self.start_time
 
+    def _metrics(self) -> dict:
+        """Share only operational fields with diagnostics and recording status."""
+        latest = self.recordings[0] if self.recordings else {}
+        collecting = self.current and not self.current["reason"]
+        return {
+            "recorder_available": self.loaded and not self.closed,
+            "active": bool(self.current),
+            "ring_active": self.ring is not None,
+            "remaining_seconds": max(0, math.ceil(self.duration - self._elapsed())) if collecting else 0,
+            "recording_count": len(self.recordings),
+            "storage_bytes": self.store.size,
+            "last_recording": latest.get("started_at"),
+            "dropped_samples": (self.current or latest).get("dropped_samples", 0),
+            "last_error_code": self.error_code,
+        }
+
     def _status(self, card: bool) -> dict:
         session = self.current or (self.recordings[0] if self.recordings else {})
         collecting = self.current and not session["reason"]
@@ -284,7 +320,7 @@ class Recorder:
             "samples": 0, "expected_samples": 0, "dropped_samples": 0,
             "dropped_events": 0, "unknown_loss": False, "size_bytes": 0,
             **session,
-            "active": bool(self.current),
+            **self._metrics(),
             "ring_coverage_seconds": end - self.ring.start if self.ring else 0,
             "ring_bytes": self.ring.size if self.ring else 0,
             "ring_memory_limited": bool(self.ring and self.ring.memory_start == self.ring.start),
@@ -292,11 +328,7 @@ class Recorder:
                 dt_util.utcnow() - timedelta(seconds=end - self.ring.start)
             ).isoformat(timespec="microseconds") if self.ring else None,
             "elapsed_seconds": elapsed,
-            "remaining_seconds": max(0, math.ceil(self.duration - elapsed)) if collecting else 0,
-            "recording_count": len(self.recordings),
-            "storage_bytes": self.store.size,
             "last_error": ERROR_MESSAGES.get(self.error_code),
-            "last_error_code": self.error_code,
         }
         if card:
             return {"settings": self.settings, "status": status, "recordings": self.recordings}
@@ -437,7 +469,7 @@ class Recorder:
     async def _capture(self):
         """One bounded worker, independent of the report and control callbacks."""
         while self.occurrences:
-            async with self.lock:
+            async with self._update():
                 faults, at, now = self.occurrences[0]
                 # A verification failure and its resulting safety stop can
                 # arrive in the same control tick, even with zero posthistory.
@@ -542,7 +574,7 @@ class Recorder:
             self._end_capture("interrupted")
         if self.source:
             self._release_source()
-        async with self.lock:
+        async with self._update():
             if self.current:
                 await self._finish("interrupted")
 
@@ -643,7 +675,11 @@ class Recorder:
             self._end_capture("completed")
             self.hass.async_create_task(self._complete(self.current))
             return
+        dropped = self.current["dropped_samples"]
         self._sample(elapsed)
+        # Keep progress visible even when the writer stalls. Signal losses promptly.
+        if self.hass.loop.time() >= self._next_progress or self.current["dropped_samples"] != dropped:
+            self._notify_entities()
         history = self.current.get("history_seconds", 0)
         next_tick = min(self.duration, history + int(elapsed - history) + 1)
         self.timer = self.hass.loop.call_at(self.start_time + next_tick, self._tick)
@@ -656,7 +692,7 @@ class Recorder:
             self.hass.async_create_task(self._flush(self.current))
 
     async def _flush(self, session: dict) -> None:
-        async with self.lock:
+        async with self._update(progress=True):
             if self.current is session and not session["reason"]:
                 await self._write()
                 self.writing = False
@@ -715,7 +751,7 @@ class Recorder:
         return True
 
     async def _complete(self, session: dict) -> None:
-        async with self.lock:
+        async with self._update():
             if self.current is session:
                 await self._finish("completed")
 
@@ -740,6 +776,7 @@ class Recorder:
         self._flush_gap(elapsed)
         self.current["duration_seconds"] = elapsed
         self.current["reason"] = "completed" if elapsed >= self.duration else reason
+        self._notify_entities()
         if reason == "stopped":
             for event in self.current.get("incidents", []):
                 if event["phase"] != "trigger":
