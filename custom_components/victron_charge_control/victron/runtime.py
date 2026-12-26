@@ -1,5 +1,6 @@
 """Home Assistant lifecycle and actions for a bound GX."""
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 import logging
 from pathlib import Path
@@ -164,6 +165,7 @@ class GXRuntime:
         self.last_communication: datetime | None = None
         self.battery_power_configured = False
         self._reports = self._invalid_reports = 0
+        self.report_observer: Callable[[str, Reading], None] | None = None
         self._store = _control_store(hass, entry)
         binding = entry.data.get("binding", {})
         self._target = control_target(entry.data)
@@ -253,6 +255,8 @@ class GXRuntime:
                 self._startup_soc.append((generation, path, reading))
         if self._ready:
             self.control.tick()
+        if self.report_observer:
+            self.report_observer(path, reading)
         # Only path support survives reload, never a previous session's value.
         if (
             path not in RUNTIME_GUARD_PATHS
