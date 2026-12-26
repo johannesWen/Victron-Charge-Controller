@@ -398,6 +398,9 @@ async def test_manual_capture_keeps_active_ring_context_and_only_in_window_watch
     assert meta["severity"]["critical"] > 0
     assert json.loads(full["diagnostics.json"])["last_watchdog"]["data"]["latched"]
     events = [json.loads(row) for row in full["events.jsonl"].splitlines()]
+    settings = [row["data"] for row in events if row["context"] and row["kind"] == "settings"]
+    assert settings[-1]["values"]["control_mode"] == "force_charge"
+    assert all("changes" not in revision for revision in settings)
     marker = next(r for r in events if r["kind"] == "marker")
     portion = await download(marker_api, session, start=marker["timestamp"])
     assert json.loads(portion["diagnostics.json"])["last_watchdog"] is None

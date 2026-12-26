@@ -22,6 +22,14 @@ def _iso(stamp):
     return stamp.isoformat(timespec="microseconds")
 
 
+def _context(row):
+    """Include effective settings without disclosing a previous change."""
+    item = evidence(row)
+    if item["kind"] == "settings":
+        item["data"].pop("changes", None)
+    return item
+
+
 class Archive:
     """Bound memory to short block reads, effective state and a capped report."""
 
@@ -73,9 +81,9 @@ class Archive:
                 stamp = datetime.fromisoformat(row["timestamp"])
                 if row.get("context") or (not self.full and stamp < self.start):
                     if kind is None:
-                        self.remember(evidence(row))
+                        self.remember(_context(row))
                     elif row.get("context") and self.start == self.origin:
-                        yield evidence(row)
+                        yield _context(row)
                     continue
                 if not self.full and stamp > self.end:
                     continue
@@ -122,7 +130,6 @@ class Archive:
         elif kind == "safety":
             self.status = data
         elif kind == "settings":
-            data.pop("changes", None)
             self.before[kind] = row
             self.settings = data
         elif kind == "decision":
@@ -138,10 +145,7 @@ class Archive:
 
     def prior_reference(self, ref):
         if ref and (match := self.store.reference(self.session, ref, self.first)):
-            prior = evidence(match)
-            if prior["kind"] == "settings":
-                prior["data"].pop("changes", None)
-            self.link(prior)
+            self.link(_context(match))
             return True
         return False
 
