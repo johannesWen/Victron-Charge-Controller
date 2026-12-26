@@ -1,4 +1,4 @@
-homeassistant==2026.12.0
+homeassistant==2026.12.3
 async-upnp-client==0.49.0
 victron-mqtt>=2026.11.6
 paho-mqtt>=2.1.0
