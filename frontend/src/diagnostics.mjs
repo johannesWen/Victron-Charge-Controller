@@ -1,6 +1,7 @@
 import { gxLabel, gxEvidence } from './gx-evidence.mjs';
 import { html, nothing } from 'lit';
 import { live } from 'lit/directives/live.js';
+import { RecordingChart } from './recording-chart.mjs';
 import { RecordingExport } from './recording-export.mjs';
 import { WebSocketPoller } from './websocket-poller.mjs';
 
@@ -143,10 +144,15 @@ function decisionEvidence(page, index) {
     decision = page.rows.slice(0, index + 1).findLast(row => row.kind === 'decision') ?? page.preceding_decision;
     if (!decision) return html`<p>No decision recorded at or before this point.</p>`;
   }
-  const { decision_id, revision, reasons = [], calculation, desired_action, dispatch, provisional_action,
-    confirmed_action, target_setpoint_w, unconstrained_w, demand, previous_latches, latches, ...inputs } = decision.data;
+  const revision = decision.data.revision;
   const settings = page.rows.find(row => row.kind === 'settings' && row.data.revision === revision)?.data
     ?? page.revisions?.[revision];
+  return decisionSummary(decision, settings, command);
+}
+
+function decisionSummary(decision, settings, command) {
+  const { decision_id, revision, reasons = [], calculation, desired_action, dispatch, provisional_action,
+    confirmed_action, target_setpoint_w, unconstrained_w, demand, previous_latches, latches, ...inputs } = decision.data;
   return html`
     <div class="section-header">${command ? 'Linked decision' : 'Last decision'} <span>#${decision.sequence}</span></div>
     <div>${timestamp(decision.timestamp)} · Local UTC${decision.local_offset}</div>
@@ -182,6 +188,26 @@ function evidence({ kind, data, has_note }, note) {
     ${losses(data)}
   `;
   return Object.entries(data).map(reading);
+}
+
+function pointEvidence({ row, decision, settings, commands }, note) {
+  return html`
+    ${row ? html`
+      <div class="section-header">Recorded row #${row.sequence} <span>${gxLabel(row) ?? row.kind}</span></div>
+      <div>${timestamp(row.timestamp)} · Local UTC${row.local_offset}</div>
+    ` : html`<p>No row recorded at or before this time in the selected range.</p>`}
+    ${decision?.context ? html`<p>Before the selected range</p>` : nothing}
+    ${decision ? decisionSummary(decision, settings?.data, row?.kind === 'command')
+      : html`<p>Decision unavailable for this point.</p>`}
+    ${commands.length ? html`
+      <div class="section-header">GX commands in range</div>
+      ${commands.map(item => html`
+        <div>#${item.sequence} · ${timestamp(item.timestamp)}</div>
+        ${gxEvidence(item, timestamp)}
+      `)}
+    ` : html`<p>No linked command recorded in this range.</p>`}
+    ${row && row.kind !== 'command' ? evidence(row, note) : nothing}
+  `;
 }
 
 function incidents(session) {
@@ -232,7 +258,6 @@ export class DiagnosticsView {
           this.pending = null;
           this.deleting = null;
         }
-        if (!state?.recordings.some(session => session.session_id === this.detail?.id)) this.detail = null;
         if (!this.pending) this.setState(state);
         requestUpdate();
       }, 5000, { expirePending: true },
@@ -241,12 +266,15 @@ export class DiagnosticsView {
   }
 
   stop() {
+    this.detail = null;
     this.exports.sync(null);
     this.poller.stop();
   }
 
   setState(state) {
     this.exports.sync(state?.recordings);
+    if (this.detail && !state?.recordings.some(session =>
+      session.session_id === this.detail.id && session.total_rows === this.detail.rows)) this.detail = null;
     if (!state?.settings.ring_enabled) this.lookback = '';
     if (this.state?.settings.ring_enabled !== state?.settings.ring_enabled
       || this.state?.status.active !== state?.status.active
@@ -350,14 +378,20 @@ export class DiagnosticsView {
     `;
   }
 
+  notes(id, offset, limit) {
+    const path = `${MARKERS}?session_id=${encodeURIComponent(id)}&offset=${offset}&limit=${limit}`;
+    return this.callApi('GET', path).catch(() => null);
+  }
+
   async inspect(id, offset = 0) {
-    const detail = this.detail = { id, offset, index: 0 };
+    if (this.detail?.chart) this.exports.close(this.detail.id);
+    const rows = this.state.recordings.find(session => session.session_id === id)?.total_rows;
+    const detail = this.detail = { id, rows, offset, index: 0 };
     this.requestUpdate();
     try {
       detail.page = await this.callWS({ type: RECORDING_TYPE + '_details', session_id: id, offset, limit: PAGE_SIZE });
       if (this.detail === detail && detail.page.rows.some(row => row.has_note)) {
-        const path = `${MARKERS}?session_id=${encodeURIComponent(id)}&offset=${offset}&limit=${PAGE_SIZE}`;
-        detail.notes = await this.callApi('GET', path).catch(() => null);
+        detail.notes = await this.notes(id, offset, PAGE_SIZE);
       }
     } catch {
       detail.error = true;
@@ -547,6 +581,24 @@ export class DiagnosticsView {
     `;
   }
 
+  inspector(session, detail) {
+    return html`
+      <button class="record-action" @click=${() => {
+        if (detail.chart) {
+          this.exports.close(session.session_id);
+          detail.chart = null;
+          this.requestUpdate();
+          return;
+        }
+        const chart = new RecordingChart(session.session_id, this.callWS, this.requestUpdate, this.exports,
+          sequence => this.detail?.chart === chart && this.notes(session.session_id, sequence, 1));
+        detail.chart = chart;
+        return detail.chart.load();
+      }}>${detail.chart ? 'Browse all rows' : 'Charts & findings'}</button>
+      ${detail.chart ? detail.chart.render(session, counts, timestamp, pointEvidence) : this.details(session.total_rows, detail)}
+    `;
+  }
+
   saved(session) {
     const open = this.detail?.id === session.session_id;
     const reasons = { ring: session.truncated ? 'Recent history · Truncated' : 'Recent history', completed: 'Completed', stopped: 'Stopped early', interrupted: 'Interrupted · Partial', error: 'Recording error' };
@@ -556,6 +608,7 @@ export class DiagnosticsView {
           <strong>${timestamp(session.started_at)}</strong>
           <button aria-expanded=${open} @click=${() => {
             if (!open) return this.inspect(session.session_id);
+            if (this.detail.chart) this.exports.close(session.session_id);
             this.detail = null;
             this.requestUpdate();
           }}>${open ? 'Close' : 'Inspect'}</button>
@@ -565,9 +618,9 @@ export class DiagnosticsView {
         <div>${PROFILES[session.profile]} · ${session.protected ? 'Protected' : 'Unprotected'}</div>
         ${incidents(session)}
         ${this.management(session)}
-        ${this.exports.render(session, counts, timestamp)}
+        ${open && this.detail.chart ? nothing : this.exports.render(session, counts, timestamp)}
         <div class="record-stats">${counts(session)}</div>
-        ${open ? this.details(session.total_rows, this.detail) : nothing}
+        ${open ? this.inspector(session, this.detail) : nothing}
       </article>
     `;
   }
