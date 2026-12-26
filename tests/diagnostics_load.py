@@ -18,6 +18,7 @@ from dev.gx.tests.test_protocol import RAM
 from .test_gx_actions import OPTIMIZED, set_mode
 from .test_gx_flow import controller_hass as controller_hass, gx as gx
 from .test_gx_stop_rehearsal import trace as trace, wait_for_status
+from .test_incidents import configure
 from .test_measurements import setup
 from .test_recording import action, websocket
 from .test_recent_history import admin_client
@@ -63,7 +64,7 @@ def heartbeat(results):
     print(json.dumps(results), flush=True)
 
 
-async def inspect_day(hass, status, results):
+async def inspect_day(hass, status, results, trace):
     session = {"session_id": status["session_id"]}
     start = monotonic()
     chart = await websocket(hass, "recording_chart", response_timeout=300, **session)
@@ -73,7 +74,18 @@ async def inspect_day(hass, status, results):
     assert len(power) <= 1024 and any(value is None for _, value in power)
     async with admin_client(hass) as client:
         start = monotonic()
-        async with client.post(EXPORT, json={"action": "download", **session}) as response:
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(client.post(EXPORT, json={"action": "download", **session}))
+            # Confirm HA is busy building the ZIP, before it sends response headers.
+            await asyncio.sleep(5)
+            async with client.post(EXPORT, json={"action": "preview", **session}) as preview:
+                assert preview.status == 429
+            results["probe_start_seconds"] = monotonic() - start
+            results["export_command_ms"] = await probe(hass, trace)
+            results["cleanup_seconds"] = monotonic() - start
+            assert not request.done(), "ZIP response arrived before control cleanup"
+        results["headers_seconds"] = monotonic() - start
+        async with request.result() as response:
             assert response.status == 200
             with TemporaryFile() as output:
                 async for chunk in response.content.iter_chunked(262144):
@@ -95,7 +107,8 @@ async def probe(hass, trace):
     await set_mode(hass, "force_charge")
     await wait_for_status(hass, lambda s: s["observed"]["ram"] == 3000)
     await set_mode(hass, "off")
-    await wait_for_status(hass, lambda s: not s["cleanup"])
+    stopped = await wait_for_status(hass, lambda s: not s["cleanup"])
+    assert stopped["mode"] == "off" and stopped["observed"]["ram"] == 0
     sent = next(t for op, key, value, t in trace if op == "W" and key == RAM and value == 3000 and t >= start)
     return 1000 * (sent - start)
 
@@ -107,13 +120,15 @@ async def test_day(controller_hass, gx, monkeypatch, enabled, trace):
     hass.states.async_set(METER, "0", WATTS)
     await setup(hass, gx, "external", grid_power_entity=METER)
     if enabled:
-        assert (await websocket(hass, action="configure", ring_enabled=True))["success"]
+        await configure(hass, ring_enabled=True)
         started = await action(hass, "start_recording", duration_minutes=DAY // 60)
         assert started["profile"] == "high_detail" and started["storage_limit_mb"] == 500
 
     results = {"enabled": enabled}
     with heartbeat(results):
         status = await simulate(hass, gx, monkeypatch, trace, results)
+        if not enabled:
+            results["post_day_command_ms"] = await probe(hass, trace)
     if enabled:
         assert status["reason"] == "completed" and status["expected_samples"] == DAY
         assert status["samples"] + status["dropped_samples"] == DAY
@@ -121,7 +136,7 @@ async def test_day(controller_hass, gx, monkeypatch, enabled, trace):
         assert status["storage_bytes"] <= 500_000_000
         investigation = {}
         with heartbeat(investigation):
-            await inspect_day(hass, status, investigation)
+            await inspect_day(hass, status, investigation, trace)
         assert investigation["support_zip_bytes"] > 0
     else:
         assert not status["recording_count"] and not status["ring_active"]
@@ -173,7 +188,7 @@ async def simulate(hass, gx, monkeypatch, trace, results):
             if second == 3600 and results["enabled"]:
                 assert status["ring_coverage_seconds"] == 900
                 results["default_ring_bytes"] = ring_bytes[-1]
-                assert (await websocket(hass, action="configure", ring_minutes=60))["success"]
+                await configure(hass, ring_minutes=60)
         if second % 21600 == 0:
             print(f"{second // 3600} h, {status['samples']} samples, {status['storage_bytes']} B", flush=True)
     assert len(commands) == 24

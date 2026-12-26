@@ -45,6 +45,26 @@ include enough preceding context to explain the last decision. A range limits
 the evidence shared, but the server may still scan the full recording. Wait for
 one export to finish before starting another.
 
+## Control during a full-day export
+
+A second run added one Force Charge request after each simulated day.
+The 3,000 W RAM write reached the loopback subscriber in **14.86 ms** with
+diagnostics disabled and **26.16 ms** during Support ZIP generation. In both
+cases HA observed the requested value. After the test selected Off, HA
+reported cleanup complete with RAM back at zero.
+
+The export probe started 5.01 seconds after the download request, once a
+concurrent preview returned HTTP 429 (busy). Cleanup finished at 5.14 seconds.
+The ZIP response headers arrived at 56.16 seconds and the 17.08 MB download
+finished at 56.17 seconds. This check let the export proceed normally.
+The [five-mode comparison](diagnostics-regression.md#check-control-during-recording)
+separately tests a stalled disk.
+
+These are single observations on a shared host. The disabled probe ran just
+after the day ended. The export probe followed a full-day chart request with
+the ring still active. The difference cannot establish the cost of exporting
+or predict worst-case delay.
+
 ## Choosing limits
 
 ### 32 MB ring
@@ -90,6 +110,10 @@ and requests 60 minutes after the first hour.
   This measures server work and local delivery, excluding browser rendering.
   The test allows five minutes for this WebSocket response. Other tests retain
   their three-second timeout.
+- The additional post-day probes are separate from the 24 hourly timings.
+  The export probe waits five seconds for work to begin and requires the HTTP
+  response to remain pending through cleanup. If a faster host finishes the
+  export first, the test cannot confirm overlap and fails.
 
 The test advances the HA event loop and UTC clock one second at a time, timestamps
 meter reports accordingly and lets pending HA jobs finish every ten simulated
