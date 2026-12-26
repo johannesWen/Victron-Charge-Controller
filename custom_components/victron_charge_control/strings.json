@@ -561,6 +561,28 @@
     }
   },
   "services": {
+    "start_recording": {
+      "name": "Start diagnostic recording",
+      "description": "Start one local recording using the shared Diagnostics settings or temporary overrides. Returns the session and deadline.",
+      "fields": {
+        "duration_minutes": {
+          "name": "Duration",
+          "description": "Record for 15 to 1,440 whole minutes. The initial default is 60 minutes."
+        },
+        "profile": {
+          "name": "Measurement profile",
+          "description": "High Detail samples every second, Standard every 5 seconds and Long Term every 30 seconds."
+        }
+      }
+    },
+    "stop_recording": {
+      "name": "Stop and save diagnostic recording",
+      "description": "End the current recording early and return its saved status and coverage."
+    },
+    "recording_status": {
+      "name": "Get diagnostic recording status",
+      "description": "Check remaining time, recorded and missed samples, storage and errors. Results exclude measurements."
+    },
     "set_gx_mode": {
       "name": "Set GX mode",
       "description": "Select a controller mode after completing GX setup. Off stops refreshes and requests safe cleanup. Clear safety stops separately in integration options.",

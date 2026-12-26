@@ -14,7 +14,7 @@ import voluptuous as vol
 
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import ServiceCall, SupportsResponse
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.util import dt as dt_util
 
@@ -28,7 +28,7 @@ MAX_PENDING = 128
 INTERVALS = {"high_detail": 1, "standard": 5, "long_term": 30}
 OPTIONS = {
     vol.Optional("duration_minutes"): vol.All(int, vol.Range(min=15, max=1440)),
-    vol.Optional("profile"): vol.In(INTERVALS),
+    vol.Optional("profile"): vol.All(str, vol.In(INTERVALS)),
 }
 ACTIONS = {"start_recording": "start", "stop_recording": "stop", "recording_status": "status"}
 
@@ -66,6 +66,11 @@ class Recorder:
                 await self._finish("interrupted")
 
     async def _service(self, call: ServiceCall) -> dict:
+        # HA also considers the owner an admin while the account is inactive.
+        if call.context.user_id:
+            user = await self.hass.auth.async_get_user(call.context.user_id)
+            if not user or not user.is_active:
+                raise Unauthorized(context=call.context)
         return await self.execute(ACTIONS[call.service], dict(call.data))
 
     async def execute(self, operation: str, options: dict, *, card: bool = False) -> dict:

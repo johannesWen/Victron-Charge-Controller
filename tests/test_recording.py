@@ -6,8 +6,12 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
+import voluptuous as vol
 from homeassistant.components.websocket_api import ActiveConnection
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.core import Context
+from homeassistant.exceptions import ServiceValidationError, Unauthorized
+from homeassistant.helpers.service import async_get_all_descriptions
+from homeassistant.helpers.translation import async_get_translations
 
 from custom_components.victron_charge_control.const import DOMAIN
 
@@ -132,3 +136,59 @@ async def test_profile_captures_rows_and_reports_missed_intervals(
         assert first["data"]["dropped_samples"] == 2
         assert last["data"]["dropped_samples"] == 900 // interval - 4
         assert all(row["data"] for row in rows)
+
+
+async def test_active_admin_only_and_limited_automation_results(controller_hass, gx):
+    hass = controller_hass
+    owner = await hass.auth.async_create_user("Operator")
+    viewer = await hass.auth.async_create_user("Viewer")
+    async with bound_entry(hass, gx):
+        assert (await websocket(hass, user=owner))["success"]
+        admin = Context(user_id=owner.id)
+        assert not (await action(hass, "recording_status", context=admin))["active"]
+        owner.is_active = False
+        for user in (owner, viewer):
+            for operation in ("status", "configure", "start", "stop"):
+                denied = await websocket(hass, user=user, action=operation)
+                assert denied["error"]["code"] == "unauthorized"
+            denied = await websocket(hass, "recording_details", user=user, session_id="0" * 32)
+            assert denied["error"]["code"] == "unauthorized"
+            for service in ("recording_status", "start_recording", "stop_recording"):
+                with pytest.raises(Unauthorized):
+                    await action(hass, service, context=Context(user_id=user.id))
+        automation = Context(parent_id="automation")
+        for service in ("start_recording", "recording_status", "stop_recording"):
+            result = await action(hass, service, context=automation)
+            assert result["active"] == (service != "stop_recording")
+            assert not any(isinstance(v, (list, dict)) for v in result.values())
+            assert gx.password not in json.dumps(result)
+    assert (await websocket(hass))["error"]["code"] == "not_found"
+
+
+async def test_ha_action_descriptions_and_field_validation(controller_hass, gx):
+    hass = controller_hass
+    async with bound_entry(hass, gx):
+        services = (await async_get_all_descriptions(hass))[DOMAIN]
+        translations = await async_get_translations(hass, "en", "services", [DOMAIN])
+        for service, fields in (
+            ("start_recording", {"duration_minutes", "profile"}),
+            ("stop_recording", set()),
+            ("recording_status", set()),
+        ):
+            assert set(services[service]["fields"]) == fields
+            key = f"component.{DOMAIN}.services.{service}"
+            assert translations[f"{key}.name"] and translations[f"{key}.description"]
+            for field in fields:
+                assert translations[f"{key}.fields.{field}.description"]
+        for invalid in (
+            {"duration_minutes": 14}, {"duration_minutes": 1441},
+            {"duration_minutes": 15.5}, {"duration_minutes": True},
+            {"profile": "custom"}, {"profile": ["standard"]}, {"session_id": "../private"},
+        ):
+            with pytest.raises(vol.Invalid):
+                await action(hass, "start_recording", **invalid)
+            assert (await websocket(hass, action="start", **invalid))["error"]["code"] == "invalid_format"
+        assert not (await websocket(hass, action="stop", duration_minutes=25))["success"]
+        assert not (await websocket(hass, "recording_details", session_id="0" * 32))["success"]
+        assert not (await websocket(hass, "recording_details", session_id="0" * 32, limit=101))["success"]
+        assert not (await action(hass, "recording_status"))["active"]
