@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 import orjson
 
 from .export_fields import READINGS, READING, environment, evidence
+from .recording_analysis import Findings
 from .recording_store import INTERVALS, RESERVE, decode
 
 
@@ -47,8 +48,7 @@ class Archive:
         self.counts = Counter()
         self.quality = Counter()
         self.timeline = []
-        self.severity = Counter()
-        self.findings = []
+        self.analysis = Findings()
         self.last_decision = None
         self.settings = self.status = self.watchdog = None
         self.baseline = {}
@@ -160,6 +160,7 @@ class Archive:
 
     def observe(self, row):
         kind, data = row["kind"], row["data"]
+        self.analysis.observe(row)
         self.first = min(row["sequence"], self.first)
         self.counts[kind] += 1
         if kind in ("baseline", "sample", "change"):
@@ -170,7 +171,6 @@ class Archive:
                 self.baseline = data
             return
         detail = ""
-        severity = None
         if kind == "settings":
             if not self.settings and self.start == self.origin:
                 self.settings = data
@@ -180,7 +180,6 @@ class Archive:
             detail = data.get("reason") or data.get("blocker") or data["mode"]
             if data["latched"]:
                 self.watchdog = row
-                severity = "critical"
         if kind == "command":
             if data["role"] not in self.roles:
                 self.roles.add(data["role"])
@@ -190,9 +189,9 @@ class Archive:
                 previous = self.before.get((phase, data["role"]))
                 if previous and previous["data"]["command_id"] == data["command_id"]:
                     self.link(previous)
-            if data["transition"] in ("failed", "timeout", "mismatch"):
-                severity = "warning"
-            elif data["transition"] not in ("sent", "confirmed") or data["refresh"]:
+            if data["transition"] not in ("failed", "timeout", "mismatch") and (
+                data["transition"] not in ("sent", "confirmed") or data["refresh"]
+            ):
                 return
             unit = "" if data["role"] == "dc_pv" else " W"
             detail = f'{data["role"]} {data["transition"]} · effective {data["effective"]}{unit}'
@@ -209,14 +208,8 @@ class Archive:
         if kind == "gap":
             self.drops.update({key: data[key] for key in ("dropped_events", "dropped_samples")})
             self.unknown_loss |= data["unknown_loss"]
-            if data.get("reason") != "cooldown":
-                severity = "warning"
             detail = data.get("reason", "missing observations")
         line = f'- {row["timestamp"]} #{row["sequence"]} {kind} {detail}'
-        if severity:
-            self.severity[severity] += 1
-            if len(self.findings) < 50:
-                self.findings.append(f"{line} ({severity})")
         if len(self.timeline) < 200:
             if "private_note" in row:
                 note = escape(row["private_note"]).replace("`", "&#96;")
@@ -252,7 +245,8 @@ class Archive:
             "units": {"power": "W", "energy": "kWh", "soc": "%", "prices": "1 EUR/kWh = 100 ct/kWh"},
             "signs": {"grid": "positive import", "battery": "positive charging",
                       "feed_in": "0 prevents export, -1 unlimited"},
-            "counts": self.counts, "coverage": coverage, "quality": self.quality, "severity": self.severity,
+            "counts": self.counts, "coverage": coverage, "quality": self.quality,
+            "severity": self.analysis.severity, "analysis_version": self.analysis.version,
         }
 
     def report(self, meta):
@@ -280,8 +274,13 @@ class Archive:
             f'· Unknown loss {coverage["unknown_loss"]}',
             "- " + " · ".join(f"{key} {count}" for key, count in self.counts.items()),
             "", "## Findings (first 50)",
-            f'Critical {self.severity["critical"]} · Warnings {self.severity["warning"]}',
-            *self.findings, "", "## Timeline (first 200 relevant events)", *self.timeline, "",
+            f'Critical {meta["severity"]["critical"]} · Warnings {meta["severity"]["warning"]} '
+            f'· Observations {meta["severity"]["observation"]}',
+            "", f'Analysis rules v{meta["analysis_version"]}. Findings are investigation leads only. '
+            "Measured power alone cannot establish a fault or identify a writer.", "",
+            *(f'- {item["timestamp"]} #{item["sequence"]} {item["severity"]} · {item["rule"]} v{item["version"]}'
+              f' · {item["threshold"]} · {item["evidence"]}' for item in self.analysis.findings),
+            "", "## Timeline (first 200 relevant events)", *self.timeline, "",
         ])
 
     def measurements(self, archive):
