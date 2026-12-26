@@ -97,6 +97,7 @@ async def test_manual_overlap_merges_once_and_keeps_later_deadline(controller_ha
         await action(hass, "mark_event", comment="inside")
         await gx.control(lost_soc=True)
         await wait_for_status(hass, lambda s: "soc" in s["required_unavailable"])
+        await hass.async_block_till_done()
         state = (await websocket(hass))["result"]["status"]
         assert state["active"] and state["session_id"] == started["session_id"]
         [incident] = state["incidents"]
