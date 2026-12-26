@@ -14,7 +14,7 @@ from dev.gx.tests.test_protocol import RAM, connection, eventually, traffic
 from .test_gx_actions import OPTIMIZED, set_mode, status
 from .test_gx_flow import controller_hass as controller_hass, gx as gx, gx_entry
 from .test_gx_replay import switch, writes as writes
-from .test_recording import action, websocket
+from .test_recording import action, recording_rows, websocket
 
 
 async def setup(hass, gx, source="phases", **inputs):
@@ -29,14 +29,7 @@ async def setup(hass, gx, source="phases", **inputs):
 
 async def saved_rows(hass):
     saved = await action(hass, "stop_recording")
-    rows = []
-    offset = 0
-    while offset is not None:
-        page = await websocket(hass, "recording_details", session_id=saved["session_id"], offset=offset)
-        assert page["success"]
-        rows.extend(page["result"]["rows"])
-        offset = page["result"]["next_offset"]
-    return rows
+    return await recording_rows(hass, saved["session_id"])
 
 
 @pytest.mark.parametrize("gx", [{"reports": {
@@ -226,6 +219,10 @@ async def test_recording_preserves_broker_traffic_and_soc_cutoff(controller_hass
         await gx.control(**pair)
         switch_id = "switch.victron_charge_control_battery_power_control"
         await eventually(lambda: hass.states.get(switch_id).attributes.get("feedback_status") == "active")
+        # A newer pair before the next feedback interval is visible but not accepted.
+        await gx.control(grid=2300, battery=2200)
+        await eventually(lambda: hass.states.is_state("sensor.victron_charge_control_battery_power", "2200"))
+        await asyncio.sleep(1.1)
         await gx.control(soc=95)
         await eventually(lambda: (RAM, 0) in writes)
         async with asyncio.timeout(3):
@@ -244,7 +241,13 @@ async def test_recording_preserves_broker_traffic_and_soc_cutoff(controller_hass
             assert any(item["value"] == "active" for item in changes(rows, "feedback_status"))
             assert [item["value"] for item in changes(rows, "mode")] == ["force_charge", "off"]
             assert any(item["value"] == 2500 for item in changes(rows, "grid_power"))
-            assert any(item["value"] == 2500 for item in changes(rows, "battery_power"))
+            sample = next(row["data"] for row in rows
+                          if row["kind"] == "sample" and row["data"]["battery_power"]["value"] == 2200)
+            for role in ("grid_power", "battery_power"):
+                accepted = sample[f"feedback_{role}"]
+                assert accepted["value"] == 2500 and accepted["unit"] == "W"
+                assert accepted["received_at"] < sample[role]["received_at"]
+                assert any(item["received_at"] == accepted["received_at"] for item in changes(rows, role))
         assert not any("Received SUBSCRIBE" in line for line in gx.trace[marker:])
         reads = [topic for _, topic in traffic(gx)[before:] if topic.startswith("R/")]
         assert reads and writes == [(RAM, 3000), (RAM, 3000), (RAM, 0), (RAM, 0)]
@@ -252,6 +255,80 @@ async def test_recording_preserves_broker_traffic_and_soc_cutoff(controller_hass
 
     disabled = await cycle(False)
     assert await hass.config_entries.async_unload(entry.entry_id)
-    await gx.control(soc=65, restart=True)
+    await gx.control(soc=65, restart=True, **pair)
     assert await hass.config_entries.async_setup(entry.entry_id)
     assert await cycle(True) == disabled
+
+
+@pytest.mark.parametrize("gx", [{
+    "omit": ["system/0/Dc/Battery/Soc"],
+    "sync_reports": [("system/0/Dc/Battery/Soc", 65)],
+}], indirect=True)
+async def test_long_term_records_independent_input_expiry_and_recovery(controller_hass, gx):
+    """The selected meter expires before SOC, both between periodic samples."""
+    hass = controller_hass
+    grid = "sensor.local_meter"
+    watts = {"unit_of_measurement": "W"}
+    with patch("time.time", return_value=time() - 112):
+        hass.states.async_set(grid, "120", watts)
+    await setup(hass, gx, "external", grid_power_entity=grid)
+    await action(hass, "start_recording", profile="long_term")
+    soc = "sensor.victron_charge_control_battery_soc"
+    async with asyncio.timeout(23):
+        while not hass.states.is_state(soc, "unavailable"):
+            await asyncio.sleep(.1)
+    hass.states.async_set(grid, "120", watts)
+    await gx.control(soc=65)
+    await eventually(lambda: hass.states.is_state(soc, "65"))
+    rows = await saved_rows(hass)
+    assert all(row["kind"] != "sample" for row in rows)
+    for role, value in (("grid_power", 120), ("soc", 65)):
+        assert rows[0]["data"][role]["state"] == "valid"
+        reports = changes(rows, role)
+        assert [item["state"] for item in reports[:2]] == ["stale", "valid"]
+        assert [item["value"] for item in reports[:2]] == [None, value]
+
+
+@pytest.mark.parametrize("gx", [{"sync_reports": [
+    ("grid/30/Ac/Power", 111),
+    ("system/0/Ac/Grid/L1/Power", 25),
+]}], indirect=True)
+@pytest.mark.parametrize("source", ["meter", "phases"])
+async def test_reconnect_preserves_order_of_selected_grid_reports(controller_hass, gx, source):
+    hass = controller_hass
+    connected = "binary_sensor.victron_charge_control_gx_connection"
+    await setup(hass, gx, source)
+    await action(hass, "start_recording", profile="long_term")
+    await gx.control(mqtt_outage=True)
+    await eventually(lambda: hass.states.is_state(connected, "off"))
+    await gx.control(mqtt_outage=False)
+    await eventually(lambda: hass.states.is_state(connected, "on"))
+    rows = await saved_rows(hass)
+    if source == "meter":
+        meter = [row["data"] for row in rows if row["data"].get("meter_power", {}).get("value") == 111]
+        assert meter and meter[-1]["grid_power"] == meter[-1]["meter_power"]
+    else:
+        phase = next(row["data"] for row in rows if row["data"].get("L1", {}).get("value") == 25)
+        assert phase.get("grid_power", {}).get("value") is None
+        assert changes(rows, "grid_power")[-1]["value"] == 300
+
+
+async def test_partial_registration_cleanup_and_retry(controller_hass, gx):
+    hass = controller_hass
+    source = "sensor.local_meter"
+    watts = {"unit_of_measurement": "W"}
+    hass.states.async_set(source, "100", watts)
+    await setup(hass, gx, "external", grid_power_entity=source)
+    with patch(
+        "custom_components.victron_charge_control.measurements.async_track_state_report_event",
+        side_effect=RuntimeError("private-error"),
+    ):
+        result = await websocket(hass, action="start")
+        assert result["error"]["code"] == "recording_start_failed"
+        assert "private-error" not in str(result)
+    assert not (await action(hass, "recording_status"))["active"]
+    await action(hass, "start_recording")
+    hass.states.async_set(source, "101", watts)
+    await hass.async_block_till_done()
+    rows = await saved_rows(hass)
+    assert [item["value"] for item in changes(rows, "grid_power")] == [101]

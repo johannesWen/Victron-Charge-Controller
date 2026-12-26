@@ -16,6 +16,7 @@ from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from homeassistant.helpers.service import async_get_all_descriptions
 from homeassistant.helpers.translation import async_get_translations
 
+from custom_components.victron_charge_control import recording_store
 from custom_components.victron_charge_control.const import DOMAIN
 
 from .test_gx_actions import bound_entry
@@ -37,6 +38,17 @@ async def websocket(hass, command="recording", *, user=None, **fields):
     connection.async_handle({"id": 1, "type": f"{DOMAIN}/{command}", **fields})
     message = await asyncio.wait_for(response, 3)
     return json.loads(message) if isinstance(message, (str, bytes)) else message
+
+
+async def recording_rows(hass, session_id, *, limit=100):
+    rows = []
+    offset = 0
+    while offset is not None:
+        page = await websocket(hass, "recording_details", session_id=session_id, limit=limit, offset=offset)
+        assert page["success"]
+        rows.extend(page["result"]["rows"])
+        offset = page["result"]["next_offset"]
+    return rows
 
 
 async def test_manual_recording_and_conflicting_actions(controller_hass, gx):
@@ -78,7 +90,7 @@ async def test_two_cards_share_defaults_and_can_inspect_after_reload(controller_
         assert started["settings"] == settings
         session = started["status"]["session_id"]
         duplicate = await websocket(hass, action="start", duration_minutes=15)
-        assert duplicate["error"]["code"] == "recording_error"
+        assert duplicate["error"]["code"] == "recording_already_running"
         assert (await websocket(hass))["result"]["status"]["session_id"] == session
         assert (await websocket(hass, action="stop"))["success"]
         assert await hass.config_entries.async_reload(entry.entry_id)
@@ -96,9 +108,11 @@ async def test_two_cards_share_defaults_and_can_inspect_after_reload(controller_
         assert started["profile"] == "long_term" and started["duration_minutes"] == 1440
 
 
-@pytest.mark.parametrize("profile,interval", [("high_detail", 1), ("standard", 5), ("long_term", 30)])
+@pytest.mark.parametrize("profile,interval,delay", [
+    ("high_detail", 1, 0), ("standard", 5, 0), ("long_term", 30, 0), ("long_term", 30, 28),
+])
 async def test_profile_captures_rows_and_reports_missed_intervals(
-    controller_hass, gx, monkeypatch, profile, interval
+    controller_hass, gx, monkeypatch, profile, interval, delay
 ):
     """Advance the scheduler past missed deadlines without a browser attached."""
     hass = controller_hass
@@ -112,7 +126,7 @@ async def test_profile_captures_rows_and_reports_missed_intervals(
         active = await action(hass, "recording_status")
         assert active["samples"] == 1
         assert active["expected_samples"] == 3 and active["dropped_samples"] == 2
-        jump = 900
+        jump = 900 + delay
         for _ in range(100):
             await asyncio.sleep(.01)
             finished = (await websocket(hass))["result"]
@@ -120,24 +134,19 @@ async def test_profile_captures_rows_and_reports_missed_intervals(
                 break
         [summary] = finished["recordings"]
         assert summary["reason"] == "completed" and summary["duration_seconds"] == 900
-        assert summary["samples"] == 2 and summary["expected_samples"] == 900 // interval
-        assert summary["dropped_samples"] == summary["expected_samples"] - 2
-        rows = []
-        offset = 0
-        while offset is not None:
-            page = (await websocket(
-                hass, "recording_details", session_id=started["session_id"], limit=2, offset=offset
-            ))["result"]
-            rows.extend(page["rows"])
-            offset = page["next_offset"]
+        # A late callback must not backdate the post-deadline state as a final sample.
+        samples = 1 if delay else 2
+        assert summary["samples"] == samples and summary["expected_samples"] == 900 // interval
+        assert summary["dropped_samples"] == summary["expected_samples"] - samples
+        rows = await recording_rows(hass, started["session_id"], limit=2)
         assert len(rows) == summary["total_rows"]
         assert [row["sequence"] for row in rows] == list(range(len(rows)))
         assert [row["kind"] for row in rows if row["kind"] != "change"] == [
-            "baseline", "gap", "sample", "gap", "sample"
-        ]
+            "baseline", "gap", "sample", "gap"
+        ] + ([] if delay else ["sample"])
         [first, last] = [row for row in rows if row["kind"] == "gap"]
         assert first["data"]["dropped_samples"] == 2
-        assert last["data"]["dropped_samples"] == 900 // interval - 4
+        assert last["data"]["dropped_samples"] == 900 // interval - samples - 2
         assert all(row["data"] for row in rows)
 
 
@@ -210,6 +219,7 @@ async def test_space_checks_and_failed_writes_preserve_prior_rows(controller_has
                 await action(hass, "start_recording")
             idle = await action(hass, "recording_status")
             assert not idle["active"] and idle["last_error"] == "Insufficient recording space"
+            assert idle["last_error_code"] == "recording_insufficient_space"
             assert not list(private.glob("*"))
         started = await action(hass, "start_recording")
         assert not started["last_error"]
@@ -226,7 +236,7 @@ async def test_space_checks_and_failed_writes_preserve_prior_rows(controller_has
         assert details["result"]["rows"][0]["kind"] == "baseline"
 
 
-async def test_backpressure_sheds_events_and_status_stays_responsive(controller_hass, gx):
+async def test_backpressure_sheds_events_and_status_stays_responsive(controller_hass, gx, monkeypatch):
     """Hold only diagnostic storage while repeated source reports arrive."""
     hass = controller_hass
     source = "sensor.local_meter"
@@ -236,7 +246,10 @@ async def test_backpressure_sheds_events_and_status_stays_responsive(controller_
         gx, binding={"settings": "0", "hub4": "0"}, epex_spot_entity="sensor.epex_spot",
         grid_power_entity=source,
     ))
-    await action(hass, "start_recording")
+    now = hass.loop.time
+    jump = 0
+    monkeypatch.setattr(hass.loop, "time", lambda: now() + jump)
+    await action(hass, "start_recording", duration_minutes=15)
     disk_usage = shutil.disk_usage
     stalled, resume = Event(), Event()
 
@@ -256,22 +269,43 @@ async def test_backpressure_sheds_events_and_status_stays_responsive(controller_
             await asyncio.sleep(.02)
             active = await asyncio.wait_for(action(hass, "recording_status"), .5)
             assert active["active"] and active["dropped_events"] > 0
+            stop = asyncio.create_task(action(hass, "stop_recording"))
+            await asyncio.sleep(.02)
+            # Later reports and a deadline crossed while saving cannot extend the session.
+            hass.states.async_set(source, "999", {"unit_of_measurement": "W"})
+            jump = 901
+            await asyncio.sleep(.02)
         finally:
             resume.set()
-    saved = await action(hass, "stop_recording")
-    assert saved["dropped_events"] >= active["dropped_events"]
+    saved = await stop
+    assert saved["reason"] == "stopped" and saved["duration_seconds"] < 1
+    assert saved["expected_samples"] == 0
+    assert saved["dropped_events"] == active["dropped_events"]
     assert not saved["unknown_loss"]
-    offset = 0
-    rows = []
-    while offset is not None:
-        page = (await websocket(
-            hass, "recording_details", session_id=saved["session_id"], offset=offset
-        ))["result"]
-        rows.extend(page["rows"])
-        offset = page["next_offset"]
+    rows = await recording_rows(hass, saved["session_id"])
     gaps = [row["data"] for row in rows if row["kind"] == "gap"]
     assert sum(gap["dropped_events"] for gap in gaps) == saved["dropped_events"]
     assert all(gap["from_seconds"] <= gap["to_seconds"] for gap in gaps)
+
+
+async def test_sqlite_page_limit_preserves_saved_recordings(controller_hass, gx, tmp_path, monkeypatch):
+    hass = controller_hass
+    async with bound_entry(hass, gx) as entry:
+        await action(hass, "start_recording")
+        saved = await action(hass, "stop_recording")
+        rows = await recording_rows(hass, saved["session_id"])
+        # One byte of headroom passes the preflight but permits no additional SQLite page.
+        cap = saved["storage_bytes"] + 1
+        monkeypatch.setattr(recording_store, "MAX_BYTES", cap)
+        ample = shutil.disk_usage(tmp_path)._replace(free=1_000_000_000)
+        with patch("shutil.disk_usage", return_value=ample):
+            with pytest.raises(ServiceValidationError, match="Recording storage unavailable"):
+                for _ in range(10):
+                    await action(hass, "start_recording")
+                    await action(hass, "stop_recording")
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        assert (await action(hass, "recording_status"))["storage_bytes"] < cap
+        assert await recording_rows(hass, saved["session_id"]) == rows
 
 
 async def test_catalog_limit_never_overwrites_earlier_evidence(controller_hass, gx):

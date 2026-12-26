@@ -4,9 +4,16 @@ import { WebSocketPoller } from './websocket-poller.mjs';
 
 const RECORDING_TYPE = 'victron_charge_control/recording';
 
-const RECORDING_ERRORS = new Set([
-  'A recording is already running', 'No active recording', 'Recording storage unavailable',
-  'Recording limit reached', 'Insufficient recording space', 'Could not start recording',
+const RECORDING_ERRORS = new Map([
+  ['recording_insufficient_space', 'Insufficient recording space'],
+  ['recording_storage_unavailable', 'Recording storage unavailable'],
+  ['recording_shutting_down', 'Controller is shutting down'],
+  ['recording_not_found', 'Recording not found'],
+  ['recording_already_running', 'A recording is already running'],
+  ['recording_limit_reached', 'Recording limit reached'],
+  ['recording_invalid_settings', 'Settings require configure or start'],
+  ['recording_inactive', 'No active recording'],
+  ['recording_start_failed', 'Could not start recording'],
 ]);
 const PAGE_SIZE = 50;
 const PROFILES = { high_detail: 'High Detail · 1 s', standard: 'Standard · 5 s', long_term: 'Long Term · 30 s' };
@@ -99,9 +106,7 @@ export class DiagnosticsView {
       this.state = result;
     } catch (error) {
       if (this.pending !== pending) return;
-      this.error = error?.code === 'recording_error'
-        && RECORDING_ERRORS.has(error.message)
-        ? error.message : 'Recording request failed.';
+      this.error = RECORDING_ERRORS.get(error?.code) ?? 'Recording request failed.';
     }
     this.pending = null;
     this.requestUpdate();
@@ -252,9 +257,9 @@ export class DiagnosticsView {
 
   render() {
     if (!this.state) return html`<p>Recording status unavailable</p>`;
-    const { last_error } = this.state.status;
+    const { last_error, last_error_code } = this.state.status;
     const message = this.invalidDuration != null ? 'Choose a whole number of minutes from 15 to 1440.'
-      : this.error || (last_error && (RECORDING_ERRORS.has(last_error) ? last_error : 'Recording failed.'));
+      : this.error || RECORDING_ERRORS.get(last_error_code) || ((last_error_code || last_error) && 'Recording failed.');
     return html`
       <section class="recording section">
         ${this.state.status.active ? this.active(this.state.status) : this.idle(this.state.settings)}
