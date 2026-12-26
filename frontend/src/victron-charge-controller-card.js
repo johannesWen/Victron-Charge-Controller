@@ -67,6 +67,9 @@ const HELP_TEXT = {
     { heading: 'Timed recordings', items: [
       'Administrators share one recorder per integration. Duration and profile changes apply to the next recording.',
       'Home Assistant keeps recording when you close the dashboard, switch to Off or lose the GX connection. Stop & Save finishes early.',
+      'Open Inspect, then Charts & findings to review a recording. The shared UTC cursor avoids ambiguous local times.',
+      'Set start and Set end narrow the timeline at the cursor. Export this range opens a fresh Support preview form.',
+      'Charts preserve extremes. A dash means a signal is unavailable. A marker count groups nearby events of one kind. Use Previous row and Next row for the originals.',
       'Samples include unavailable readings. A gap means rows or events were lost. Positive grid and battery power mean import and charging respectively.',
     ] },
   ],
@@ -4103,6 +4106,34 @@ class VictronChargeControllerCard extends LitElement {
       .recording details[open] summary::before { content: '▾'; }
       .recording summary strong { margin-left: auto; text-align: right; }
       .recording [role=alert] { color: var(--vcc-error); }
+      .plot-key, .plot-axis {
+        display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px;
+        margin: 8px 0 4px; font-size: .9em;
+      }
+      .plot-area .plot-key, .plot-axis { position: relative; z-index: 1; background: var(--vcc-bg); }
+      .plot-key i {
+        display: inline-block; width: .75em; height: .75em; margin-right: 4px; border-radius: 2px;
+      }
+      .plot-findings {
+        display: grid; gap: 6px; max-height: 16em; overflow-y: auto; margin-bottom: 12px;
+      }
+      .plot-findings button { text-align: left; }
+      .plot-findings button[aria-current=true] { border-color: var(--vcc-accent); }
+      [data-severity="critical"] { border-left: 4px solid var(--vcc-error); padding-left: 6px; }
+      [data-severity="warning"] { border-left: 4px solid var(--vcc-warning); padding-left: 6px; }
+      [data-severity="observation"] { border-left: 4px solid var(--vcc-info); padding-left: 6px; }
+      .plot-area { position: relative; cursor: crosshair; user-select: none; overflow: hidden; }
+      .plot { display: block; width: 100%; height: 64px; background: var(--secondary-background-color, #8080800d); }
+      .plot.bands { height: 10px; }
+      .plot.markers { height: 50px; }
+      .plot.markers rect { cursor: pointer; }
+      .plot-cursor, .plot-gap { position: absolute; inset-block: 0; pointer-events: none; }
+      .plot-cursor {
+        width: 2px; margin-left: -1px; background: var(--vcc-text); box-shadow: 0 0 0 1px var(--vcc-bg); opacity: .7;
+      }
+      .plot-gap { background: currentColor; opacity: .12; min-width: 1px; }
+      .plot-axis { justify-content: space-between; }
+      .recording .plot-slider { width: 100%; margin: 0; padding: 0; accent-color: var(--vcc-accent); }
 
       /* ── Control rows ──────────────────────────── */
       .control-row {

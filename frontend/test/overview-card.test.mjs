@@ -11,6 +11,8 @@ const gxEvidenceSource = readFileSync(new URL('../src/gx-evidence.mjs', import.m
   .replace(/^import .*;\r?\n/gm, '').replaceAll('export function', 'function').replaceAll('export const', 'const');
 const exportSource = readFileSync(new URL('../src/recording-export.mjs', import.meta.url), 'utf8')
   .replace(/^import .*;\r?\n/gm, '').replace('export class', 'class');
+const chartSource = readFileSync(new URL('../src/recording-chart.mjs', import.meta.url), 'utf8')
+  .replace(/^import .*;\r?\n/gm, '').replace('export class', 'class');
 const diagnosticsSource = readFileSync(new URL('../src/diagnostics.mjs', import.meta.url), 'utf8')
   .replace(/^import .*;\r?\n/gm, '').replace('export class', 'class');
 const source = readFileSync(new URL('../src/victron-charge-controller-card.js', import.meta.url), 'utf8')
@@ -38,6 +40,7 @@ function setup({ mode = 'auto', charge = 'on', discharge = 'off', prefix = 'gara
   });
   vm.runInContext(gxEvidenceSource, context);
   vm.runInContext(exportSource, context);
+  vm.runInContext(chartSource, context);
   vm.runInContext(diagnosticsSource, context);
   vm.runInContext(source, context);
   const card = new context.Card();
@@ -2428,4 +2431,253 @@ test('Diagnostics groups incident markers, shows actual coverage and labels an u
     'Repeat', 'No samples', 'Timeline limited']) assert.ok(output.includes(text), text);
   await control('Inspect')();
   assert.match(read(), /GX disconnect · Trigger · Rules v1/);
+});
+
+const chart = {
+  start: completed.started_at, end: '2026-10-25T01:17:03.123456+00:00', time_zone: 'Europe/Berlin',
+  series: {
+    grid_power: [[baseline.timestamp, 0], [gap.timestamp, null], ['2026-10-25T01:02:09+00:00', 17500]],
+    soc: [[baseline.timestamp, 20.1]], sent: [[baseline.timestamp, -1500]],
+    mode: [[baseline.timestamp, 'auto']], desired_action: [[baseline.timestamp, 'discharge']],
+    plan: [[baseline.timestamp, 3]], buy_price: [[baseline.timestamp, 0.18]],
+  },
+  markers: [], severity: {}, findings: [],
+};
+
+test('Inspect loads bounded synchronized plots on demand and retains access to original rows', async t => {
+  const { card, control, messages, read } = await diagnostics(t, message => {
+    if (message.type === recordingType) return catalog;
+    if (message.type === recordingType + '_chart') return chart;
+    return { rows: [baseline] };
+  });
+  await control('Inspect')();
+  assert.ok(messages.every(message => !message.type.endsWith('_chart')));
+  await control('Charts & findings')();
+  assert.deepEqual(messages.at(-1), { type: recordingType + '_chart', session_id: completed.session_id });
+  for (const label of ['Power', '17500', 'Grid', 'Battery', 'Solar', 'SOC', 'Setpoint', 'Sent', 'Observed',
+    'Mode', 'auto', 'Desired Action', 'discharge', 'Plan', '3', 'EUR/kWh', '01:17:03', 'UTC']) {
+    assert.ok(read().includes(label), label);
+  }
+  const grid = card.render().match(/<path aria-label=Grid[^>]* d=([^>]+)/)[1];
+  assert.equal(grid.match(/M/g).length, 2, 'missing reading splits the power trace');
+  await control('Browse all rows')();
+  assert.match(read(), /Grid power 0 W/);
+});
+
+const finding = {
+  timestamp: gap.timestamp, sequence: 14, severity: 'observation', rule: 'Frequent SOC protection', version: 1,
+  threshold: '3 entries in 600 s', evidence: 'Solar only',
+};
+const eventPoint = {
+  row: { ...gap, kind: 'sample', sequence: 14, data: baseline.data }, previous: 13, next: 15,
+  decision: { ...baseline, sequence: 10, kind: 'decision', data: {
+    decision_id: 'd1', desired_action: 'discharge', revision: 'r1', target_setpoint_w: -1500,
+    reasons: ['solar_only'], calculation: { setting_w: 0, surplus_w: -1500 },
+  } },
+  settings: { ...baseline, kind: 'settings', data: {
+    revision: 'r1', origin: 'user', values: { min_soc: 20, discharge_allowed: true },
+  } },
+  commands: [{ ...gap, sequence: 13, kind: 'command', data: {
+    decision_id: 'd1', role: 'ram', transition: 'confirmed', delay_seconds: 0.6,
+    observed: { value: -1500 }, measured: { grid_power: baseline.data.grid_power, battery_power: baseline.data.grid_power },
+  } }],
+};
+
+test('Finding opens the exact event, recorded protection rationale and correlated outcome across pages', async t => {
+  const { control, read, messages } = await diagnostics(t, message => {
+    if (message.type === recordingType) return catalog;
+    if (message.type === recordingType + '_chart') return { ...chart, severity: { observation: 1 }, findings: [finding] };
+    if (message.type === recordingType + '_point') return eventPoint;
+    return { rows: [baseline] };
+  });
+  await control('Inspect')();
+  await control('Charts & findings')();
+  assert.match(read(), /Critical 0.*Warning 0.*Observation 1.*Frequent SOC protection.*v1.*3 entries in 600 s.*Solar only/);
+  await control('Frequent SOC protection')();
+  assert.deepEqual(messages.at(-1), {
+    type: recordingType + '_point', session_id: completed.session_id, sequence: 14, start: chart.start, end: chart.end,
+  });
+  for (const label of ['01:02:08.123456 UTC', 'Last decision #10', '01:02:03.123456 UTC',
+    'Desired Action discharge', 'Solar only', 'Min SOC 20%', 'Discharge allowed Yes', 'Solar surplus -1500 W',
+    'RAM grid setpoint · confirmed', 'Confirmation delay 0.6 s', 'Observed −1500 W']) {
+    assert.ok(read().includes(label), label);
+  }
+});
+
+test('UTC cursor across the repeated local hour narrows the chart and discards stale evidence', async t => {
+  const start = '2026-10-25T00:02:03.123456+00:00';
+  const end = completed.started_at;
+  let resolveFirst;
+  const { control, read, messages, connection } = await diagnostics(t, message => {
+    if (message.type === recordingType) return catalog;
+    if (message.type === recordingType + '_chart') return {
+      ...chart, start: message.start ?? start, end: message.end ?? end, series: {},
+    };
+    if (message.type === recordingType + '_point') {
+      if (message.at === start) return new Promise(resolve => { resolveFirst = resolve; });
+      return { row: { ...baseline, sequence: 555 }, previous: null, next: null, decision: null, settings: null, commands: [] };
+    }
+    return { rows: [baseline] };
+  });
+  await control('Inspect')();
+  await control('Charts & findings')();
+  const slide = value => control('Chart cursor', '@change')({ target: { value } });
+  const slow = slide('0');
+  await slide('500');
+  const midpoint = '2026-10-25T00:32:03.123456Z';
+  assert.deepEqual(messages.at(-1), {
+    type: recordingType + '_point', session_id: completed.session_id, at: midpoint, start, end,
+  });
+  resolveFirst(eventPoint);
+  await slow;
+  assert.match(read(), /00:32:03.123456 UTC.*#555.*Decision unavailable.*No linked command/);
+  assert.doesNotMatch(read(), /Last decision/);
+  await control('Set start')();
+  assert.deepEqual(messages.at(-1), {
+    type: recordingType + '_chart', session_id: completed.session_id, start: midpoint, end,
+  });
+  await slide('500');
+  await control('Set end')();
+  assert.deepEqual(messages.at(-1), {
+    type: recordingType + '_chart', session_id: completed.session_id, start: midpoint, end: '2026-10-25T00:47:03.123456Z',
+  });
+  await control('Whole recording')();
+  await slide('1000');
+  assert.equal(messages.at(-1).at, end);
+  const delayed = slide('0');
+  connection.dispatchEvent(new Event('disconnected'));
+  connection.dispatchEvent(new Event('ready'));
+  await new Promise(setImmediate);
+  resolveFirst(eventPoint);
+  await delayed;
+  assert.doesNotMatch(read(), /Last decision|Chart cursor|Browse all rows/);
+});
+
+test('Grouped chart markers open original rows and load a selected private note over authenticated HTTP', async t => {
+  const marker = { ...baseline, sequence: 12, kind: 'marker', data: {}, has_note: true };
+  const markers = ['fault', 'change', 'note', 'marker', 'gap'].map((kind, i) => ({
+    kind, timestamp: baseline.timestamp, sequence: 10 + i, count: i === 2 ? 11 : 1,
+  }));
+  Object.assign(markers[4], { gap_start: baseline.timestamp, gap_end: gap.timestamp });
+  const calls = [];
+  const { card, control, read, messages } = await diagnostics(t, message => {
+    if (message.type === recordingType) return catalog;
+    if (message.type === recordingType + '_chart') return { ...chart, markers };
+    if (message.type === recordingType + '_point') return message.sequence === 12
+      ? { ...eventPoint, row: marker, previous: 11, next: 13 } : eventPoint;
+    return { rows: [baseline] };
+  });
+  card.hass = { ...card.hass, callApi: async (...args) => { calls.push(args); return { 12: 'Private text' }; } };
+  await control('Inspect')();
+  await control('Charts & findings')();
+  assert.match(read(), /Fault.*Change.*Private note.*×11.*Event marker.*Gap/);
+  assert.deepEqual(calls, []);
+  await control('Jump to marker', '@change')({ target: { value: '12' } });
+  assert.equal(messages.at(-1).sequence, 12);
+  assert.deepEqual(calls, [['GET', 'victron_charge_control/markers?session_id=' + completed.session_id + '&offset=12&limit=1']]);
+  assert.match(read(), /Event marker Private text/);
+  await control('Next row')();
+  assert.equal(messages.at(-1).sequence, 13);
+  assert.doesNotMatch(read(), /Private text/);
+});
+
+test('Chart export previews the same range for copy and resets prior Personal and note choices', async t => {
+  const { card, control, read, browser } = await diagnostics(t, message => {
+    if (message.type === recordingType) return catalog;
+    if (message.type === recordingType + '_chart') return { ...chart, end: message.end ?? chart.end };
+    if (message.type === recordingType + '_point') return eventPoint;
+    return { rows: [baseline] };
+  });
+  const requests = [];
+  const copied = [];
+  browser.navigator = { clipboard: { async writeText(text) { copied.push(text); } } };
+  card.hass = { ...card.hass, fetchWithAuth: async (url, options) => {
+    const request = JSON.parse(options.body);
+    requests.push(request);
+    if (request.action === 'report') return Response.json({ report: 'Range findings' });
+    return Response.json({ start: request.start, end: request.end, missing_context: [], coverage: completed });
+  } };
+  await control('Export recording')();
+  await control('Export variant', '@change')({ target: { value: 'personal' } });
+  await control('Include note text', '@change')({ target: { checked: true } });
+  await control('Inspect')();
+  await control('Charts & findings')();
+  await control('Chart cursor', '@change')({ target: { value: '500' } });
+  await control('Set end')();
+  await control('Export this range')();
+  await control('Preview export')();
+  await control('Copy report')();
+  assert.deepEqual(requests[1], {
+    session_id: completed.session_id, expected_rows: completed.total_rows, action: 'report',
+    variant: 'support', include_notes: false, context_seconds: 0,
+    start: completed.started_at, end: '2026-10-25T01:09:33.123456Z',
+  });
+  assert.deepEqual(copied, ['Range findings']);
+  await control('Whole recording')();
+  assert.doesNotMatch(read(), /Copy report|Report copied/);
+});
+
+test('A range starting between rows labels preceding decisions and missing settings or outcomes', async t => {
+  const { control, read } = await diagnostics(t, message => {
+    if (message.type === recordingType) return catalog;
+    if (message.type === recordingType + '_chart') return { ...chart, start: gap.timestamp };
+    if (message.type === recordingType + '_point') return {
+      row: null, previous: null, next: 14, decision: { ...eventPoint.decision, context: true },
+      settings: null, commands: [],
+    };
+    return { rows: [] };
+  });
+  await control('Inspect')();
+  await control('Charts & findings')();
+  await control('Chart cursor', '@change')({ target: { value: '0' } });
+  assert.match(read(), /No row recorded.*Before the selected range.*Last decision #10.*Settings unavailable.*No linked command/);
+});
+
+test('A changed recording invalidates the open chart and pending private data', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const state = structuredClone(catalog);
+  let resolve;
+  const { card, control, read } = await diagnostics(t, message => {
+    if (message.type === recordingType) return structuredClone(state);
+    if (message.type === recordingType + '_chart') return chart;
+    if (message.type === recordingType + '_point') return new Promise(done => { resolve = done; });
+    return { rows: [] };
+  });
+  const requests = [];
+  card.hass = { ...card.hass, callApi: async (...args) => { requests.push(args); return {}; } };
+  await control('Inspect')();
+  await control('Charts & findings')();
+  const pending = control('Chart cursor', '@change')({ target: { value: '800' } });
+  state.recordings[0].total_rows++;
+  t.mock.timers.tick(5000);
+  await new Promise(setImmediate);
+  resolve({ ...eventPoint, row: { ...baseline, kind: 'marker', has_note: true, data: {} } });
+  await pending;
+  assert.deepEqual(requests, []);
+  assert.doesNotMatch(read(), /Last decision|Browse all rows/);
+});
+
+test('A delayed range response cannot replace a newer timeline or expose a request error', async t => {
+  let resolve;
+  const { control, read } = await diagnostics(t, message => {
+    if (message.type === recordingType) return catalog;
+    if (message.type === recordingType + '_chart') {
+      if (message.start) return new Promise(done => { resolve = done; });
+      return chart;
+    }
+    if (message.type === recordingType + '_point') throw new Error('private-error');
+    return { rows: [] };
+  });
+  await control('Inspect')();
+  await control('Charts & findings')();
+  await control('Chart cursor', '@change')({ target: { value: '800' } });
+  assert.match(read(), /Could not load this point/);
+  assert.doesNotMatch(read(), /private-error/);
+  const reset = control('Whole recording');
+  const pending = control('Set start')();
+  await reset();
+  resolve({ ...chart, findings: [finding], severity: { observation: 1 } });
+  await pending;
+  assert.match(read(), /Observation 0/);
+  assert.doesNotMatch(read(), /Frequent SOC protection/);
 });

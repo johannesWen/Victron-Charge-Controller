@@ -1,0 +1,105 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recording inspection Lit regression</title>
+<!-- Build the card, serve the repository root and open this page. -->
+<style>
+  body { font: 16px system-ui; }
+  victron-charge-controller-card { display: block; margin: auto; }
+</style>
+<pre id="results">Running…</pre>
+<script type="module">
+import '../../custom_components/victron_charge_control/static/victron-charge-controller-card.js';
+
+const assert = (condition, message) => { if (!condition) throw new Error(message); };
+const time = seconds => new Date(Date.UTC(2026, 9, 25, 0, 0, seconds)).toISOString();
+const session = {
+  session_id: '0123456789abcdef0123456789abcdef', started_at: time(0), ended_at: time(86400),
+  duration_seconds: 86400, reason: 'completed', profile: 'high_detail', samples: 86340, expected_samples: 86400,
+  dropped_samples: 60, dropped_events: 0, total_rows: 234567, size_bytes: 98765432,
+};
+// A 24 h recording as returned by the range API, with an isolated peak and a gap.
+const trace = Array.from({ length: 720 }, (_, i) =>
+  [time(i * 120), i === 100 ? 17500 : i === 200 ? null : Math.round(2000 * Math.cos(i / 12))]);
+const chart = {
+  start: time(0), end: time(86400), time_zone: 'Europe/Berlin',
+  series: {
+    grid_power: trace, battery_power: trace.map(([t, v]) => [t, v == null ? null : -v]),
+    solar_surplus: [[time(0), 0], [time(24000), null], [time(24120), 0], [time(86400), 1000]],
+    soc: [[time(0), 60], [time(24000), null], [time(24120), 42], [time(86400), 20]],
+    target_setpoint: [[time(0), 0], [time(24000), null], [time(24120), 500], [time(86400), 0]],
+    buy_price: [[time(0), .21], [time(24000), null], [time(24120), .19], [time(86400), .12]],
+    mode: [[time(0), 'auto'], [time(24000), null], [time(24120), 'manual']],
+    plan: [[time(0), 1], [time(24000), null], [time(24120), 2]],
+  },
+  markers: [{ kind: 'gap', count: 1, sequence: 70000, timestamp: time(24120), gap_start: time(24000), gap_end: time(24120) }],
+  severity: { warning: 1 },
+  findings: [{ severity: 'warning', rule: 'gap', version: 1, timestamp: time(24120), sequence: 70000,
+    threshold: 'Any gap', evidence: '60 missing samples' }],
+};
+
+window.recordingResults = (async () => {
+  await customElements.whenDefined('victron-charge-controller-card');
+  const card = document.createElement('victron-charge-controller-card');
+  const requests = [];
+  card.setConfig({ view: 'diagnostics' });
+  card.hass = {
+    user: { is_admin: true }, states: {}, connection: new EventTarget(),
+    async callWS(message) {
+      requests.push(message);
+      switch (message.type.split('/')[1]) {
+        case 'gx_control_status': return { connected: false, mode: 'off' };
+        case 'recording': return {
+          status: { storage_bytes: session.size_bytes }, recordings: [session],
+          settings: { profile: 'high_detail', duration_minutes: 60, ring_minutes: 15 },
+        };
+        case 'recording_details': return { rows: [] };
+        case 'recording_chart': return chart;
+        case 'recording_point': return {
+          row: { sequence: 70000, kind: 'gap', timestamp: time(24120), local_offset: '+01:00',
+            data: { from_seconds: 24000, to_seconds: 24120, dropped_samples: 60, dropped_events: 0 } },
+          commands: [], decision: null, settings: null, previous: 69999, next: 70001,
+        };
+        default: throw new Error('Unexpected request');
+      }
+    },
+  };
+  document.body.append(card);
+  const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  await settle();
+  const root = card.shadowRoot;
+  const click = async text => {
+    const button = [...root.querySelectorAll('button')].find(button => button.textContent.includes(text));
+    assert(button, text);
+    button.click();
+    await settle();
+  };
+  await click('Inspect');
+  await click('Charts & findings');
+  await click('60 missing samples');
+  assert(root.activeElement?.getAttribute('aria-label') === 'Chart cursor', 'finding moves focus to the selected time');
+  assert(root.textContent.includes('Gap from 24000 s'), 'finding reaches original gap');
+  for (const width of [320, 900]) {
+    card.style.width = width + 'px';
+    await settle();
+    const article = root.querySelector('article');
+    assert(article.scrollWidth <= article.clientWidth, 'recording fits ' + width);
+    const plots = [...article.querySelectorAll('svg')].map(plot => plot.getBoundingClientRect());
+    assert(plots.length >= 6 && plots.every(plot => plot.left === plots[0].left && plot.width === article.clientWidth),
+      'all signals share a responsive axis at ' + width);
+    const plot = article.querySelector('svg');
+    plot.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: plots[0].left + plots[0].width * .75 }));
+    await settle();
+    const target = requests.findLast(request => request.type.endsWith('_point'));
+    assert(Math.abs(Date.parse(target.at) - Date.parse(time(64800))) < 86400000 / plots[0].width, 'tap seeks the original recording');
+    const slider = article.querySelector('[aria-label="Chart cursor"]');
+    assert(Math.abs(slider.value - 750) < 5, 'slider follows tap');
+  }
+  card.style.width = '';
+  return { passed: true, widths: [320, 900], rows: session.total_rows };
+})();
+window.recordingResults.then(
+  result => { document.querySelector('#results').textContent = JSON.stringify(result); },
+  error => { document.querySelector('#results').textContent = error.stack; },
+);
+</script>
