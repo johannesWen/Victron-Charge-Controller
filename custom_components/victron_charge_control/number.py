@@ -311,16 +311,7 @@ class VictronCCNumber(CoordinatorEntity[VictronChargeControlCoordinator], Number
         attr = self.entity_description.coordinator_attr
         if attr in ("cheapest_hours", "expensive_hours") and not valid_duration(value):
             raise ServiceValidationError("Duration must be finite, between 0 and 12 hours, in 0.25-hour increments")
-        setattr(self.coordinator, attr, value)
-
-        # Recalculate schedule if auto-mode params changed
-        if attr in (
-            "cheapest_hours",
-            "expensive_hours",
-            "charge_price_threshold",
-            "discharge_price_threshold",
-        ) and self.coordinator.control_mode == "auto":
-            self.coordinator.calculate_auto_schedule()
+        self.coordinator.set_control_setting(attr, value, self._context)
 
         # An older command can still be awaiting persistence during HA cooldown.
         self.coordinator.gx_tick()

@@ -16,10 +16,12 @@ from homeassistant.util import dt as dt_util
 from .const import DOMAIN
 from .victron.status import gx_status
 from .forecast import ForecastSnapshot
-from .recording import OPTIONS, RecordingError
+from .recording import LOOKBACK, RecordingError
+from .recording_store import SETTINGS
 from .services import _get_coordinator
 
 RECORDING_COMMAND = f"{DOMAIN}/recording"
+MANAGE_COMMAND = f"{DOMAIN}/recording_manage"
 DETAILS_COMMAND = f"{DOMAIN}/recording_details"
 COMMAND = "victron_charge_control/solar_forecast"
 GX_COMMAND = f"{DOMAIN}/gx_control_status"
@@ -32,8 +34,18 @@ def async_register_commands(hass: HomeAssistant) -> None:
         hass, RECORDING_COMMAND, websocket_recording,
         websocket_api.BASE_COMMAND_MESSAGE_SCHEMA.extend({
             "type": RECORDING_COMMAND,
-            vol.Optional("action"): vol.In(["status", "configure", "start", "stop"]),
-            **OPTIONS,
+            vol.Optional("action"): vol.In(["status", "configure", "start", "stop", "mark", "save"]),
+            vol.Optional("lookback_minutes"): LOOKBACK,
+            **SETTINGS,
+        }),
+    )
+    websocket_api.async_register_command(
+        hass, MANAGE_COMMAND, websocket_recording,
+        websocket_api.BASE_COMMAND_MESSAGE_SCHEMA.extend({
+            "type": MANAGE_COMMAND,
+            vol.Required("action"): vol.In(["protect", "unprotect", "delete"]),
+            vol.Required("session_id"): vol.Match(r"^[0-9a-f]{32}$"),
+            vol.Optional("confirm"): bool,
         }),
     )
     websocket_api.async_register_command(
@@ -140,6 +152,10 @@ async def websocket_recording(
     action = "details" if msg["type"] == DETAILS_COMMAND else msg.get("action", "status")
     try:
         result = await recorder.execute(action, fields, card=True)
+        if action == "details":
+            for row in result["rows"]:
+                if row.pop("private_note", None):
+                    row["has_note"] = True
     except RecordingError as err:
         connection.send_error(msg["id"], err.code, str(err))
     else:

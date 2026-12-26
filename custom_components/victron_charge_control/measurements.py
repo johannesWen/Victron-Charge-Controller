@@ -13,6 +13,7 @@ from homeassistant.util import dt as dt_util
 from .const import CONTROL_MODES
 from .coordinator import MAX_POWER_REPORT_AGE, PowerReport, VictronChargeControlCoordinator
 from .forecast import ForecastSnapshot
+from .gx_trace import GXTrace
 from .victron.metrics import MISSING, ROLES, SERVICES, Reading, Reports, Status, grid_power
 
 
@@ -114,6 +115,7 @@ class Measurements:
 
     def __init__(
         self, coordinator: VictronChargeControlCoordinator, on_change: Callable[[dict | None], None],
+        on_event: Callable[[str, dict | None], None],
     ) -> None:
         self.coordinator = coordinator
         self.runtime = coordinator.config_entry.runtime_data
@@ -125,6 +127,7 @@ class Measurements:
         self.binding = binding
         self.phases = Reports(self.runtime.control.now)
         self.on_change = on_change
+        self.trace = GXTrace(coordinator, on_event, self._power)
 
         self.external = {
             role: entity for role, entity in (
@@ -150,8 +153,15 @@ class Measurements:
         self.unsubscribe.append(self.coordinator.async_add_listener(self._updated))
         self.unsubscribe.append(self.coordinator.forecast_coordinator.async_add_listener(self._updated))
         self.runtime.report_observer = self._report
+        self.runtime.control.commands.trace = self.trace
+        self.runtime.control.on_safety = self.trace.safety
+        self.trace.safety(self.runtime.status)
+        for command in self.runtime.control.commands.latest.values():
+            self.trace("existing", command)
 
     def stop(self) -> None:
+        self.runtime.control.on_safety = None
+        self.runtime.control.commands.trace = None
         self.runtime.report_observer = None
         for unsubscribe in self.unsubscribe:
             unsubscribe()
@@ -193,6 +203,15 @@ class Measurements:
             received=self.coordinator.gx_report_time(stamp) if stamp is not None else None,
             age=self.runtime.control.now() - stamp if stamp is not None else None,
         )
+
+    def _power(self, status: Status | None) -> dict:
+        battery = self._gx("battery_power", status.readings["battery_power"] if status else MISSING, bool(status))
+        if entity := self.external.get("grid_power"):
+            state = self.coordinator.hass.states.get(entity)
+            grid = _external("grid_power", state, state.last_reported if state else self.removed.get(entity))
+        else:
+            grid = self._gx("grid_power", status.grid_power if status else MISSING, bool(status))
+        return {"battery_power": battery, "grid_power": grid}
 
     def _derived(self, status: Status | None) -> dict:
         coordinator = self.coordinator
@@ -238,9 +257,11 @@ class Measurements:
             role: item for role, item in current.items()
             if any(item[key] != self.previous[role][key] for key in ("value", "state", "reported_at", "received_at"))
         }
-        if "gx_connected" in changed and not status:
+        if "gx_connected" in changed:
+            # Missing inputs in the replacement session are no longer disconnected.
             changed.update(self._native(status))
-            self.phases.readings.clear()
+            if not status:
+                self.phases.readings.clear()
         # Reports (including equal values) record recovery. Expiry has no report
         # of its own, so observe it independently on existing controller updates.
         stale = set()

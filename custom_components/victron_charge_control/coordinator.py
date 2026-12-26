@@ -491,6 +491,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             request_refresh_debouncer=Debouncer(hass, _LOGGER, cooldown=1, immediate=True),
         )
 
+        self.decision_recorder = None
         self.forecast_coordinator = SolcastForecastCoordinator(hass, entry)
 
         self._gx = entry.runtime_data
@@ -703,6 +704,27 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     # ------------------------------------------------------------------
     # Properties for entity access
     # ------------------------------------------------------------------
+
+    def set_control_setting(self, attr: str, value: float | bool, context: Context | None) -> None:
+        """Apply a number or switch edit before any derived schedule changes."""
+        setattr(self, attr, value)
+        self.record_settings(context)
+        if self.control_mode == MODE_AUTO and attr in (
+            "cheapest_hours", "expensive_hours", "charge_price_threshold",
+            "discharge_price_threshold", "relative_auto_mode",
+        ):
+            self.calculate_auto_schedule()
+            self.record_settings(origin="schedule")
+
+    def recalculate_schedule(self, context: Context | None) -> None:
+        """Attribute an explicit replan to the caller."""
+        self.calculate_auto_schedule()
+        self.record_settings(context)
+
+    def record_settings(self, context: Context | None = None, *, origin: str | None = None) -> None:
+        """Snapshot an effective edit before a subsequent dispatch or coalesced refresh."""
+        if self.decision_recorder:
+            self.decision_recorder.settings(context, origin)
 
     @property
     def control_mode(self) -> str:
@@ -1553,7 +1575,13 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._charge_hours, self._discharge_hours, self._pv_charge_hours
         )
 
-    def set_charge_hours(self, slots: list[ScheduleSlot]) -> None:
+    def _schedule_edited(self, context: Context | None) -> None:
+        """Capture the effective edit before scheduling a refresh."""
+        self.record_settings(context)
+        self._async_schedule_save()
+        self.hass.async_create_task(self.async_request_refresh())
+
+    def set_charge_hours(self, slots: list[ScheduleSlot], *, context: Context | None = None) -> None:
         """Set charge hours (date-aware) and trigger update."""
         self._charge_hours = set_charge_slots(slots)
         if self._fixed_plan_base_snapshot is not None:
@@ -1561,10 +1589,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 list(self._charge_hours), *self._fixed_plan_base_snapshot[1:]
             )
         self._last_schedule_update = dt_util.now()
-        self._async_schedule_save()
-        self.hass.async_create_task(self.async_request_refresh())
+        self._schedule_edited(context)
 
-    def set_discharge_hours(self, slots: list[ScheduleSlot]) -> None:
+    def set_discharge_hours(self, slots: list[ScheduleSlot], *, context: Context | None = None) -> None:
         """Set discharge hours (date-aware) and trigger update."""
         self._discharge_hours = set_discharge_slots(slots)
         if self._fixed_plan_base_snapshot is not None:
@@ -1573,24 +1600,21 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 self._fixed_plan_base_snapshot[2],
             )
         self._last_schedule_update = dt_util.now()
-        self._async_schedule_save()
-        self.hass.async_create_task(self.async_request_refresh())
+        self._schedule_edited(context)
 
-    def set_blocked_charging_hours(self, hours: list[int]) -> None:
+    def set_blocked_charging_hours(self, hours: list[int], *, context: Context | None = None) -> None:
         """Set blocked charging hours (recurring daily) and trigger update."""
         self._blocked_charging_hours = normalize_blocked_hours(hours)
         self._last_schedule_update = dt_util.now()
-        self._async_schedule_save()
-        self.hass.async_create_task(self.async_request_refresh())
+        self._schedule_edited(context)
 
-    def set_blocked_discharging_hours(self, hours: list[int]) -> None:
+    def set_blocked_discharging_hours(self, hours: list[int], *, context: Context | None = None) -> None:
         """Set blocked discharging hours (recurring daily) and trigger update."""
         self._blocked_discharging_hours = normalize_blocked_hours(hours)
         self._last_schedule_update = dt_util.now()
-        self._async_schedule_save()
-        self.hass.async_create_task(self.async_request_refresh())
+        self._schedule_edited(context)
 
-    def set_replan_hours(self, hours: list[int]) -> None:
+    def set_replan_hours(self, hours: list[int], *, context: Context | None = None) -> None:
         """Set replan hours (recurring daily) and (re)install the time listener.
 
         Empty list disables automatic replanning. Triggers a refresh so the
@@ -1608,8 +1632,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             )
         else:
             _LOGGER.info("Replan hours updated to %s", normalized)
-        self._async_schedule_save()
-        self.hass.async_create_task(self.async_request_refresh())
+        self._schedule_edited(context)
 
     # ------------------------------------------------------------------
     # Fixed plans
@@ -1638,7 +1661,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             "name": "",
         }
 
-    def set_fixed_plan_hour(self, plan: int, hour: int, action: str) -> None:
+    def set_fixed_plan_hour(self, plan: int, hour: int, action: str, *, context: Context | None = None) -> None:
         """Set one hour of a fixed plan to an action (creating the plan if needed).
 
         ``action`` is one of charge, pv_charge, discharge or idle; an hour
@@ -1669,10 +1692,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         elif action == ACTION_DISCHARGE:
             plan_data["discharge_hours"] = sorted(plan_data["discharge_hours"] + [hour])
         self._last_schedule_update = dt_util.now()
-        self._async_schedule_save()
-        self.hass.async_create_task(self.async_request_refresh())
+        self._schedule_edited(context)
 
-    def set_fixed_plan_name(self, plan: int, name: str) -> None:
+    def set_fixed_plan_name(self, plan: int, name: str, *, context: Context | None = None) -> None:
         """Set (or clear) a fixed plan's display name, creating the plan if needed.
 
         The name is purely cosmetic (tab chip and detail view); it never
@@ -1686,10 +1708,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._fixed_plans[plan] = self._empty_fixed_plan()
         self._fixed_plans[plan]["name"] = normalize_fixed_plan_name(name)
         self._last_schedule_update = dt_util.now()
-        self._async_schedule_save()
-        self.hass.async_create_task(self.async_request_refresh())
+        self._schedule_edited(context)
 
-    def add_fixed_plan(self) -> int | None:
+    def add_fixed_plan(self, *, context: Context | None = None) -> int | None:
         """Create a new empty fixed plan and return its number (None at cap)."""
         if len(self._fixed_plans) >= MAX_FIXED_PLANS:
             _LOGGER.warning("Fixed plan cap of %d reached", MAX_FIXED_PLANS)
@@ -1697,12 +1718,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         for number in range(1, MAX_FIXED_PLANS + 1):
             if number not in self._fixed_plans:
                 self._fixed_plans[number] = self._empty_fixed_plan()
-                self._async_schedule_save()
-                self.hass.async_create_task(self.async_request_refresh())
+                self._schedule_edited(context)
                 return number
         return None
 
-    def remove_fixed_plan(self, plan: int) -> None:
+    def remove_fixed_plan(self, plan: int, *, context: Context | None = None) -> None:
         """Delete a fixed plan; deactivates it first when it was active."""
         if plan not in self._fixed_plans:
             return
@@ -1713,10 +1733,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 self.calculate_auto_schedule()
         del self._fixed_plans[plan]
         self._last_schedule_update = dt_util.now()
-        self._async_schedule_save()
-        self.hass.async_create_task(self.async_request_refresh())
+        self._schedule_edited(context)
 
-    def set_active_fixed_plan(self, plan: int | None) -> None:
+    def set_active_fixed_plan(self, plan: int | None, *, context: Context | None = None) -> None:
         """Activate one fixed plan, or deactivate when ``plan`` is None."""
         if plan is not None and plan not in self._fixed_plans:
             _LOGGER.warning("Cannot activate unknown fixed plan: %s", plan)
@@ -1731,8 +1750,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         else:
             self._apply_fixed_plan()
         self._last_schedule_update = dt_util.now()
-        self._async_schedule_save()
-        self.hass.async_create_task(self.async_request_refresh())
+        self._schedule_edited(context)
 
     def _drop_applied_fixed_slots(self) -> None:
         """Remove the slots written by the last fixed-plan merge from the lists."""
@@ -1846,10 +1864,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             if self._active_fixed_plan is not None:
                 self._apply_fixed_plan(reset_base=True)
             _LOGGER.info("Daily schedule reset (manual mode)")
+        self.record_settings(origin="schedule")
         self._async_schedule_save()
         self.hass.async_create_task(self.async_request_refresh())
 
-    def toggle_hour(self, hour: int, date_str: str | None = None) -> None:
+    def toggle_hour(self, hour: int, date_str: str | None = None, *, context: Context | None = None) -> None:
         """Cycle an hour: idle → charge → pv_charge → discharge → blocked → idle.
 
         'blocked' in this cycle means blocked for both charging and discharging
@@ -1880,10 +1899,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             return
         self._record_schedule_edit(local_hour_slots(date_str or self._today_str(), hour))
         self._last_schedule_update = dt_util.now()
-        self._async_schedule_save()
-        self.hass.async_create_task(self.async_request_refresh())
+        self._schedule_edited(context)
 
-    def set_hour_action(self, hour: int, action: str, date_str: str | None = None) -> None:
+    def set_hour_action(self, hour: int, action: str, date_str: str | None = None, *, context: Context | None = None) -> None:
         """Set a specific hour to charge, discharge, blocked, or idle.
 
         The recurring ``blocked_charging_hours`` / ``blocked_discharging_hours``
@@ -1921,8 +1939,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             return
         self._record_schedule_edit(local_hour_slots(date_str or self._today_str(), hour))
         self._last_schedule_update = dt_util.now()
-        self._async_schedule_save()
-        self.hass.async_create_task(self.async_request_refresh())
+        self._schedule_edited(context)
 
     def _record_schedule_edit(self, targets: list[ScheduleSlot]) -> None:
         """Save daily edits in the base without reapplying the fixed overlay yet."""
@@ -1958,7 +1975,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             if any(period.end > now for period in intervals)
         }
 
-    async def async_set_tariff(self, key: str, formula: str) -> None:
+    async def async_set_tariff(self, key: str, formula: str, context: Context | None = None) -> None:
         """Commit a validated tariff between control ticks and publish it now."""
         async with self._control_lock:
             data = dict(self.config_entry.data)
@@ -1974,13 +1991,14 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
                 data[CONF_REPLAN_TARIFFS] = True
             self.hass.config_entries.async_update_entry(self.config_entry, data=data)
             self._set_price_sources(data)
+            self.record_settings(context)
         await self.async_refresh()
 
     def _source_slots(self) -> list[ScheduleSlot]:
         buy, sell = self._price_intervals()
         return sort_slots([item.slot for item in buy + sell])
 
-    def set_slot_action(self, start_time: str, action: str) -> None:
+    def set_slot_action(self, start_time: str, action: str, *, context: Context | None = None) -> None:
         """Edit one published priced interval by instant, with no invalid side effects."""
         from homeassistant.exceptions import ServiceValidationError
 
@@ -2009,10 +2027,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._pv_charge_hours = sort_slots(self._pv_charge_hours + [slot])
         self._record_schedule_edit([slot])
         self._last_schedule_update = dt_util.now()
-        self._async_schedule_save()
-        self.hass.async_create_task(self.async_request_refresh())
+        self._schedule_edited(context)
 
-    def clear_schedule(self) -> None:
+    def clear_schedule(self, *, context: Context | None = None) -> None:
         """Clear all scheduled hours."""
         (
             self._charge_hours,
@@ -2026,8 +2043,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             # it on the cleared base instead of leaving it dangling.
             self._apply_fixed_plan(reset_base=True)
         self._last_schedule_update = dt_util.now()
-        self._async_schedule_save()
-        self.hass.async_create_task(self.async_request_refresh())
+        self._schedule_edited(context)
 
     # ------------------------------------------------------------------
     # Plan persistence
@@ -2189,6 +2205,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             return
         if self._apply_auto_schedule(buy, sell, now):
             self._planned_tariffs = covered
+            self.record_settings(origin="integration")
             self._tariff_save_request = (entry_data, covered)
 
     async def _async_persist_tariffs(self) -> None:
@@ -2263,6 +2280,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         stored = _RecoveryCheckpoint.from_plan(data)
         before_plan = self._observe_soc(*self._soc_readings()).candidate(stored.active)
         self._apply_stored_plan(data)
+        self.record_settings(origin="restoration")
         self._store_load_failed = False
         if not self._plan_store_ready:
             self._plan_store_ready = True
@@ -2365,6 +2383,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             charge_price_threshold=self.charge_price_threshold,
             discharge_price_threshold=self.discharge_price_threshold,
             relative_auto_mode=self.relative_auto_mode,
+            observe=self.decision_recorder.planning if self.decision_recorder else None,
             blocked_charging_hours=self._blocked_charging_hours,
             blocked_discharging_hours=self._blocked_discharging_hours,
             pv_charge_hours=pv_charge,
@@ -2697,6 +2716,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._discharge_blocked_by_soc = latches.discharge_blocked_by_soc
         self._discharge_solar_only = latches.discharge_solar_only
         if publish:
+            if self.decision_recorder:
+                self.decision_recorder.demand(soc, gx_minimum, demand, previous, action, latches)
             action = self._publish_demand(demand, soc, previous, action)
 
         if self._awaiting_recovery_restore:
@@ -2832,6 +2853,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             battery_feedback=self._battery_feedback,
             site_load_w=site_load,
             meter_fallback=meter_fallback,
+            limits=self.decision_recorder.limits if self.decision_recorder and calculation is not None else None,
             calculation=calculation,
         )
 
@@ -2871,6 +2893,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self.control_mode = mode
         if changed and mode == MODE_AUTO and not resume:
             self.calculate_auto_schedule()
+        self.record_settings(context)
         await self.async_refresh_operator_control(cancel_recovery=mode in (MODE_OFF, MODE_FORCE_DISCHARGE))
         if self._control.mode != mode and not self._store_load_failed:
             raise ServiceValidationError(self._control.reason or self._control.blocker or "GX control blocked")
@@ -2884,6 +2907,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             return
         if self._control.latched and self.control_mode != MODE_OFF:
             self.control_mode = MODE_OFF
+            self.record_settings(origin="watchdog")
             self._reset_site_estimate()
             self.hass.async_create_task(self.async_request_refresh())
 
@@ -2974,8 +2998,16 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             deadband=0 if force else self.setpoint_deadband,
             price_unavailable=self.grid_feed_in_control_enabled and price is None,
         )
-        if self.migration_pending or self._discharge_release_entity or not self._control.select(self.control_mode, targets):
+        if self.decision_recorder:
+            self.decision_recorder.target(action, setpoint, calculation, price, reduced, targets)
+        accepted = not self.migration_pending and not self._discharge_release_entity and self._control.select(
+            self.control_mode, targets,
+        )
+        if self.decision_recorder:
+            self.decision_recorder.dispatch(action, setpoint, accepted)
+        if not accepted:
             self.control_mode = MODE_OFF
+            self.record_settings(origin="watchdog" if self._control.latched else "integration")
             return ACTION_IDLE, self.idle_setpoint, None, False, price
         command = self._control.commands.latest.get("ram")
         if command and command.state == "confirmed" and command.value == setpoint:
@@ -3044,10 +3076,12 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._clean_expired_slots()
         if self._tariffs == _configured_tariffs(self.config_entry.data):
             self._update_cost_tracking(price_view.eur_per_kwh, price_view.export_eur_per_kwh)
-        return self._build_snapshot(
+        snapshot = self._build_snapshot(
             action=action, setpoint=setpoint, price_view=price_view, feed_in_active=reduced,
             applied_feed_in=self.gx_reading("feed_in").value, calculation=calculation,
         )
+        self.record_settings(origin="integration")
+        return snapshot
 
     def _step_decide(
         self, *, calculation: dict[str, float] | None = None,

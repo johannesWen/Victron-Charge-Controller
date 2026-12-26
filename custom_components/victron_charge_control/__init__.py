@@ -22,6 +22,7 @@ from .const import (
     CONF_REPLAN_TARIFFS, TARIFF_FORMULAS,
 )
 from .coordinator import VictronChargeControlCoordinator
+from .marker_api import MarkerView
 from .migration import offer_resume, publish_migration_issue, requires_manual_activation
 from .recording import Recorder
 from .services import async_setup_services, async_unload_services
@@ -55,6 +56,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """
     hass.data.setdefault(DOMAIN, {})
     async_register_commands(hass)
+    hass.http.register_view(MarkerView)
     await _async_register_card(hass)
     return True
 
@@ -188,6 +190,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         runtime.attach(coordinator)
         await coordinator.async_setup()
         coordinator.recorder = Recorder(coordinator)
+        # Recover an outstanding deadline even when no card or automation is open.
+        await coordinator.recorder.execute("status", {})
         if runtime.migration_pending:
             publish_migration_issue(hass, entry)
         elif requires_manual_activation(entry):

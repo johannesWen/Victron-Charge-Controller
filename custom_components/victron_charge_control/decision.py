@@ -245,6 +245,7 @@ def compute_setpoint(
     site_load_w: float | None = None,
     meter_fallback: float | None = None,
     calculation: dict[str, float] | None = None,
+    limits: dict[str, float] | None = None,
 ) -> float:
     """Compute the clamped grid setpoint for the given action.
 
@@ -305,6 +306,8 @@ def compute_setpoint(
         raw = max(raw, -reduced_max_grid_feed_in)
 
     target = max(min_grid_setpoint, min(raw, max_grid_setpoint))
+    if limits is not None:
+        limits.update(unconstrained_w=unclamped, after_feed_in_w=raw)
     if calculation is not None:
         if meter_control:
             if site_load_w is not None:

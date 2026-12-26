@@ -82,11 +82,11 @@ async def test_two_cards_share_defaults_and_can_inspect_after_reload(controller_
     hass = controller_hass
     async with bound_entry(hass, gx) as entry:
         initial = (await websocket(hass))["result"]
-        assert initial["settings"] == {"duration_minutes": 60, "profile": "high_detail"}
+        assert initial["settings"].items() >= {"duration_minutes": 60, "profile": "high_detail"}.items()
         assert initial["recordings"] == []
         assert (await websocket(hass, action="configure", duration_minutes=1440))["success"]
         started = (await websocket(hass, action="start", profile="long_term"))["result"]
-        settings = {"duration_minutes": 1440, "profile": "long_term"}
+        settings = initial["settings"] | {"duration_minutes": 1440, "profile": "long_term"}
         assert started["settings"] == settings
         session = started["status"]["session_id"]
         duplicate = await websocket(hass, action="start", duration_minutes=15)
@@ -141,7 +141,7 @@ async def test_profile_captures_rows_and_reports_missed_intervals(
         rows = await recording_rows(hass, started["session_id"], limit=2)
         assert len(rows) == summary["total_rows"]
         assert [row["sequence"] for row in rows] == list(range(len(rows)))
-        assert [row["kind"] for row in rows if row["kind"] != "change"] == [
+        assert [row["kind"] for row in rows if row["kind"] in {"baseline", "sample", "gap"}] == [
             "baseline", "gap", "sample", "gap"
         ] + ([] if delay else ["sample"])
         [first, last] = [row for row in rows if row["kind"] == "gap"]
@@ -160,12 +160,12 @@ async def test_active_admin_only_and_limited_automation_results(controller_hass,
         assert not (await action(hass, "recording_status", context=admin))["active"]
         owner.is_active = False
         for user in (owner, viewer):
-            for operation in ("status", "configure", "start", "stop"):
+            for operation in ("status", "configure", "start", "stop", "save", "mark"):
                 denied = await websocket(hass, user=user, action=operation)
                 assert denied["error"]["code"] == "unauthorized"
             denied = await websocket(hass, "recording_details", user=user, session_id="0" * 32)
             assert denied["error"]["code"] == "unauthorized"
-            for service in ("recording_status", "start_recording", "stop_recording"):
+            for service in ("recording_status", "start_recording", "stop_recording", "mark_event", "save_ring_buffer"):
                 with pytest.raises(Unauthorized):
                     await action(hass, service, context=Context(user_id=user.id))
         automation = Context(parent_id="automation")
@@ -186,6 +186,8 @@ async def test_ha_action_descriptions_and_field_validation(controller_hass, gx):
             ("start_recording", {"duration_minutes", "profile"}),
             ("stop_recording", set()),
             ("recording_status", set()),
+            ("mark_event", {"comment"}),
+            ("save_ring_buffer", {"lookback_minutes"}),
         ):
             assert set(services[service]["fields"]) == fields
             key = f"component.{DOMAIN}.services.{service}"
@@ -308,19 +310,16 @@ async def test_sqlite_page_limit_preserves_saved_recordings(controller_hass, gx,
         assert await recording_rows(hass, saved["session_id"]) == rows
 
 
-async def test_catalog_limit_never_overwrites_earlier_evidence(controller_hass, gx):
+async def test_catalog_limit_replaces_oldest_eligible_recording(controller_hass, gx):
     hass = controller_hass
     async with bound_entry(hass, gx) as entry:
         sessions = []
-        for _ in range(20):
+        for _ in range(21):
             sessions.append((await action(hass, "start_recording"))["session_id"])
             await action(hass, "stop_recording")
         assert await hass.config_entries.async_reload(entry.entry_id)
-        with pytest.raises(ServiceValidationError, match="Recording limit reached"):
-            await action(hass, "start_recording")
         result = (await websocket(hass))["result"]
-        assert [row["session_id"] for row in result["recordings"]] == sessions[::-1]
-        assert result["status"]["last_error"] == "Recording limit reached"
+        assert [row["session_id"] for row in result["recordings"]] == sessions[:0:-1]
 
 
 async def test_untrusted_recording_directory_refuses_reads_and_writes(controller_hass, gx, tmp_path):
@@ -328,9 +327,9 @@ async def test_untrusted_recording_directory_refuses_reads_and_writes(controller
     async with bound_entry(hass, gx) as entry:
         await action(hass, "start_recording")
         await action(hass, "stop_recording")
-        assert await hass.config_entries.async_reload(entry.entry_id)
         private = tmp_path / f".{DOMAIN}"
         private.chmod(0o755)
+        assert await hass.config_entries.async_reload(entry.entry_id)
         status = await action(hass, "recording_status")
         assert not status["active"] and status["last_error"] == "Recording storage unavailable"
         with pytest.raises(ServiceValidationError, match="Recording storage unavailable"):

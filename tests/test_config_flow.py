@@ -39,7 +39,7 @@ async def flow_hass(tmp_path, monkeypatch):
         patch.object(integration, "_async_register_card", new_callable=AsyncMock),
         patch.object(integration, "async_setup_services", new_callable=AsyncMock),
         patch.object(integration, "async_unload_services", new_callable=AsyncMock),
-        patch.object(integration, "Recorder"),
+        patch.object(integration, "Recorder", autospec=True),
         patch.object(integration, "VictronChargeControlCoordinator") as coordinator,
     ):
         coordinator.return_value.async_setup = AsyncMock()

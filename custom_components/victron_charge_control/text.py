@@ -99,7 +99,7 @@ class TariffText(TextEntity):
                 translation_domain=DOMAIN,
                 translation_key="invalid_tariff",
             ) from err
-        await self._coordinator.async_set_tariff(self._key, value)
+        await self._coordinator.async_set_tariff(self._key, value, self._context)
         self.async_write_ha_state()
 
 
@@ -136,7 +136,7 @@ class BlockedChargingHoursText(
     async def async_set_value(self, value: str) -> None:
         """Parse the input and update blocked charging hours."""
         hours = _parse_hours(value)
-        self.coordinator.set_blocked_charging_hours(hours)
+        self.coordinator.set_blocked_charging_hours(hours, context=self._context)
         self.async_write_ha_state()
 
     async def async_added_to_hass(self) -> None:
@@ -183,7 +183,7 @@ class BlockedDischargingHoursText(
     async def async_set_value(self, value: str) -> None:
         """Parse the input and update blocked discharging hours."""
         hours = _parse_hours(value)
-        self.coordinator.set_blocked_discharging_hours(hours)
+        self.coordinator.set_blocked_discharging_hours(hours, context=self._context)
         self.async_write_ha_state()
 
     async def async_added_to_hass(self) -> None:
@@ -232,7 +232,7 @@ class ReplanHoursText(
     async def async_set_value(self, value: str) -> None:
         """Parse the input and update replan hours."""
         hours = _parse_hours(value)
-        self.coordinator.set_replan_hours(hours)
+        self.coordinator.set_replan_hours(hours, context=self._context)
         self.async_write_ha_state()
 
     async def async_added_to_hass(self) -> None:

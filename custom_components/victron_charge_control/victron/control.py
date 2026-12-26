@@ -209,6 +209,7 @@ class Control:
         if not 0 <= grace <= 600:
             raise ValueError("Startup grace must be 0–600 seconds")
         self.commands = Commands(client, clock)
+        self.on_safety: Callable[[Status | None], None] | None = None
         self._client = client
         self._generation = client.generation
         self._clock = clock
@@ -349,6 +350,8 @@ class Control:
             if failure:
                 self.last_watchdog["command"] = {"role": failure.role, **failure.evidence(self._clock())}
         self.mode = MODE_OFF
+        if self.on_safety:
+            self.on_safety(self._client.status)
 
     def _verified_setting(self, role: str, reading: Reading) -> bool:
         """A late echo can prompt a fresh read but cannot confirm the command."""
@@ -361,11 +364,15 @@ class Control:
         previous = self._recheck.get(role)
         if previous and previous[0] == command.sequence:
             if reading.received_at > previous[1]:
+                self.commands.observe("recheck_verified", command, reading=reading)
                 self.warnings.pop(role, None)
                 return True
             return False
         if self._client.request_read(role):
             self._recheck[role] = (command.sequence, self._clock())
+            self.commands.observe("recheck", command, reading=reading)
+        else:
+            self.commands.observe("recheck_failed", command, reading=reading)
         return False
 
     def _idle_target(self, status: Status) -> int | None:
@@ -379,6 +386,22 @@ class Control:
             target = _cap_export(target, self._confirmed_limit)
         return _cap_export(target, limit)
 
+    def command_limits(self, status: Status | None) -> dict:
+        """Expose the current constraints without calculating another target."""
+        return {
+            "minimum": self._minimum,
+            "maximum": self._maximum,
+            "deadband": self._targets.deadband,
+            "feed_in": status.readings["feed_in"].value if status and not self._feed_unverified else None,
+            "price_outage_limit": self._confirmed_limit if self._targets.price_unavailable else None,
+        }
+
+    def _suppress(self, role, requested, effective, reason) -> None:
+        if self.commands.trace:
+            self.commands.observe(
+                "suppressed", self.commands.latest.get(role), role=role, requested=requested, effective=effective, reason=reason,
+            )
+
     def _ensure_idle(self, status: Status) -> int | None:
         """Only correct a fresh difference, at most once per minute."""
         idle = self._idle_target(status)
@@ -388,12 +411,15 @@ class Control:
             return None
         if reading.value == idle:
             self._permanent = not self._verified_setting("permanent", reading)
+            self._suppress("permanent", self._idle, idle, "Verification pending" if self._permanent else "Already matched")
             return None if self._permanent else idle
         self._permanent = True
         now = self._clock()
         if now >= self._flash_after:
-            self.commands.send("permanent", idle).requested = self._idle
+            self.commands.send("permanent", idle, requested=self._idle)
             self._flash_after = now + 60
+        else:
+            self._suppress("permanent", self._idle, idle, "Permanent write cooldown")
         return None
 
     def _check_verification(self) -> None:
@@ -419,6 +445,8 @@ class Control:
             self._deviation = self._clock()
             self._ram = self._issued_ram
             self._client.request_read("ram")
+            if command:
+                self.commands.observe("ownership_check", command, reading=reading)
         if self._deviation is not None and not self.conflict:
             if reading.received_at <= self._deviation:
                 self.blocker = "Waiting for a fresh RAM ownership check"
@@ -455,7 +483,7 @@ class Control:
             prior = self._issued_ram
             if role == "ram" and prior is None and (status := self._client.status):
                 prior = status.readings["ram"].value
-            command = self.commands.send(role, target)
+            command = self.commands.send(role, target, requested=requested)
             if role == "ram" and self.ram_sent and command.state == "sent":
                 self.ram_sent(prior, command.value, command.sent_at)
             if role == "ram" and self.mode != MODE_OFF and command.sent_at is not None:
@@ -464,8 +492,8 @@ class Control:
                 self._issued_ram = command.value
             if role == "hold" and target == 0 and command.sent_at is not None:
                 self._issued_hold = True
-            if requested is not None:
-                command.requested = requested
+        else:
+            self._suppress(role, target if requested is None else requested, target, "Refresh not due")
 
     def _discharge(self, status: Status, hold: bool) -> None:
         reading = status.readings["hold"]
@@ -524,7 +552,9 @@ class Control:
             self._refresh(role, target, requested)
             return None
         if not self._verified_setting(role, reading):
+            self._suppress(role, requested, target, "Verification pending")
             return None
+        self._suppress(role, requested, target, "Already matched")
         return target
 
     def _active(self, status: Status) -> None:
@@ -546,6 +576,8 @@ class Control:
             return
         if self._targets.dc_pv is not None and (not self._targets.dc_pv or limit is not None):
             self._setting(status, "dc_pv", int(self._targets.dc_pv))
+        elif self._targets.dc_pv:
+            self._suppress("dc_pv", 1, None, "Waiting for verified feed-in")
         target = self._targets.ram
         requested = idle if target is None else min(max(target, self._minimum), self._maximum)
         effective = self.commands.effective("ram", self._bounded_export(requested, limit))
@@ -563,6 +595,7 @@ class Control:
             and self._minimum <= prior.value <= self._maximum
             and self.commands.effective("ram", self._bounded_export(prior.value, limit)) == prior.value
         ):
+            self._suppress("ram", requested, prior.value, "Within deadband")
             return
         self._ram = effective
         if self._saved != self._record() or self._saving:
@@ -636,6 +669,8 @@ class Control:
         if self._saved is not None and not self._saving and record != self._saved:
             self._saving = asyncio.create_task(self._store(record))
         notice = (self.mode, self.reason, self.conflict, self.cleanup, self.blocker, self.warnings.copy())
+        if self.on_safety:
+            self.on_safety(status)
         if self._last_notice != notice:
             self._last_notice = notice
             self._notify()

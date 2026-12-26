@@ -1,6 +1,7 @@
 import { LitElement, html, svg, css, nothing } from 'lit';
 import { live } from 'lit/directives/live.js';
 import { CARD_VERSION } from 'virtual:integration-version';
+import { GX_TARGETS, GX_CAPABILITIES, GX_COMMAND_STATES, gxMessage, gxUnavailable, gxState } from './gx-evidence.mjs';
 import { DiagnosticsView } from './diagnostics.mjs';
 import { normalizeView } from './view.mjs';
 import { WebSocketPoller } from './websocket-poller.mjs';
@@ -48,61 +49,9 @@ const FEED_IN_META = {
   reduced: { icon: 'mdi:transmission-tower-off',      label: 'Reduced' },
 };
 
-const GX_TARGETS = {
-  ram: 'RAM grid setpoint', permanent: 'Permanent AC power', feed_in: 'Maximum feed-in',
-  hold: 'Discharge hold', dc_pv: 'DC PV feed-in',
-};
-
-const GX_CAPABILITIES = {
-  ...GX_TARGETS,
-  soc: 'Battery SOC', grid_power: 'Measured grid power', battery_power: 'Measured battery power',
-  minimum_soc: 'Minimum SOC', active_limit: 'Active SOC limit',
-  phases: 'Phase count', L1: 'Phase L1', L2: 'Phase L2', L3: 'Phase L3',
-  meter_power: 'Grid meter', import: 'Import counter', export: 'Export counter',
-  hub_mode: 'Hub4 mode', battery_life: 'BatteryLife', dess_mode: 'Dynamic ESS mode',
-  dess_active: 'Dynamic ESS active', acquired: 'Charge control', scheduled: 'Scheduled charge',
-};
-
 const gxAge = seconds => Number.isFinite(seconds) ? `${Math.max(0, Math.floor(seconds))} s` : null;
-const gxState = state => ['invalid', 'inactive', 'removed', 'missing', 'stale', 'malformed'].includes(state)
-  ? state : 'unavailable';
-
-const GX_COMMAND_STATES = ['pending', 'sent', 'confirmed', 'mismatch', 'timeout', 'failed', 'blocked'];
-
-// Only display controller-defined messages, never arbitrary diagnostics or exception text.
-const GX_MESSAGES = new Set([
-  'Uncertain GX control storage', 'Incomplete GX configuration', 'GX disconnected', 'GX connection lost',
-  'Waiting for schedule and release evidence', 'Waiting for permanent Idle', 'RAM target unavailable',
-  'Waiting for a fresh RAM ownership check', 'Waiting for the competing RAM override to become inactive',
-  'Unexpected RAM setpoint confirmed by reread', 'RAM setpoint ownership uncertain',
-  'Two consecutive RAM verification failures', 'Discharge override unavailable or already owned',
-  'Cannot verify ownership for discharge release', 'GX setting unavailable', 'Idle target unavailable',
-  'Unsupported setting', 'Unsupported target, range or device step', 'GX authority unavailable',
-  'GX target unavailable', 'Lost GX session', 'Lost GX session or target', 'GX read failed', 'GX write failed',
-  'Verification mismatch', 'Verification timeout', 'Verification failed', 'Verification blocked',
-  'External control', 'Unknown Hub4 mode', 'Keep batteries charged', 'Unknown BatteryLife state',
-  'Dynamic ESS enabled', 'Unknown Dynamic ESS mode', 'Dynamic ESS active', 'Dynamic ESS active unknown',
-  'Dynamic ESS acquired control', 'Dynamic ESS acquired control unknown', 'Scheduled charge active',
-  'Scheduled charge active unknown',
-]);
-
 function gxFirstModeBlocked(status) {
   return !!(status.requires_manual_activation || status.resume_mode) && status.required_unavailable?.length > 0;
-}
-
-function gxUnavailable(keys) {
-  const labels = keys.filter(key => Object.hasOwn(GX_CAPABILITIES, key)).map(key => GX_CAPABILITIES[key]);
-  return labels.length ? `Unavailable GX readings — ${labels.join(', ')}` : 'GX readings unavailable';
-}
-
-function gxMessage(message) {
-  if (GX_MESSAGES.has(message)) return message;
-  if (typeof message !== 'string') return 'Details unavailable';
-  if (message.startsWith('Unavailable GX readings: ')) {
-    return gxUnavailable(message.slice('Unavailable GX readings: '.length).split(', '));
-  }
-  return message.split(', ').every(part => GX_MESSAGES.has(part) || /^Charge slot [0-4] (enabled|unknown)$/.test(part))
-    ? message : 'Details unavailable';
 }
 
 function gxTarget(key, value) {
@@ -626,7 +575,9 @@ class VictronChargeControllerCard extends LitElement {
       this._diagnostics = null;
     }
     if (diagnostics && !this._diagnostics) {
-      this._diagnostics = new DiagnosticsView(message => this._callWS(message), () => this.requestUpdate(), connection);
+      this._diagnostics = new DiagnosticsView(
+        message => this._callWS(message), (...args) => this.hass.callApi(...args), () => this.requestUpdate(), connection,
+      );
     }
   }
 
@@ -4120,6 +4071,8 @@ class VictronChargeControllerCard extends LitElement {
         background: var(--vcc-bg); color: inherit; font: inherit;
       }
       .recording input { width: 7em; }
+      .recording input[type=text] { flex: 1 1 12em; }
+      .record-note { white-space: pre-wrap; overflow-wrap: anywhere; }
       .recording button { font-weight: 500; cursor: pointer; }
       .recording button:hover { border-color: var(--vcc-accent); }
       .recording button:disabled { opacity: 0.5; cursor: default; }

@@ -86,14 +86,20 @@ class Commands:
         self._client = client
         self._clock = clock
         self._sequence = 0
+        self.trace: Callable | None = None
         self.latest: dict[str, Command] = {}
         self._uncertain: set[str] = set()
+
+    def observe(self, transition: str, command: Command | None = None, **context) -> None:
+        if self.trace:
+            self.trace(transition, command, **context)
 
     def cancel(self) -> None:
         """Invalidate all expectations on stop or a change of authority."""
         for command in self.latest.values():
             if command.in_flight:
                 command.fail("Cancelled")
+                self.observe("cancelled", command)
         self.latest.clear()
 
     def effective(self, role: str, value: int | float) -> int | None:
@@ -104,6 +110,7 @@ class Commands:
         previous = self.latest.get(role)
         if previous and previous.in_flight:
             previous.fail("Superseded")
+            self.observe("superseded", previous)
         self._sequence += 1
         client = self._client
         command = Command(client.generation, self._sequence, role, client.instance(role), value)
@@ -115,22 +122,26 @@ class Commands:
         command = self._register(role, value)
         command.state = "blocked"
         command.reason = reason
+        self.observe("blocked", command)
         return command
 
-    def send(self, role: str, value: int | float) -> Command:
+    def send(self, role: str, value: int | float, *, requested: int | float | None = None) -> Command:
         """Register before calling the public library setter."""
+        requested = value if requested is None else requested
         metric = self._client.metric(role)
         target = _target(metric, role, value)
         if target is None:
-            return self.block(role, value, "Unsupported target, range or device step")
+            return self.block(role, requested, "Unsupported target, range or device step")
         status = self._client.status
         if status is None or not status.guards.clear:
-            return self.block(role, value, "GX authority unavailable")
+            return self.block(role, requested, "GX authority unavailable")
         if status.readings[role].state not in ("valid", "inactive"):
-            return self.block(role, value, "GX target unavailable")
-        command = self._register(role, value)
+            return self.block(role, requested, "GX target unavailable")
+        previous = self.latest.get(role)
+        command = self._register(role, requested)
         if command.session is None:
             command.fail("Lost GX session")
+            self.observe("failed", command)
             return command
         command.value = target
         command.sent_at = self._clock()
@@ -147,6 +158,7 @@ class Commands:
             command.fail("GX write failed")
         else:
             command.state = "sent"
+        self.observe(command.state, command, metric=metric, refresh=bool(previous and previous.value == target))
         return command
 
     def tick(self) -> None:
@@ -161,13 +173,17 @@ class Commands:
                 or command.instance != self._client.instance(role)
             ):
                 command.fail("Lost GX session or target")
+                self.observe("failed", command)
                 continue
             reading = status.readings[role]
             if (
                 reading.received_at is not None
                 and command.sent_at < reading.received_at <= min(command.deadline, now)
             ):
+                fresh = reading != command.observation
                 command.observation = reading
+                if fresh:
+                    self.observe("readback", command)
                 if (
                     reading.state == "valid" and reading.value == command.value
                     and command.verify_after is not None
@@ -175,11 +191,13 @@ class Commands:
                 ):
                     self._uncertain.discard(role)
                     command.state = "confirmed"
+                    self.observe("confirmed", command)
                     continue
             if now >= command.deadline:
                 seen = command.observation
                 different = seen and seen.state == "valid" and seen.value != command.value
                 command.state = "mismatch" if different else "timeout"
+                self.observe(command.state, command)
             elif command.reads < 2 and now >= command.sent_at + 0.5 + command.reads:
                 command.reads += 1
                 # No command ID comes back from GX. After a supersession or
@@ -189,3 +207,4 @@ class Commands:
                 since = command.sent_at if command.reads == 1 else None
                 if not self._client.request_read(role, since=since):
                     command.fail("GX read failed")
+                self.observe("failed" if command.failed else "verify", command)

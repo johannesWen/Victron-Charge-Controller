@@ -105,6 +105,20 @@ Select **Diagnostics** in the editor or set `view: diagnostics`. Recording start
 
 Recordings stay on the Home Assistant host, separate from HA Recorder and the standard diagnostics download. Keep them private. Even filtered readings, prices and exact times can reveal household activity. For automation, see [Diagnostic recording actions](reference/actions.md#diagnostic-recording).
 
+### Recent history and markers
+
+**Enable ring buffer** starts capturing recent history in memory. It starts off. Choose 5, 15 (default), 30 or 60 minutes. The buffer takes a snapshot every second and keeps events between samples. It discards the oldest history when it reaches the selected duration or 32 MB. Check the available time, especially after startup or a burst of reports. Disabling the buffer, restarting Home Assistant or reloading the integration clears unsaved history. Home Assistant remembers your settings. If a saved buffer duration is unreadable or invalid, the buffer stays off until you enable it again.
+
+Select **Mark Event** to flag an observation in the timed recording, the ring buffer or both. A marker in the buffer alone expires with the surrounding history. The optional private note accepts up to 500 characters. The card sends and retrieves notes through authenticated HTTP requests so the text stays out of WebSocket debug logs. Leave credentials and identifiers out. To see the precise UTC time, local offset and note, inspect the saved recording and select the marker under **Recorded row**.
+
+Select **Save Recent History** to create a private recording without emptying the buffer or interrupting a timed session. Leave **Lookback** blank for all available history or enter 1–60 minutes. Check the saved start and end times. **Truncated** means the available window was shorter than requested. Rows labeled as earlier context retain their original timestamps so you can interpret the first readings.
+
+### Managing saved recordings
+
+In **Saved recordings**, compare the sample counts and percentage with the size and loss indicators. Select **Protect Recording** to keep evidence through automatic cleanup. **Unprotect** makes it eligible for cleanup immediately. To remove a recording yourself, choose **Delete recording** and then **Confirm deletion**. This also works for a protected recording. Only active administrators can manage saved recordings.
+
+Open **Recording storage limits** to change the shared defaults of 7 days, 500 MB and 20 recordings. Lower limits can immediately remove older, unprotected recordings. See [Storage and interruptions](reference/actions.md#storage-and-interruptions) for cleanup order, restart gaps and recovery.
+
 ### Reading a recording
 
 The first row is the baseline. A sample is a snapshot at the configured interval. A change row contains only the affected inputs. Times are UTC with subsecond precision. The local UTC offset distinguishes repeated hours around daylight saving time. Sequence numbers order rows and elapsed seconds measure time since the recording started.
@@ -115,3 +129,16 @@ The first row is the baseline. A sample is a snapshot at the configured interval
 - Positive grid power means import and positive battery power means charging. Negative values mean export and discharge, respectively. Check the selected grid source and the individual phases when comparing meter and aggregate power.
 - SOC and its limits are percentages. Energy is in kWh. Costs and revenue use EUR. Multiply prices in EUR/kWh by 100 to compare them with ct/kWh in Plan.
 - A target setpoint is a request. Compare it with measured power and check the GX status independently. A recorder error concerns data capture. Review any GX safety stop separately.
+
+### Explain a setpoint
+
+Choose a **Recorded row** and check **Last decision**. Its sequence number and time belong to the controller decision, which may precede the selected measurement. A gap can hide later decisions. Before the first captured decision, the card reports that none is available. The card never reruns control or fills missing settings from the live installation.
+
+For a GX command, **Linked decision** shows the decision that issued it. A write can appear just before its decision row, and a confirmation can arrive after newer decisions. If the link is missing or the recording lost that decision, the card shows it as unavailable. After a timeout, a late matching setting can trigger a **recheck**. **Recheck verified** records the later observation and leaves the original timeout in the timeline.
+
+1. Open **Demand and SOC protection**. Compare the eligible charge, PV charge and discharge requests with the previous and current SOC latches. The provisional action can wait for confirmation. **Decision inputs and timers** shows the pending action, its start time, the confirmation interval and any recovery target or pause. An import pause can still change a confirmed charge to a published **Desired Action** of Idle.
+2. Open **Setpoint calculation**. Add the signed base power, PV credit, negative solar surplus and Grid Consumer offset in W. Battery feedback can replace the solar and consumer terms. A measured import limit can use an estimated site load or a fallback correction instead. Compare the unconstrained sum with the **Limits** adjustment and the requested target. A feed-in restriction applies before the grid bounds. If control is blocked, the final **Target Setpoint** can return to Idle. A deadband can suppress a write even when the target changes.
+3. Open **Settings at decision** to see the revision used at the time. Select a settings row to compare old and new values. The origin can be a user, an automation, the integration, a schedule, the watchdog or restoration. Unknown means the recorder lacks reliable attribution. Fixed plans use numbers. Names, user IDs and raw Home Assistant contexts are excluded.
+4. Compare the prices in **Settings at decision** in EUR/kWh with the decision’s sell price in ct/kWh. A price outage appears from the first decision affected. **Last auto plan** shows the actual planner inputs and effective thresholds when planning ran during capture. A restored schedule can predate capture. Price, slot and forecast lists each keep up to 256 intervals, with omitted counts for longer lists.
+
+For example, with Min SOC at 20%, hysteresis at 2% and 1,500 W solar surplus, falling to 20.1% from above 22% can yield −3,000 W base power plus −1,500 W surplus, or −4,500 W. Reaching 20% switches to solar only. Returning to 20.1% then gives 0 W base power plus −1,500 W surplus. **Desired Action** can remain Discharge in both cases. Full battery discharge resumes strictly above 22% if other protections allow it.

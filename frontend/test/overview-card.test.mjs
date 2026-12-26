@@ -7,6 +7,8 @@ import { normalizeView } from '../src/view.mjs';
 import * as forecast from '../src/solar-forecast.mjs';
 
 // Capture real Lit bindings so tests can invoke the rendered control handlers.
+const gxEvidenceSource = readFileSync(new URL('../src/gx-evidence.mjs', import.meta.url), 'utf8')
+  .replace(/^import .*;\r?\n/gm, '').replaceAll('export function', 'function').replaceAll('export const', 'const');
 const diagnosticsSource = readFileSync(new URL('../src/diagnostics.mjs', import.meta.url), 'utf8')
   .replace(/^import .*;\r?\n/gm, '').replace('export class', 'class');
 const source = readFileSync(new URL('../src/victron-charge-controller-card.js', import.meta.url), 'utf8')
@@ -32,6 +34,7 @@ function setup({ mode = 'auto', charge = 'on', discharge = 'off', prefix = 'gara
     document: { addEventListener() {}, removeEventListener() {} },
     window: { removeEventListener() {} }, setTimeout, clearTimeout,
   });
+  vm.runInContext(gxEvidenceSource, context);
   vm.runInContext(diagnosticsSource, context);
   vm.runInContext(source, context);
   const card = new context.Card();
@@ -253,6 +256,28 @@ test('GX guards explain blocked control while unrecognized diagnostic text stays
   assert.match(output, /Dynamic ESS enabled, Scheduled charge active/);
   assert.match(output, /Maximum feed-in.*GX setting unavailable/);
   assert.doesNotMatch(output, /private-/);
+
+  const rows = [
+    { ...baseline, kind: 'safety', data: {
+      mode: 'off', channels: {}, latched: true, reason: 'private-token', blocker: 'private-blocker',
+      guards_clear: false, conflicts: ['Dynamic ESS enabled', 'private-conflict'],
+      warnings: { ram: 'private-device', feed_in: 'GX setting unavailable' },
+      required_unavailable: ['private-input', 'soc'], cleanup: ['private-role', 'ram'],
+    } },
+    ...['private-command', 'Verification pending'].map(reason => ({ ...baseline, kind: 'command', data: {
+      role: 'ram', transition: 'suppressed', reason, requested: 'private-request',
+      measured: { grid_power: baseline.data.grid_power, battery_power: baseline.data.grid_power },
+    } })),
+  ];
+  const { read, control } = await diagnostics(t, message =>
+    message.type === recordingType ? catalog : { rows, next_offset: null });
+  await control('Inspect')();
+  assert.match(read(), /Dynamic ESS enabled.*Battery SOC.*Maximum feed-in.*GX setting unavailable/);
+  assert.doesNotMatch(read(), /private-/);
+  await control('Recorded row', '@change')({ target: { value: '1' } });
+  assert.doesNotMatch(read(), /private-/);
+  await control('Recorded row', '@change')({ target: { value: '2' } });
+  assert.match(read(), /Verification pending/);
 });
 
 test('Overview distinguishes recovery charging from a regular charge slot', () => {
@@ -2034,4 +2059,222 @@ test('Diagnostics waits for a custom duration when Start immediately follows the
   save();
   await Promise.all([changing, starting]);
   assert.match(read(), /Remaining 00:38:00/);
+});
+
+test('Recording timeline separates requested, effective, observed and measured power from a GX stop', async t => {
+  const command = { ...baseline, kind: 'command', data: {
+    role: 'ram', transition: 'confirmed', command_id: 'cmd-1', decision_id: 'decision-2',
+    requested: -3000, effective: -400, observed: { value: -400, state: 'valid', received_at: baseline.timestamp },
+    measured: { grid_power: baseline.data.grid_power, battery_power: { state: 'missing', value: null } },
+    device: { minimum: -32767, maximum: 32767, step: 1 }, limits: { feed_in: 400 },
+    reads: 1, delay_seconds: 0.6, refresh: true, sent_at: baseline.timestamp,
+  } };
+  const safety = { ...baseline, kind: 'safety', sequence: 1, data: {
+    connected: false, channels: { observer: false, hub: true }, mode: 'off', latched: true, previous_mode: 'manual',
+    reason: 'GX connection lost', blocker: 'GX disconnected', cleanup: ['ram'], required_unavailable: ['soc'],
+    warnings: { ram: 'Verification mismatch' }, stop_id: 'private-id', last_communication: baseline.timestamp,
+  } };
+  const { read, control } = await diagnostics(t, message =>
+    message.type === recordingType ? catalog : { rows: [command, safety], next_offset: null });
+  await control('Inspect')();
+  for (const label of ['RAM grid setpoint · confirmed', 'Requested −3000 W', 'Effective −400 W',
+    'Observed −400 W', 'Measured grid 0 W', 'Measured battery missing', 'Refresh', '0.6 s',
+    'cmd-1', 'decision-2', 'matching observation', 'writer', 'achieved power']) {
+    assert.ok(read().includes(label), label);
+  }
+  await control('Recorded row', '@change')({ target: { value: '1' } });
+  assert.match(read(), /GX safety stop.*GX connection lost.*GX disconnected/);
+  assert.match(read(), /Observer disconnected/);
+  assert.match(read(), /Pending cleanup RAM grid setpoint/);
+  assert.match(read(), /Verification mismatch/);
+  assert.doesNotMatch(read(), /private-id|Recording error/);
+});
+
+test('GX commands retain their decision across later dispatches and page boundaries', async t => {
+  const command = (sequence, decision_id) => ({ ...baseline, sequence, kind: 'command', data: {
+    role: 'ram', transition: 'sent', decision_id,
+    measured: { grid_power: baseline.data.grid_power, battery_power: baseline.data.grid_power },
+  } });
+  const decision = (sequence, decision_id, target_setpoint_w) => ({
+    ...baseline, sequence, kind: 'decision', data: { decision_id, target_setpoint_w, revision: 'r1' },
+  });
+  const page = {
+    rows: [command(10, 'next'), decision(11, 'next', 500), command(12, 'first'), command(13, 'lost')],
+    linked_decisions: { first: decision(1, 'first', 3000) },
+    revisions: { r1: { values: { min_soc: 25 } } },
+    preceding_decision: decision(9, 'prior', -1000),
+  };
+  const { read, control } = await diagnostics(t, message => message.type === recordingType ? catalog : page);
+  await control('Inspect')();
+  assert.match(read(), /Linked decision #11.*Target Setpoint 500 W/);
+  await control('Recorded row', '@change')({ target: { value: '2' } });
+  assert.match(read(), /Linked decision #1 .*Target Setpoint 3000 W.*Min SOC 25%/);
+  await control('Recorded row', '@change')({ target: { value: '3' } });
+  assert.match(read(), /Linked decision unavailable/);
+  assert.doesNotMatch(read(), /Target Setpoint/);
+});
+
+test('GX timeline distinguishes inactive RAM, actual zero, zero export and unlimited feed-in', async t => {
+  const measured = { grid_power: baseline.data.grid_power, battery_power: baseline.data.grid_power };
+  const rows = [
+    { role: 'ram', requested: 0, effective: 0, observed: { value: null, state: 'inactive' } },
+    { role: 'feed_in', requested: 0, effective: 0, observed: { value: -1, state: 'valid' } },
+  ].map((data, sequence) => ({
+    ...baseline, sequence, kind: 'command', data: { ...data, measured, transition: 'readback' },
+  }));
+  const { read, control } = await diagnostics(t, message =>
+    message.type === recordingType ? catalog : { rows, next_offset: null });
+  await control('Inspect')();
+  assert.match(read(), /Effective 0 W Observed inactive/);
+  assert.match(read(), /Decision unavailable/);
+  await control('Recorded row', '@change')({ target: { value: '1' } });
+  assert.match(read(), /Effective 0 W \(zero export\) Observed Unlimited \(−1\)/);
+});
+
+test('Diagnostics manages retention, protection and explicit deletion of saved recordings', async t => {
+  const shared = structuredClone(catalog);
+  Object.assign(shared.settings, { retention_days: 7, recording_limit: 20, storage_limit_mb: 500 });
+  const { read, messages, control } = await diagnostics(t, ({ action, type, ...data }) => {
+    if (action === 'configure') Object.assign(shared.settings, data);
+    if (type === recordingType + '_manage') {
+      assert.equal(data.session_id, completed.session_id);
+      if (action === 'delete' && data.confirm) shared.recordings = [];
+      else shared.recordings[0].protected = action === 'protect';
+    }
+    return structuredClone(shared);
+  });
+  assert.match(read(), /99.4%/);
+  for (const [label, key, value] of [
+    ['Retention days', 'retention_days', 8], ['Storage limit', 'storage_limit_mb', 200],
+    ['Recording limit', 'recording_limit', 10],
+  ]) {
+    await control(label, '@change')({ target: { value: String(value) } });
+    assert.equal(shared.settings[key], value);
+  }
+  await control('Protect Recording')();
+  assert.match(read(), /Protected/);
+  await control('Unprotect')();
+  assert.equal(shared.recordings[0].protected, false);
+  await control('Delete recording')();
+  assert.equal(messages.filter(m => m.action === 'delete').length, 0);
+  await control('Cancel deletion')();
+  assert.doesNotMatch(read(), /Confirm deletion/);
+  await control('Delete recording')();
+  await control('Confirm deletion')();
+  assert.match(read(), /No saved recordings/);
+  assert.equal(messages.filter(m => m.action === 'delete' && m.confirm).length, 1);
+});
+
+test('A selected reading explains its previous decision with the original settings and time', async t => {
+  const decision = {
+    ...baseline, sequence: 10, kind: 'decision',
+    data: {
+      decision_id: 'd1', revision: 'r1', soc: 20.1, provisional_action: 'discharge',
+      confirmed_action: 'discharge', desired_action: 'discharge', dispatch: 'discharge',
+      reasons: ['solar_only'], demand: { discharge: true, min_soc: 20, hysteresis: 2 },
+      previous_latches: { discharge_solar_only: true }, latches: { discharge_solar_only: true },
+      calculation: { setting_w: 0, surplus_w: -1500, limits_w: 0 },
+      unconstrained_w: -1500, target_setpoint_w: -1500, sell_ct_per_kwh: 3,
+    },
+  };
+  const page = {
+    preceding_decision: decision,
+    revisions: { r1: { revision: 'r1', origin: 'user', values: { min_soc: 20, charge_allowed: true } } },
+    rows: [
+      { ...gap, sequence: 11, kind: 'sample', data: baseline.data },
+      { ...gap, sequence: 12, kind: 'settings', data: {
+        revision: 'r2', values: { min_soc: 25 }, origin: 'automation', changes: { min_soc: { old: 20, new: 25 } },
+      } },
+      { ...decision, sequence: 13, data: { ...decision.data, revision: null } },
+    ],
+  };
+  const { read, control } = await diagnostics(t, message => message.type === recordingType ? catalog : page);
+  await control('Inspect')();
+  for (const text of ['Last decision', '01:02:03.123456 UTC', '01:02:08.123456 UTC', 'Solar only',
+    'Desired Action discharge', 'Target Setpoint -1500 W', 'Base power 0 W', 'Solar surplus -1500 W',
+    'Min SOC 20%', 'Sell 3 ct/kWh']) assert.ok(read().includes(text), text);
+  assert.doesNotMatch(read(), /Min SOC 25%/);
+  await control('Recorded row', '@change')({ target: { value: '1' } });
+  assert.match(read(), /automation.*Min SOC.*20%.*25%/);
+  assert.match(read(), /Settings at decision.*Min SOC 20%/);
+  await control('Recorded row', '@change')({ target: { value: '2' } });
+  assert.match(read(), /Settings unavailable/);
+});
+
+test('Diagnostics saves a selected history window and shows a private marker at its exact time', async t => {
+  const recorder = idle();
+  Object.assign(recorder.settings, { ring_enabled: false, ring_minutes: 15 });
+  const marker = {
+    sequence: 0, timestamp: '2026-10-25T01:03:04.123456+00:00', local_offset: '+01:00',
+    elapsed_seconds: 18, kind: 'marker', data: {}, has_note: true,
+  };
+  const { card, read, messages, control } = await diagnostics(t, ({ action, type, ...data }) => {
+    if (type === recordingType + '_details') return { rows: [marker], next_offset: null };
+    if (action === 'configure') Object.assign(recorder.settings, data);
+    if (recorder.settings.ring_enabled) {
+      Object.assign(recorder.status, { ring_coverage_seconds: 75.1, ring_memory_limited: true });
+    }
+    if (action === 'save') recorder.recordings = [{
+      ...completed, reason: 'ring', ended_at: '2026-10-25T01:03:18.123456+00:00', truncated: true,
+    }];
+    return structuredClone(recorder);
+  });
+  const calls = [];
+  const note = 'Check the meter';
+  card.hass = { ...card.hass, callApi: async (...args) => {
+    calls.push(args);
+    return args[0] === 'POST' ? structuredClone(recorder) : { 0: note };
+  } };
+  assert.doesNotMatch(read(), /Save Recent History|Mark Event/);
+  await control('Enable ring buffer')();
+  await control('Buffer duration', '@change')({ target: { value: '30' } });
+  assert.equal(recorder.settings.ring_minutes, 30);
+  assert.match(read(), /00:01:15 available.*32 MB/);
+  assert.match(read(), /credentials or identifiers/);
+  control('Private note', '@input')({ target: { value: note } });
+  await control('Mark Event')();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['POST', 'victron_charge_control/markers', { comment: note }]]);
+  assert.ok(!JSON.stringify(messages).includes(note));
+  control('Lookback', '@input')({ target: { value: '3' } });
+  await control('Save Recent History')();
+  assert.deepEqual(messages.find(m => m.action === 'save'), {
+    type: recordingType, action: 'save', lookback_minutes: 3,
+  });
+  assert.match(read(), /Recent history · Truncated.*01:03:18.123456 UTC/);
+  assert.doesNotMatch(read(), /Check the meter/);
+  await control('Inspect')();
+  assert.deepEqual(calls[1], ['GET', `victron_charge_control/markers?session_id=${completed.session_id}&offset=0&limit=50`]);
+  assert.match(read(), /01:03:04.123456 UTC.*Check the meter/);
+});
+
+test('Clearing the ring also resets the pending lookback and private note', async t => {
+  const recorder = idle();
+  Object.assign(recorder.settings, { ring_enabled: true, ring_minutes: 15 });
+  recorder.status.ring_coverage_seconds = 42;
+  const { read, messages, control } = await diagnostics(t, ({ action, type, ...data }) => {
+    if (action === 'configure') Object.assign(recorder.settings, data);
+    return structuredClone(recorder);
+  });
+  for (const value of ['3', '61']) {
+    control('Lookback', '@input')({ target: { value } });
+    control('Private note', '@input')({ target: { value: 'discard' } });
+    await control('Disable and clear ring buffer')();
+    await control('Enable ring buffer')();
+    assert.doesNotMatch(read(), /Choose 1 to 60/);
+    await control('Save Recent History')();
+    await control('Mark Event')();
+  }
+  assert.deepEqual(messages.filter(m => ['save', 'mark'].includes(m.action)),
+    ['save', 'mark', 'save', 'mark'].map(action => ({ type: recordingType, action })));
+});
+
+test('An incomplete numeric lookback does not save all buffered history', async t => {
+  const recorder = idle();
+  Object.assign(recorder.settings, { ring_enabled: true, ring_minutes: 5 });
+  recorder.status.ring_coverage_seconds = 42;
+  const { read, messages, control } = await diagnostics(t, () => recorder);
+  control('Lookback', '@input')({ target: { value: '', validity: { badInput: true } } });
+  assert.match(read(), /Choose 1 to 60/);
+  await control('Save Recent History')();
+  assert.ok(!messages.some(m => m.action === 'save'));
 });
