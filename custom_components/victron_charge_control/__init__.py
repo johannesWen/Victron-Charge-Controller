@@ -22,6 +22,7 @@ from .const import (
     CONF_REPLAN_TARIFFS, TARIFF_FORMULAS,
 )
 from .coordinator import VictronChargeControlCoordinator
+from .export_api import ExportView
 from .marker_api import MarkerView
 from .migration import offer_resume, publish_migration_issue, requires_manual_activation
 from .recording import Recorder
@@ -57,6 +58,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.data.setdefault(DOMAIN, {})
     async_register_commands(hass)
     hass.http.register_view(MarkerView)
+    hass.http.register_view(ExportView)
     await _async_register_card(hass)
     return True
 

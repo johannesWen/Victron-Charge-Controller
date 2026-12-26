@@ -1,6 +1,7 @@
 import { gxLabel, gxEvidence } from './gx-evidence.mjs';
 import { html, nothing } from 'lit';
 import { live } from 'lit/directives/live.js';
+import { RecordingExport } from './recording-export.mjs';
 import { WebSocketPoller } from './websocket-poller.mjs';
 
 const MARKERS = 'victron_charge_control/markers';
@@ -219,7 +220,8 @@ function counts(row) {
 }
 
 export class DiagnosticsView {
-  constructor(callWS, callApi, requestUpdate, connection) {
+  constructor(callWS, callApi, requestUpdate, connection, fetchWithAuth) {
+    this.exports = new RecordingExport(fetchWithAuth, requestUpdate);
     this.callApi = callApi;
     this.callWS = callWS;
     this.requestUpdate = requestUpdate;
@@ -238,7 +240,13 @@ export class DiagnosticsView {
     this.poller.setActive(true, connection);
   }
 
+  stop() {
+    this.exports.sync(null);
+    this.poller.stop();
+  }
+
   setState(state) {
+    this.exports.sync(state?.recordings);
     if (!state?.settings.ring_enabled) this.lookback = '';
     if (this.state?.settings.ring_enabled !== state?.settings.ring_enabled
       || this.state?.status.active !== state?.status.active
@@ -557,6 +565,7 @@ export class DiagnosticsView {
         <div>${PROFILES[session.profile]} · ${session.protected ? 'Protected' : 'Unprotected'}</div>
         ${incidents(session)}
         ${this.management(session)}
+        ${this.exports.render(session, counts, timestamp)}
         <div class="record-stats">${counts(session)}</div>
         ${open ? this.details(session.total_rows, this.detail) : nothing}
       </article>

@@ -170,3 +170,30 @@ For a GX command, **Linked decision** shows the decision that issued it. A write
 4. Compare the prices in **Settings at decision** in EUR/kWh with the decision’s sell price in ct/kWh. A price outage appears from the first decision affected. **Last auto plan** shows the actual planner inputs and effective thresholds when planning ran during capture. A restored schedule can predate capture. Price, slot and forecast lists each keep up to 256 intervals, with omitted counts for longer lists.
 
 For example, with Min SOC at 20%, hysteresis at 2% and 1,500 W solar surplus, falling to 20.1% from above 22% can yield −3,000 W base power plus −1,500 W surplus, or −4,500 W. Reaching 20% switches to solar only. Returning to 20.1% then gives 0 W base power plus −1,500 W surplus. **Desired Action** can remain Discharge in both cases. Full battery discharge resumes strictly above 22% if other protections allow it.
+
+### Download or copy an incident
+
+Under **Saved recordings**, choose **Export recording**. Leave both times blank to include the whole recording, or enter one or both bounds using an ISO date and time with a UTC offset. Both endpoints are included. For example, `2027-10-31T02:15:00+02:00` and `2027-10-31T02:15:00+01:00` are one hour apart in Berlin. Use `Z` for UTC. Copy the full timestamp, including fractional seconds, to select an exact marker.
+
+Set **Preceding seconds** to include earlier activity, up to 86,400 seconds. Select **Preview export** and check the actual UTC interval, sample completeness, losses and missing context. Available history limits the interval. The export can include an earlier decision, settings revision or linked write with its original time and sequence. These rows carry `context: true` and are excluded from interval counts. The initial readings reflect the latest available values at the start. Missing context means the recording cannot establish part of the initial state.
+
+- **Support** is preselected. Both Support and Personal keep numbered plan references. The recorder omits personal plan names at collection.
+- Both variants preserve event markers and omit comments by default. **Include note text once** applies to the next ZIP or report. Review the text for identifiers and credentials. Exact times, prices and consumption patterns can reveal household activity even without comments.
+- Choose **Download ZIP** or **Copy report**. Copy uses the same filtered Markdown as the ZIP. A browser without clipboard access displays the report so you can select the text. An active Home Assistant administrator account is required for every request. There is no automatic upload or public download link.
+
+Version 1 ZIPs include the following files.
+
+| Member | How to use it |
+| --- | --- |
+| `metadata.json` | Check the capture environment, version, UTC interval, profile, units, signs and coverage. The High Detail history prefix and sampling duration are listed separately. |
+| `configuration.json` | Start with the effective readings and technical settings. Follow later revision IDs in the events. |
+| `measurements.csv` | Plot a reading alongside its unit and state. A blank numeric value can mean unavailable or inactive. A recorded zero is a value. |
+| `decisions.jsonl` | Inspect the recorded demand, SOC protection, calculation and settings revision. |
+| `commands.jsonl` | Match transitions by command ID, then follow the decision ID. A matching readback confirms an observed setting only. |
+| `events.jsonl` | Read safety, marker, settings, incident, input and gap events in sequence. Follow the incident ID through trigger, repeat and recovery. |
+| `diagnostics.json` | Check the last available technical status, capabilities, interval counters and watchdog evidence. |
+| `report.md` | Review the environment, settings, losses, first 50 findings and first 200 relevant events before sharing. |
+
+The exporter reads version 1 and older unversioned recordings. Older recordings may lack capture environment details. For unsupported formats, **Download Personal original** saves the entire private recording without filtering, including any notes. Keep this archive private. It contains the original catalog record in `summary.json` and the stored blocks in `evidence.bin`. Each block starts with two unsigned 64-bit big-endian integers giving the final sequence and byte length, followed by its unchanged bytes. Use a compatible release to interpret it.
+
+Only one export runs at a time. ZIP creation needs temporary free space on the Home Assistant host. If space is low, retry with a shorter interval. Export leaves the recording unchanged. Normal retention still applies, so protect important captures before exporting. The standard Home Assistant diagnostics download remains separate.

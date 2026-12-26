@@ -79,6 +79,11 @@ def counter(value):
     return type(value) is int and value >= 0
 
 
+def supported(session):
+    version = session.get("recording_format", 0)
+    return type(version) is int and version in (0, 1)
+
+
 def valid_checkpoint(session):
     """Check catalog metadata before scheduling expiry or resuming a timed session."""
     try:
@@ -324,7 +329,11 @@ class RecordingStore:
                 item = json.loads(value)
                 if not isinstance(item, dict):
                     raise ValueError
-                self._recover(db, session_id, item)
+                # A downgrade must never reinterpret or rewrite unknown evidence.
+                if supported(item):
+                    self._recover(db, session_id, item)
+                elif item.get("reason") is None:
+                    item["reason"] = "interrupted"
                 sessions.append(item)
             self._catalog(sessions, settings["retention_days"])
             return settings, next((item for item in sessions if item["reason"] is None), None)
@@ -377,6 +386,39 @@ class RecordingStore:
                 db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?)", (session_id, json.dumps(summary)))
         return summary
 
+    def reference(self, session, ref, before):
+        """Resolve a single prior decision or revision without a long read transaction."""
+        self._check_path()
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='context_blocks'").fetchone():
+                if block := context_block(db, session["session_id"], ref, before, session["total_rows"]):
+                    first, payload = block
+                    return next(row for row in decode(payload) if row["sequence"] == first)
+        return None
+
+    def original_summary(self, session):
+        self._check_path()
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute(
+                "SELECT CAST(summary AS BLOB) FROM sessions WHERE id=?", (session["session_id"],),
+            ).fetchone()[0]
+
+    def payloads(self, session):
+        """Read a completed recording in short transactions, releasing writers between blocks."""
+        self._check_path()
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+            offset = 0
+            while offset < session["total_rows"]:
+                blocks = db.execute(
+                    "SELECT last_row, payload FROM evidence WHERE id=? AND last_row>=? AND last_row<? "
+                    "ORDER BY last_row LIMIT 4", (session["session_id"], offset, session["total_rows"]),
+                ).fetchall()
+                if not blocks:
+                    raise ValueError
+                for last, payload in blocks:
+                    offset = last + 1
+                    yield last, payload
+
     def page(self, session_id: str, offset: int, limit: int) -> dict:
         self._check_path()
         rows = []
@@ -427,16 +469,19 @@ def index_context(db, session_id, block):
         ))
 
 
+def context_block(db, session_id, reference, before, total, first_context=False):
+    return db.execute(
+        "SELECT first_row, payload FROM context_blocks JOIN evidence USING (id, last_row) "
+        "WHERE id=? AND reference=? AND first_row<? AND last_row<? ORDER BY first_row "
+        + ("ASC" if first_context else "DESC") + " LIMIT 1",
+        (session_id, reference, before, total),
+    ).fetchone()
+
+
 def page_context(db, session_id, offset, rows, total):
     """Resolve prior and command-linked decisions within the intact recording."""
     def lookup(reference, before=total, *, first_context=False):
-        block = db.execute(
-            "SELECT first_row, payload FROM context_blocks JOIN evidence USING (id, last_row) "
-            "WHERE id=? AND reference=? AND first_row<? AND last_row<? ORDER BY first_row "
-            + ("ASC" if first_context else "DESC") + " LIMIT 1",
-            (session_id, reference, before, total),
-        ).fetchone()
-        if block:
+        if block := context_block(db, session_id, reference, before, total, first_context):
             first, payload = block
             block_rows = decode(payload)
             if first_context:

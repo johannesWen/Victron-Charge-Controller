@@ -17,6 +17,16 @@ _PAGE = vol.Schema({
 })
 
 
+def admin_recorder(request):
+    user = request[KEY_HASS_USER]
+    if not user.is_active or not user.is_admin:
+        raise web.HTTPForbidden
+    coordinator = _get_coordinator(request.app[KEY_HASS])
+    if not (recorder := getattr(coordinator, "recorder", None)):
+        raise web.HTTPNotFound
+    return recorder
+
+
 class MarkerView(HomeAssistantView):
     """Check active administrator access on every read and write."""
 
@@ -24,17 +34,8 @@ class MarkerView(HomeAssistantView):
     name = f"api:{DOMAIN}:markers"
     max_body_size = 8192
 
-    def _recorder(self, request):
-        user = request[KEY_HASS_USER]
-        if not user.is_active or not user.is_admin:
-            raise web.HTTPForbidden
-        coordinator = _get_coordinator(request.app[KEY_HASS])
-        if not (recorder := getattr(coordinator, "recorder", None)):
-            raise web.HTTPNotFound
-        return recorder
-
     async def post(self, request):
-        recorder = self._recorder(request)
+        recorder = admin_recorder(request)
         try:
             fields = _NOTE(await request.json())
         except (ValueError, vol.Invalid):
@@ -45,7 +46,7 @@ class MarkerView(HomeAssistantView):
             return self.json({"code": err.code}, status_code=400)
 
     async def get(self, request):
-        recorder = self._recorder(request)
+        recorder = admin_recorder(request)
         try:
             page = await recorder.execute("details", _PAGE(dict(request.query)), card=True)
         except vol.Invalid:
