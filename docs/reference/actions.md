@@ -42,3 +42,41 @@ Administrators can use **Developer Tools → Actions** to inspect and operate th
 | `victron_charge_control.set_gx_mode` | Pass a [control mode](entities.md) in `mode`. Selecting Off stops active refreshes. Selecting Auto normally rebuilds the plan. |
 | `victron_charge_control.release_gx_stop` | After [resolving the stop](../troubleshooting.md#controller-switched-to-off-or-stopped-updating), pass the current `stop_id` from status. Control stays Off. |
 | `victron_charge_control.resume_gx_mode` | For a [one-time migration resume](../getting-started/migration.md#check-what-was-restored), pass `resume_mode` from status as `mode`. Force modes also require `confirm_force: true` and can start immediately. |
+
+## Diagnostic recording
+
+Open **Diagnostics** in the [dashboard card](../dashboard-card.md) to choose shared defaults, start or stop recording, and inspect saved readings. Recording starts idle on installation and upgrade. No browser needs to stay open. Switching control to Off or losing contact with the GX leaves the timer running.
+
+Active administrators and Home Assistant automations can use these actions. User-initiated actions require an active administrator account. Only active administrators can change defaults or browse the catalog and readings.
+
+| Action | Inputs and result |
+| --- | --- |
+| `victron_charge_control.start_recording` | Optional `duration_minutes` (whole minutes from 15 to 1,440) and `profile`. Returns the session ID and UTC deadline. Overrides apply only to this session. A second start fails and leaves the first recording unchanged. |
+| `victron_charge_control.stop_recording` | No inputs. Stop and save early. Returns the session summary, including any loss or error. Fails if idle. |
+| `victron_charge_control.recording_status` | No inputs. Returns the active or most recent session and storage status. |
+
+The initial duration is 60 minutes. Choose `high_detail` (every second, the initial default), `standard` (every 5 seconds) or `long_term` (every 30 seconds). All profiles include the starting state and observed input changes between samples.
+
+For example, use this step in an automation sequence to record six hours. The response is available as `capture` in later steps.
+
+```yaml
+- action: victron_charge_control.start_recording
+  data:
+    duration_minutes: 360
+    profile: standard
+  response_variable: capture
+```
+
+All three actions return operational fields only when a response is requested.
+
+- `active`, `session_id`, `started_at`, `deadline`, `profile`, `duration_minutes`, `elapsed_seconds` and `remaining_seconds` describe timing. Check `active` before using the deadline. The final `reason` is `completed`, `stopped`, `interrupted` or `error`.
+- Compare `samples` with `expected_samples`. A sample is due at each full interval after the starting state. Unavailable inputs still count as recorded samples. A missing row increments `dropped_samples`. Missing changes count separately in `dropped_events`. A true `unknown_loss` means additional losses cannot be counted reliably.
+- `size_bytes` measures compressed session data. `storage_bytes` includes the database and indexes. `recording_count` counts saved sessions. Check `last_error` for recording failures independently of GX control status.
+
+### Storage and interruptions
+
+The integration stores settings and recordings privately under `.victron_charge_control/` in the Home Assistant configuration directory. It writes compressed batches independently of Home Assistant Recorder. Each entry has a 500 MB database limit and a 20-recording limit. The writer checks for at least 128 MB of free disk space before each batch. High report rates can exhaust space before the deadline, even with a slower sample profile.
+
+At capacity, a new recording is refused. If writing fails during capture, recording stops and the last committed data remains available. A slow writer can cause gaps. Reloading the integration or restarting Home Assistant interrupts the session. A new recording must be started manually. No recordings are automatically deleted.
+
+If the host is low on space, free disk space before trying again. To archive a full catalog, stop Home Assistant, back up the entire private directory, verify the backup and move that directory to secure storage outside the configuration directory. Restart Home Assistant with a fresh catalog. This also resets the shared recording defaults. Keep the backup private because power profiles and exact times can reveal household activity.

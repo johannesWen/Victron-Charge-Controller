@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+from hashlib import sha256
 import math
 from pathlib import Path
+import sqlite3
 from typing import TYPE_CHECKING
 from uuid import uuid4
 from zoneinfo import ZoneInfo
+import zlib
 
 import voluptuous as vol
 
@@ -19,7 +22,8 @@ from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
-from .recording_store import RecordingStore
+from .measurements import Measurements
+from .recording_store import MAX_RECORDINGS, RecordingStore
 
 if TYPE_CHECKING:
     from .coordinator import VictronChargeControlCoordinator
@@ -41,10 +45,11 @@ class Recorder:
         self.hass = coordinator.hass
         entry = coordinator.config_entry
         self.store = RecordingStore(Path(self.hass.config.path(
-            f".{DOMAIN}", f"{entry.entry_id}.sqlite"
+            f".{DOMAIN}", f"{sha256(entry.entry_id.encode()).hexdigest()[:16]}.sqlite"
         )))
         self.lock = asyncio.Lock()
         self.loaded = False
+        self.closed = False
         self.settings = {"duration_minutes": 60, "profile": "high_detail"}
         self.recordings: list[dict] = []
         self.current: dict | None = None
@@ -61,9 +66,7 @@ class Recorder:
         """Save the current recording on unload."""
         for service in ACTIONS:
             self.hass.services.async_remove(DOMAIN, service)
-        async with self.lock:
-            if self.current:
-                await self._finish("interrupted")
+        await self._shutdown()
 
     async def _service(self, call: ServiceCall) -> dict:
         # HA also considers the owner an admin while the account is inactive.
@@ -73,25 +76,48 @@ class Recorder:
                 raise Unauthorized(context=call.context)
         return await self.execute(ACTIONS[call.service], dict(call.data))
 
+    async def _io(self, operation, *args):
+        try:
+            return await self.hass.async_add_executor_job(operation, *args)
+        except OverflowError:
+            self.error = "Insufficient recording space"
+        except (OSError, sqlite3.Error, zlib.error, KeyError, ValueError, TypeError):
+            self.error = "Recording storage unavailable"
+        raise ServiceValidationError(self.error)
+
     async def execute(self, operation: str, options: dict, *, card: bool = False) -> dict:
+        if operation == "status" and self.loaded and not options:
+            # Progress and losses must remain visible even if an executor write stalls.
+            return self._status(card)
         async with self.lock:
+            if self.closed:
+                raise ServiceValidationError("Controller is shutting down")
             if not self.loaded:
-                stored, self.recordings = await self.hass.async_add_executor_job(self.store.load)
-                self.settings.update(stored)
-                self.loaded = True
+                try:
+                    stored, self.recordings = await self._io(self.store.load)
+                except ServiceValidationError:
+                    if operation != "status":
+                        raise
+                else:
+                    self.settings.update(stored)
+                    self.error = None
+                    self.loaded = True
             if operation == "details":
                 if not any(item["session_id"] == options["session_id"] for item in self.recordings):
                     raise ServiceValidationError("Recording not found")
-                return await self.hass.async_add_executor_job(
+                return await self._io(
                     self.store.page, options["session_id"], options["offset"], options["limit"]
                 )
             if operation == "start" and self.current:
                 raise ServiceValidationError("A recording is already running")
+            if operation == "start" and len(self.recordings) >= MAX_RECORDINGS:
+                self.error = "Recording limit reached"
+                raise ServiceValidationError(self.error)
             if card and options:
                 if operation not in {"configure", "start"}:
                     raise ServiceValidationError("Settings require configure or start")
                 settings = self.settings | options
-                await self.hass.async_add_executor_job(self.store.configure, settings)
+                await self._io(self.store.configure, settings)
                 self.settings = settings
             if operation == "start":
                 await self._start(self.settings | options)
@@ -99,17 +125,15 @@ class Recorder:
                 if not self.current:
                     raise ServiceValidationError("No active recording")
                 await self._finish("stopped")
-            if card:
-                return {"settings": self.settings, "status": self._status(), "recordings": self.recordings}
-            return self._status()
+            return self._status(card)
 
     def _elapsed(self) -> float:
         return self.hass.loop.time() - self.start_time
 
-    def _status(self) -> dict:
+    def _status(self, card: bool) -> dict:
         session = self.current or (self.recordings[0] if self.recordings else {})
         elapsed = self._elapsed() if self.current else session.get("duration_seconds", 0)
-        return {
+        status = {
             **self.settings,
             "session_id": None, "started_at": None, "deadline": None,
             "samples": 0, "expected_samples": 0, "dropped_samples": 0,
@@ -119,21 +143,30 @@ class Recorder:
             "elapsed_seconds": elapsed,
             "remaining_seconds": max(0, math.ceil(self.duration - elapsed)) if self.current else 0,
             "recording_count": len(self.recordings),
-            "storage_bytes": sum(item["size_bytes"] for item in self.recordings)
-                             + (self.current["size_bytes"] if self.current else 0),
+            "storage_bytes": self.store.size,
             "last_error": self.error,
         }
+        if card:
+            return {"settings": self.settings, "status": status, "recordings": self.recordings}
+        return status
 
     async def _start(self, settings: dict) -> None:
-        from .measurements import Measurements
-
         now = dt_util.utcnow()
         self.start_time = self.hass.loop.time()
         self.duration = settings["duration_minutes"] * 60
         self.interval = INTERVALS[settings["profile"]]
         self.zone = ZoneInfo(self.hass.config.time_zone)
-        self.source = Measurements(self.coordinator, self._change)
-        baseline = self.source.snapshot()
+        self.error = None
+        self.source = None
+        try:
+            self.source = Measurements(self.coordinator, self._change)
+            baseline = self.source.snapshot()
+            self.source.start()
+        except Exception:
+            if self.source:
+                self.source.stop()
+            self.error = "Could not start recording"
+            raise ServiceValidationError(self.error) from None
         self.current = {
             **settings, "session_id": uuid4().hex,
             "started_at": now.isoformat(timespec="microseconds"),
@@ -146,12 +179,14 @@ class Recorder:
         self.gap: dict | None = None
         self.writing = False
         self._row("baseline", baseline, 0, now)
-        self.source.start()
+        self.checkpoint = None
         self.unsubscribe = self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self._shutdown)
         self.timer = self.hass.loop.call_at(self.start_time + 1, self._tick)
-        await self._write()
+        if not await self._write():
+            raise ServiceValidationError(self.error)
 
-    async def _shutdown(self, _event) -> None:
+    async def _shutdown(self, _event=None) -> None:
+        self.closed = True
         async with self.lock:
             if self.current:
                 await self._finish("interrupted")
@@ -160,7 +195,7 @@ class Recorder:
         self.pending.append({
             "sequence": self.current["total_rows"], "kind": kind, "data": data,
             "timestamp": now.isoformat(timespec="microseconds"),
-            "elapsed_seconds": elapsed, "local_offset": now.astimezone(self.zone).isoformat()[-6:],
+            "elapsed_seconds": round(elapsed, 6), "local_offset": now.astimezone(self.zone).isoformat()[-6:],
         })
         self.current["total_rows"] += 1
 
@@ -183,7 +218,7 @@ class Recorder:
     def _change(self, data: dict | None) -> None:
         """Never wait for the writer or create a task per input report."""
         elapsed = self._elapsed()
-        if elapsed >= self.duration:
+        if not self.current or self.current["reason"] or elapsed >= self.duration:
             return
         if data is None or len(self.pending) >= MAX_PENDING:
             self._loss("dropped_events", 1, elapsed, elapsed)
@@ -238,25 +273,47 @@ class Recorder:
                 await self._write()
                 self.writing = False
 
-    async def _write(self) -> None:
+    async def _write(self) -> bool:
         elapsed = min(self.duration, self._elapsed())
         self._flush_gap(elapsed)
         self.current["duration_seconds"] = elapsed
         rows, self.pending = self.pending, []
-        saved = await self.hass.async_add_executor_job(self.store.append, self.current.copy(), rows)
-        self.current["size_bytes"] = saved["size_bytes"]
+        try:
+            self.checkpoint = await self._io(self.store.append, self.current.copy(), rows)
+        except ServiceValidationError:
+            if not self.current["reason"]:
+                self._detach()
+            if self.checkpoint:
+                partial = self.checkpoint
+                partial.update(
+                    reason="error", unknown_loss=True,
+                    expected_samples=self.current["expected_samples"],
+                    dropped_samples=self.current["expected_samples"] - partial["samples"],
+                    dropped_events=self.current["dropped_events"] + sum(
+                        row["kind"] == "change" for row in rows + self.pending
+                    ),
+                )
+                self.recordings.insert(0, partial)
+            self.pending.clear()
+            self.current = None
+            return False
+        self.current["size_bytes"] = self.checkpoint["size_bytes"]
+        return True
 
     async def _complete(self, session: dict) -> None:
         async with self.lock:
             if self.current is session:
                 await self._finish("completed")
 
-    async def _finish(self, reason: str) -> None:
+    def _detach(self) -> None:
         self.timer.cancel()
         self.unsubscribe()
         self.source.stop()
+
+    async def _finish(self, reason: str) -> None:
+        self._detach()
         self._sample(min(self.duration, self._elapsed()))
-        self.current["reason"] = reason
-        await self._write()
-        self.recordings.insert(0, self.current)
-        self.current = None
+        self.current["reason"] = "completed" if self._elapsed() >= self.duration else reason
+        if await self._write():
+            self.recordings.insert(0, self.current)
+            self.current = None

@@ -3,11 +3,14 @@
 import asyncio
 from datetime import datetime, timedelta
 import json
-from unittest.mock import MagicMock
+import shutil
+from threading import Event
+from unittest.mock import MagicMock, patch
 
 import pytest
 import voluptuous as vol
 from homeassistant.components.websocket_api import ActiveConnection
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Context
 from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from homeassistant.helpers.service import async_get_all_descriptions
@@ -16,7 +19,7 @@ from homeassistant.helpers.translation import async_get_translations
 from custom_components.victron_charge_control.const import DOMAIN
 
 from .test_gx_actions import bound_entry
-from .test_gx_flow import controller_hass as controller_hass, gx as gx
+from .test_gx_flow import controller_hass as controller_hass, gx as gx, gx_entry
 
 
 async def action(hass, service, *, context=None, **data):
@@ -192,3 +195,122 @@ async def test_ha_action_descriptions_and_field_validation(controller_hass, gx):
         assert not (await websocket(hass, "recording_details", session_id="0" * 32))["success"]
         assert not (await websocket(hass, "recording_details", session_id="0" * 32, limit=101))["success"]
         assert not (await action(hass, "recording_status"))["active"]
+
+
+async def test_space_checks_and_failed_writes_preserve_prior_rows(controller_hass, gx, tmp_path):
+
+    hass = controller_hass
+    async with bound_entry(hass, gx) as entry:
+        await action(hass, "recording_status")
+        private = tmp_path / f".{DOMAIN}"
+        assert not private.exists()
+        full = shutil.disk_usage(tmp_path)._replace(free=0)
+        with patch("shutil.disk_usage", return_value=full):
+            with pytest.raises(ServiceValidationError, match="Insufficient"):
+                await action(hass, "start_recording")
+            idle = await action(hass, "recording_status")
+            assert not idle["active"] and idle["last_error"] == "Insufficient recording space"
+            assert not list(private.glob("*"))
+        started = await action(hass, "start_recording")
+        assert not started["last_error"]
+        assert private.stat().st_mode & 0o077 == 0
+        with patch("shutil.disk_usage", side_effect=OSError("private-error")):
+            saved = await action(hass, "stop_recording")
+            assert not saved["active"] and saved["reason"] == "error"
+            assert saved["unknown_loss"] and saved["last_error"] == "Recording storage unavailable"
+            assert "private-error" not in str(saved)
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        [partial] = (await websocket(hass))["result"]["recordings"]
+        assert partial["unknown_loss"] and partial["reason"] == "interrupted"
+        details = await websocket(hass, "recording_details", session_id=started["session_id"])
+        assert details["result"]["rows"][0]["kind"] == "baseline"
+
+
+async def test_backpressure_sheds_events_and_status_stays_responsive(controller_hass, gx):
+    """Hold only diagnostic storage while repeated source reports arrive."""
+    hass = controller_hass
+    source = "sensor.local_meter"
+    hass.states.async_set(source, "100", {"unit_of_measurement": "W"})
+    hass.states.async_set("sensor.epex_spot", "5", {"unit_of_measurement": "ct/kWh"})
+    await hass.config_entries.async_add(gx_entry(
+        gx, binding={"settings": "0", "hub4": "0"}, epex_spot_entity="sensor.epex_spot",
+        grid_power_entity=source,
+    ))
+    await action(hass, "start_recording")
+    disk_usage = shutil.disk_usage
+    stalled, resume = Event(), Event()
+
+    def slow_disk(path):
+        if str(path).endswith(f".{DOMAIN}"):
+            stalled.set()
+            resume.wait(5)
+        return disk_usage(path)
+
+    with patch("shutil.disk_usage", slow_disk):
+        try:
+            for _ in range(80):
+                hass.states.async_set(source, "100", {"unit_of_measurement": "W"})
+            assert await asyncio.to_thread(stalled.wait, 2)
+            for _ in range(300):
+                hass.states.async_set(source, "100", {"unit_of_measurement": "W"})
+            await asyncio.sleep(.02)
+            active = await asyncio.wait_for(action(hass, "recording_status"), .5)
+            assert active["active"] and active["dropped_events"] > 0
+        finally:
+            resume.set()
+    saved = await action(hass, "stop_recording")
+    assert saved["dropped_events"] >= active["dropped_events"]
+    assert not saved["unknown_loss"]
+    offset = 0
+    rows = []
+    while offset is not None:
+        page = (await websocket(
+            hass, "recording_details", session_id=saved["session_id"], offset=offset
+        ))["result"]
+        rows.extend(page["rows"])
+        offset = page["next_offset"]
+    gaps = [row["data"] for row in rows if row["kind"] == "gap"]
+    assert sum(gap["dropped_events"] for gap in gaps) == saved["dropped_events"]
+    assert all(gap["from_seconds"] <= gap["to_seconds"] for gap in gaps)
+
+
+async def test_catalog_limit_never_overwrites_earlier_evidence(controller_hass, gx):
+    hass = controller_hass
+    async with bound_entry(hass, gx) as entry:
+        sessions = []
+        for _ in range(20):
+            sessions.append((await action(hass, "start_recording"))["session_id"])
+            await action(hass, "stop_recording")
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        with pytest.raises(ServiceValidationError, match="Recording limit reached"):
+            await action(hass, "start_recording")
+        result = (await websocket(hass))["result"]
+        assert [row["session_id"] for row in result["recordings"]] == sessions[::-1]
+        assert result["status"]["last_error"] == "Recording limit reached"
+
+
+async def test_untrusted_recording_directory_refuses_reads_and_writes(controller_hass, gx, tmp_path):
+    hass = controller_hass
+    async with bound_entry(hass, gx) as entry:
+        await action(hass, "start_recording")
+        await action(hass, "stop_recording")
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        private = tmp_path / f".{DOMAIN}"
+        private.chmod(0o755)
+        status = await action(hass, "recording_status")
+        assert not status["active"] and status["last_error"] == "Recording storage unavailable"
+        with pytest.raises(ServiceValidationError, match="Recording storage unavailable"):
+            await action(hass, "start_recording")
+        private.chmod(0o700)
+        assert not (await action(hass, "recording_status"))["last_error"]
+
+
+async def test_shutdown_marks_interruption_and_prevents_new_starts(controller_hass, gx):
+    hass = controller_hass
+    async with bound_entry(hass, gx):
+        await action(hass, "start_recording")
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+        await hass.async_block_till_done()
+        interrupted = (await websocket(hass))["result"]["status"]
+        assert not interrupted["active"] and interrupted["reason"] == "interrupted"
+        assert not (await websocket(hass, action="start"))["success"]
