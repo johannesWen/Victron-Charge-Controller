@@ -107,6 +107,12 @@ class IncidentRules:
                     yield "required_sensor", "recovered"
 
 
+def incident_limit_seconds(session):
+    """Allow one hour of automatic sampling or a 30-minute manual extension."""
+    live = 3600 if session.get("automatic") else session["duration_minutes"] * 60 + 1800
+    return session.get("history_seconds", 0) + live
+
+
 def remember_incident(session, data, now):
     events = session.get("incidents", [])
     if len(events) < TIMELINE_LIMIT:
@@ -121,6 +127,18 @@ class Cooldowns:
     def __init__(self):
         self.by_fault = {}
 
+    def rejected(self, session_id):
+        """Keep the original expiry without routing events to an unsaved session."""
+        for fault, (expiry, target, _) in self.by_fault.items():
+            if target == session_id:
+                self.by_fault[fault] = (expiry, None, None)
+
+    def duration(self, fault, at, minutes):
+        # Persist only the remaining cooldown when a repeat can finally be saved.
+        if (group := self.by_fault.get(fault)) and group[1] is None and at < group[0]:
+            return group[0] - at
+        return minutes * 60
+
     def add(self, session, event, at):
         self.by_fault[event["fault"]] = (at + event["cooldown_seconds"], session["session_id"], event)
 
@@ -132,6 +150,6 @@ class Cooldowns:
                     self.add(session, event, at - age)
 
     def group(self, fault, at):
-        if (group := self.by_fault.get(fault)) and at < group[0]:
+        if (group := self.by_fault.get(fault)) and group[1] is not None and at < group[0]:
             return group[1:]
         return None

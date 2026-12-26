@@ -164,15 +164,23 @@ async def test_filter_range_with_linked_start_context_and_explicit_notes(control
     assert rows == await recording_rows(hass, session["session_id"])
 
 
-async def test_legacy_and_unsupported_personal_original(controller_hass, gx, marker_api, tmp_path):
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_legacy_and_unsupported_personal_original(controller_hass, gx, marker_api, tmp_path, notifications):
     """Simulate a store retained across upgrades, then a downgrade to this release."""
     import sqlite3
     import zlib
+
+    from .test_incidents import configure
 
     hass = controller_hass
     entry = await setup(hass, gx)
     await action(hass, "start_recording")
     await action(hass, "mark_event", comment="personal note")
+    await configure(hass, automatic_enabled=True, before_minutes=0, after_minutes=0)
+    for conflict in (True, False):
+        await gx.control(dess=conflict)
+        await wait_for_status(hass, lambda s: bool(s["conflicts"]) == conflict)
+        await hass.async_block_till_done()
     session = await action(hass, "stop_recording")
     options = {"session_id": session["session_id"]}
     async with marker_api.post(EXPORT, json={**options, "action": "original"}) as reply:
@@ -214,6 +222,11 @@ async def test_legacy_and_unsupported_personal_original(controller_hass, gx, mar
     assert not (await websocket(hass, "recording_details", **options))["success"]
     original = await download(marker_api, session, action="original")
     assert original["summary.json"] == summary and block in original["evidence.bin"]
+    await gx.control(dess=True)
+    await wait_for_status(hass, lambda s: s["conflicts"])
+    await hass.async_block_till_done()
+    assert await download(marker_api, session, action="original") == original
+    assert (await action(hass, "recording_status"))["recording_count"] == 2
 
 
 async def test_invalid_ranges_and_storage_failure_leave_original_intact(controller_hass, gx, marker_api, monkeypatch):
@@ -385,6 +398,9 @@ async def test_manual_capture_keeps_active_ring_context_and_only_in_window_watch
     assert meta["severity"]["critical"] > 0
     assert json.loads(full["diagnostics.json"])["last_watchdog"]["data"]["latched"]
     events = [json.loads(row) for row in full["events.jsonl"].splitlines()]
+    settings = [row["data"] for row in events if row["context"] and row["kind"] == "settings"]
+    assert settings[-1]["values"]["control_mode"] == "force_charge"
+    assert all("changes" not in revision for revision in settings)
     marker = next(r for r in events if r["kind"] == "marker")
     portion = await download(marker_api, session, start=marker["timestamp"])
     assert json.loads(portion["diagnostics.json"])["last_watchdog"] is None
@@ -439,3 +455,37 @@ async def test_export_grouped_automatic_incident_and_sampling_intervals(
     assert incidents[0]["incident_id"] == incidents[1]["incident_id"] == session["incidents"][0]["incident_id"]
     assert any(r["data"].get("reason") == "cooldown" for r in events)
     assert b"required_sensor" in files["report.md"] and b"recovered" in files["report.md"]
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_restart_gap_matches_live_profile_after_ring_history(controller_hass, gx, marker_api, monkeypatch):
+    from datetime import datetime, timedelta
+    from unittest.mock import patch
+
+    from .test_incidents import configure
+
+    hass = controller_hass
+    entry = await setup(hass, gx)
+    await configure(hass, ring_enabled=True, automatic_enabled=True, after_minutes=0)
+    clock = hass.loop.time
+    monkeypatch.setattr(hass.loop, "time", lambda: clock() + 4)
+    started = await action(hass, "start_recording", profile="standard")
+    await gx.control(dess=True)
+    await wait_for_status(hass, lambda s: s["conflicts"])
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    live = datetime.fromisoformat(started["started_at"])
+    with patch("homeassistant.util.dt.utcnow", return_value=live + timedelta(seconds=11)):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        session = await action(hass, "stop_recording")
+    assert 4 <= session["history_seconds"] < 5
+    for low, high, expected in ((5, 5, 1), (10, 10, 1), (5, 10, 2), (5.000001, 9.999999, 0)):
+        bounds = {"start": (live + timedelta(seconds=low)).isoformat(),
+                  "end": (live + timedelta(seconds=high)).isoformat()}
+        info = await preview(marker_api, session, **bounds)
+        assert info["coverage"]["dropped_samples"] == expected
+        files = await download(marker_api, session, **bounds)
+        assert json.loads(files["metadata.json"])["coverage"] == info["coverage"]
+        events = [json.loads(row) for row in files["events.jsonl"].splitlines()]
+        [gap] = [row["data"] for row in events if row["kind"] == "gap"]
+        assert gap["reason"] == "restart" and gap["dropped_samples"] == expected

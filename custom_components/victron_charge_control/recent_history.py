@@ -1,6 +1,6 @@
 """Volatile diagnostic evidence. Only an explicit save reaches recording storage."""
 
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left
 from collections import deque
 from datetime import timedelta
 import math
@@ -106,7 +106,7 @@ class Ring:
                 advance(self.readings, self.context, item)
                 self.retained_bytes += self._baseline_size() - before
 
-    def snapshot(self, end, now, minutes, *, prefix=False, include_trigger=False):
+    def snapshot(self, end, now, minutes, *, prefix=False):
         self.trim(end)
         start = max(self.start, end - minutes * 60)
         duration = end - start
@@ -122,9 +122,7 @@ class Ring:
         rows = tuple(self.rows)
         if prefix:
             # The live capture already owns everything from its start onward.
-            # For automatic starts the triggering frame itself belongs here.
-            boundary = bisect_right if include_trigger else bisect_left
-            rows = rows[:boundary(rows, end, key=lambda row: row.at)]
+            rows = rows[:bisect_left(rows, end, key=lambda row: row.at)]
         return summary, _rows(
             summary, start, instant, self.zone, self.readings.copy(), self.context.copy(), rows
         )

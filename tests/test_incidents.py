@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, timedelta
+import json
 import shutil
 import sqlite3
 from threading import Event
@@ -13,6 +14,7 @@ from .test_gx_actions import OPTIMIZED, bound_entry, notifications as notificati
 from .test_gx_flow import controller_hass as controller_hass, gx as gx
 from .test_gx_replay import start, switch, writes as writes
 from .test_gx_stop_rehearsal import wait_for_status
+from .test_recent_history import marker_api as marker_api
 from .test_recording import action, recording_rows, websocket
 from .test_recording_entities import ACTIVE, COUNT, REMAINING, enable_entities
 
@@ -197,12 +199,18 @@ async def test_restart_marks_automatic_gap_and_only_resumes_manual_deadline(cont
         await wait_for_status(hass, lambda s: s["latched"] and s["mode"] == "off" and s["reason"] == stopped["reason"])
 
 
-async def test_second_failed_verification_groups_with_watchdog(controller_hass, gx, notifications, writes):
+@pytest.mark.parametrize("history", [False, True])
+async def test_second_failed_verification_groups_with_watchdog(
+    controller_hass, gx, notifications, writes, marker_api, history,
+):
+    from .test_recording_export import download
+
     hass = controller_hass
     async with bound_entry(hass, gx):
         await set_mode(hass, "manual")
         await wait_for_status(hass, lambda s: s["observed"]["ram"] == 0)
-        await configure(hass, automatic_enabled=True, before_minutes=0, after_minutes=0)
+        await configure(hass, automatic_enabled=True, ring_enabled=history, before_minutes=5 if history else 0,
+                        after_minutes=0)
         await gx.control(write_mode="reject")
         await set_mode(hass, "force_charge")
         await wait_for_status(hass, lambda s: s["commands"]["ram"]["state"] == "mismatch")
@@ -214,6 +222,15 @@ async def test_second_failed_verification_groups_with_watchdog(controller_hass, 
         assert [w for _, w in writes].count(3000) == 2
         session = await saved(hass)
         assert {e["fault"] for e in session["incidents"]} == {"verification", "watchdog"}
+        files = await download(marker_api, session)
+        diagnostics = json.loads(files["diagnostics.json"])
+        assert diagnostics["status"]["latched"] and diagnostics["last_watchdog"]
+        commands = [json.loads(row) for row in files["commands.jsonl"].splitlines()]
+        [timeout] = [row for row in commands if row["data"]["transition"] == "timeout"]
+        verification, watchdog = session["incidents"]
+        assert timeout["timestamp"] == verification["timestamp"] < watchdog["timestamp"]
+        assert diagnostics["last_watchdog"]["timestamp"] == watchdog["timestamp"]
+        assert not timeout["context"] and not diagnostics["last_watchdog"]["context"]
         assert len([n for n in notifications.values() if "Diagnostics" in n["message"]]) == 1
 
 
@@ -485,3 +502,40 @@ async def test_live_gap_moves_with_its_sample_when_history_is_prepended(controll
         assert history["dropped_samples"] == 3 and live["dropped_samples"] == 2
         assert live["from_seconds"] == pytest.approx(9, abs=.5)
         assert live["to_seconds"] == pytest.approx(14, abs=.5)
+
+
+async def test_rejected_capture_retries_during_original_cooldown(controller_hass, gx, notifications, monkeypatch):
+    hass = controller_hass
+    async with bound_entry(hass, gx):
+        await action(hass, "start_recording")
+        manual = await action(hass, "stop_recording")
+        await websocket(hass, "recording_manage", action="protect", session_id=manual["session_id"])
+        await configure(hass, automatic_enabled=True, before_minutes=0, after_minutes=0,
+                        cooldown_minutes=1, recording_limit=1)
+        clock, jump = hass.loop.time, 0
+        monkeypatch.setattr(hass.loop, "time", lambda: clock() + jump)
+
+        async def sensor_loss(active):
+            await gx.control(lost_soc=active)
+            await wait_for_status(hass, lambda s: ("soc" in s["required_unavailable"]) == active)
+            await hass.async_block_till_done()
+
+        await sensor_loss(True)
+        assert (await action(hass, "recording_status"))["last_error_code"] == "recording_protected_limit"
+        await configure(hass, recording_limit=3)
+        await sensor_loss(False)
+        jump = 30
+        await sensor_loss(True)
+        status = await action(hass, "recording_status")
+        assert status["recording_count"] == 2 and not status["last_error_code"]
+        await sensor_loss(False)
+        await sensor_loss(True)
+        await sensor_loss(False)
+        rows = await recording_rows(hass, status["session_id"])
+        assert [row["data"]["phase"] for row in rows if row["kind"] == "incident"] == [
+            "trigger", "recovered", "repeat", "recovered",
+        ]
+        jump = 61
+        await sensor_loss(True)
+        assert (await action(hass, "recording_status"))["recording_count"] == 3
+        assert len([n for n in notifications.values() if "Diagnostics" in n["message"]]) == 2

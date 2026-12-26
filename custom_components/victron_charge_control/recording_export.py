@@ -22,6 +22,14 @@ def _iso(stamp):
     return stamp.isoformat(timespec="microseconds")
 
 
+def _context(row):
+    """Include effective settings without disclosing a previous change."""
+    item = evidence(row)
+    if item["kind"] == "settings":
+        item["data"].pop("changes", None)
+    return item
+
+
 class Archive:
     """Bound memory to short block reads, effective state and a capped report."""
 
@@ -73,9 +81,9 @@ class Archive:
                 stamp = datetime.fromisoformat(row["timestamp"])
                 if row.get("context") or (not self.full and stamp < self.start):
                     if kind is None:
-                        self.remember(evidence(row))
+                        self.remember(_context(row))
                     elif row.get("context") and self.start == self.origin:
-                        yield evidence(row)
+                        yield _context(row)
                     continue
                 if not self.full and stamp > self.end:
                     continue
@@ -97,12 +105,15 @@ class Archive:
         if high < low:
             return None
         if data["dropped_samples"]:
-            interval = 1 if start < self.session.get("history_seconds", 0) else INTERVALS[self.session["profile"]]
+            history = self.session.get("history_seconds", 0)
+            interval = 1 if start < history else INTERVALS[self.session["profile"]]
             first = start
             if data.get("reason") == "restart":
-                first = (math.floor(start / interval) + 1) * interval
-            skipped = max(0, math.ceil((low - first) / interval))
-            through = min(data["dropped_samples"], math.floor((high - first) / interval) + 1)
+                # Live sampling starts at the end of the prepended ring history.
+                first = history + (math.floor((start - history) / interval) + 1) * interval
+            # Match the microsecond precision of the inclusive UTC range.
+            skipped = max(0, math.ceil(round(low - first, 6) / interval))
+            through = min(data["dropped_samples"], math.floor(round(high - first, 6) / interval) + 1)
             data["dropped_samples"] = max(0, through - skipped)
         if data["dropped_events"] and (low > start or high < end):
             data.update(unknown_loss=True, dropped_events=0)
@@ -122,7 +133,6 @@ class Archive:
         elif kind == "safety":
             self.status = data
         elif kind == "settings":
-            data.pop("changes", None)
             self.before[kind] = row
             self.settings = data
         elif kind == "decision":
@@ -138,10 +148,7 @@ class Archive:
 
     def prior_reference(self, ref):
         if ref and (match := self.store.reference(self.session, ref, self.first)):
-            prior = evidence(match)
-            if prior["kind"] == "settings":
-                prior["data"].pop("changes", None)
-            self.link(prior)
+            self.link(_context(match))
             return True
         return False
 
