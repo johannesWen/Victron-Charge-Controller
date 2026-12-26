@@ -7,7 +7,6 @@ import json
 from zipfile import ZipFile
 
 import pytest
-from homeassistant.setup import async_setup_component
 
 from .test_gx_actions import OPTIMIZED, notifications as notifications, set_mode
 from .test_gx_stop_rehearsal import wait_for_status
@@ -19,17 +18,26 @@ from .test_recent_history import auth_headers, marker_api as marker_api
 EXPORT = "/api/victron_charge_control/export"
 
 
-async def test_every_request_requires_an_active_administrator(controller_hass, marker_api):
+async def test_every_request_requires_an_active_administrator(controller_hass, gx, marker_api):
     hass = controller_hass
-    assert await async_setup_component(hass, "victron_charge_control", {})
+    await setup(hass, gx)
+    await action(hass, "start_recording")
+    await action(hass, "mark_event", comment="private_marker")
+    session = await action(hass, "stop_recording")
+    rows = await recording_rows(hass, session["session_id"])
+    [stamp] = [row["timestamp"] for row in rows if row["kind"] == "marker"]
+    bounds = {"start": stamp, "end": stamp, "include_notes": True}
+    assert b"private_marker" in (await download(marker_api, session, **bounds))["events.jsonl"]
     owner = next(user for user in await hass.auth.async_get_users() if user.is_owner)
     viewer = await hass.auth.async_create_user("Viewer")
     for user in (viewer, owner):
         headers = await auth_headers(hass, user)
         if user.is_owner:
             user.is_active = False
-        for action in ("preview", "report", "download", "original"):
-            request = {"session_id": "0" * 32, "action": action}
+        for operation in ("preview", "report", "download", "original"):
+            request = {"session_id": session["session_id"], "action": operation}
+            if operation != "original":
+                request.update(bounds)
             async with marker_api.post(EXPORT, json=request, headers=headers) as response:
                 assert response.status in (401, 403)
 
@@ -47,6 +55,8 @@ async def download(client, session, **options):
 
 @pytest.mark.parametrize("gx", [{"reports": {**OPTIMIZED, "platform/0/ProductName": "Cerbo GX"}}], indirect=True)
 async def test_support_zip_preserves_evidence_and_excludes_private_data(controller_hass, gx, marker_api):
+    from custom_components.victron_charge_control.diagnostics import async_get_config_entry_diagnostics
+
     hass = controller_hass
     entry = await setup(hass, gx, https_pin="private_pin", import_price_formula="price + 2 # private_comment")
     await hass.services.async_call("victron_charge_control", "set_fixed_plan_name", {
@@ -54,6 +64,8 @@ async def test_support_zip_preserves_evidence_and_excludes_private_data(controll
     }, blocking=True)
     await action(hass, "start_recording")
     await action(hass, "mark_event", comment="private_marker")
+    standard = await async_get_config_entry_diagnostics(hass, entry)
+    assert standard["status"]["measured"]["soc"] == 65
     await set_mode(hass, "force_charge")
     await wait_for_status(hass, lambda s: s["observed"]["ram"] == 3000)
     await asyncio.sleep(1.05)
@@ -63,9 +75,16 @@ async def test_support_zip_preserves_evidence_and_excludes_private_data(controll
         "metadata.json", "configuration.json", "measurements.csv", "commands.jsonl",
         "decisions.jsonl", "events.jsonl", "diagnostics.json", "report.md",
     }
-    for value in (entry.entry_id, "private_", "aabbccddeeff", "127.0.0.1", "hub4/", "stop_id",
-                  gx.password, entry.data["mqtt_pin"]):
-        assert value.encode() not in b"".join(files.values())
+    personal = await download(marker_api, session, variant="personal")
+    assert set(personal) == set(files)
+    assert json.loads(personal["metadata.json"])["variant"] == "personal"
+    assert standard["status"]["stop_id"] is None
+    archives = b"".join([*files.values(), *personal.values()])
+    assert b"stop_id" not in archives
+    for value in (entry.entry_id, "private_", "aabbccddeeff", "127.0.0.1", "hub4/",
+                  gx.password, entry.data["mqtt_pin"], session["session_id"]):
+        assert value not in json.dumps(standard)
+        assert value.encode() not in archives
     meta = json.loads(files["metadata.json"])
     assert meta["format_version"] == 1 and meta["variant"] == "support"
     assert meta["model"] == "Cerbo GX" and meta["firmware"] == "v3.85"
@@ -278,14 +297,64 @@ async def test_confirmation_retains_prior_request_and_revision_through_a_new_dec
     assert json.loads(files["metadata.json"])["counts"] == {"command": 1}
 
 
-async def test_gap_counts_are_clipped_across_repeated_hours(controller_hass, gx, marker_api):
-    from datetime import UTC, datetime, timedelta
+async def test_interrupted_finalization_exports_only_committed_evidence(
+    controller_hass, gx, marker_api, tmp_path, monkeypatch,
+):
+    import shutil
+
+    from dev.gx.tests.test_protocol import traffic
+
+    hass = controller_hass
+    entry = await setup(hass, gx)
+    started = await action(hass, "start_recording", profile="long_term")
+    private = tmp_path / ".victron_charge_control"
+    interrupted = tmp_path / "interrupted"
+    disk_usage = shutil.disk_usage
+
+    def snapshot_during_stop(path):
+        # Capture the on-disk state before the final batch is written. Let HA
+        # finish normally, then restart from the snapshot as after a power cut.
+        if path == private and not interrupted.exists():
+            shutil.copytree(private, interrupted)
+        return disk_usage(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(shutil, "disk_usage", snapshot_during_stop)
+        await action(hass, "stop_recording")
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    private.rename(tmp_path / "completed")
+    interrupted.rename(private)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+
+    recovered = await action(hass, "recording_status")
+    assert recovered["session_id"] == started["session_id"]
+    assert recovered["reason"] == "interrupted" and not recovered["active"]
+    files = await download(marker_api, recovered)
+    assert json.loads(files["metadata.json"])["coverage"]["unknown_loss"]
+    assert json.loads(files["configuration.json"])["baseline"]["soc"]["value"] == 65
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
+
+
+@pytest.mark.parametrize("utc_start,local_start,local_end,later_start", [
+    pytest.param(
+        "2027-10-31T00:29:00Z", "2027-10-31T02:29:00+02:00", "2027-10-31T02:30:00+02:00",
+        "2027-10-31T02:29:00+01:00", id="repeated-hour",
+    ),
+    pytest.param(
+        "2027-12-31T22:59:30Z", "2027-12-31T23:59:30+01:00", "2028-01-01T00:00:30+01:00",
+        "2028-01-01T00:00:00+01:00", id="local-midnight",
+    ),
+])
+async def test_gap_counts_are_clipped_across_local_time_boundaries(
+    controller_hass, gx, marker_api, utc_start, local_start, local_end, later_start,
+):
+    from datetime import datetime, timedelta
     from unittest.mock import patch
 
     hass = controller_hass
     hass.config.time_zone = "Europe/Berlin"
     entry = await setup(hass, gx)
-    first = datetime(2027, 10, 31, 0, 29, tzinfo=UTC)
+    first = datetime.fromisoformat(utc_start)
     with patch("homeassistant.util.dt.utcnow", return_value=first):
         await action(hass, "start_recording", duration_minutes=120, profile="standard")
         await action(hass, "mark_event", comment="early")
@@ -294,15 +363,17 @@ async def test_gap_counts_are_clipped_across_repeated_hours(controller_hass, gx,
         assert await hass.config_entries.async_setup(entry.entry_id)
         await action(hass, "mark_event", comment="late")
         session = await action(hass, "stop_recording")
-        bounds = {"start": "2027-10-31T02:29:00+02:00", "end": "2027-10-31T02:30:00+02:00"}
+        bounds = {"start": local_start, "end": local_end}
         files = await download(marker_api, session, include_notes=True, **bounds)
         assert b"early" in files["events.jsonl"] and b"late" not in files["events.jsonl"]
         meta = json.loads(files["metadata.json"])
         assert meta["time_zone"] == "Europe/Berlin" and meta["coverage"]["unknown_loss"]
+        assert datetime.fromisoformat(meta["start"]) == first
+        assert datetime.fromisoformat(meta["end"]) == first + timedelta(minutes=1)
         assert meta["coverage"]["expected_samples"] == meta["coverage"]["dropped_samples"] == 12
         gaps = [json.loads(line) for line in files["events.jsonl"].splitlines() if json.loads(line)["kind"] == "gap"]
         assert gaps[0]["data"]["to_seconds"] == 60 and gaps[0]["data"]["dropped_samples"] == 12
-        later = await download(marker_api, session, include_notes=True, start="2027-10-31T02:29:00+01:00")
+        later = await download(marker_api, session, include_notes=True, start=later_start)
         assert b"early" not in later["events.jsonl"] and b"late" in later["events.jsonl"]
 
 
