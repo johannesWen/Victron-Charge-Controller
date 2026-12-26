@@ -36,10 +36,16 @@ async def test_fast_writes_confirm_between_samples(controller_hass, gx, writes):
     rows = await saved_rows(hass)
     assert not any(row["kind"] == "sample" for row in rows)
     assert sorted(writes) == sorted([(PERMANENT, 0), (RAM, 3000), (HOLD, 0)])
+    decisions = {r["data"]["decision_id"]: r["data"] for r in rows if r["kind"] == "decision"}
+    settings = {r["data"]["revision"]: r["data"]["values"] for r in rows if r["kind"] == "settings"}
     for role, expected in (("ram", 3000), ("hold", 0), ("permanent", 0)):
         [sent] = commands(rows, role, "sent")
         [confirmed] = commands(rows, role, "confirmed")
         assert sent["command_id"] == confirmed["command_id"]
+        assert sent["decision_id"] == confirmed["decision_id"]
+        decision = decisions[sent["decision_id"]]
+        assert decision["target_setpoint_w"] == 3000
+        assert settings[decision["revision"]]["control_mode"] == "force_charge"
         assert sent["requested"] == sent["effective"] == expected
         assert sent["device"]["step"] == (10 if role == "permanent" else 1)
         assert sent["observed"] is None
