@@ -29,26 +29,16 @@ from .const import DOMAIN
 from .measurements import Measurements
 from .recent_history import Ring, frame, preceding, remember
 from .recorded_decisions import DecisionRecorder
-from .recording_store import INTERVALS, RETENTION, ProtectedLimitError, RecordingStore
+from .recording_store import INTERVALS, OPTIONS, RETENTION, ProtectedLimitError, RecordingStore, whole_number
 
 if TYPE_CHECKING:
     from .coordinator import VictronChargeControlCoordinator
 
 MAX_PENDING = 128
-OPTIONS = {
-    vol.Optional("duration_minutes"): vol.All(int, vol.Range(min=15, max=1440)),
-    vol.Optional("profile"): vol.All(str, vol.In(INTERVALS)),
-}
 ACTIONS = {
     "start_recording": "start", "stop_recording": "stop", "recording_status": "status",
     "mark_event": "mark", "save_ring_buffer": "save",
 }
-
-
-def whole_number(value):
-    if type(value) is not int:
-        raise vol.Invalid("Expected a whole number")
-    return value
 
 
 LOOKBACK = vol.All(whole_number, vol.Range(min=1, max=60))

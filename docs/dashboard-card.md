@@ -107,7 +107,7 @@ Recordings stay on the Home Assistant host, separate from HA Recorder and the st
 
 ### Recent history and markers
 
-**Enable ring buffer** starts capturing recent history in memory. It starts off. Choose 5, 15 (default), 30 or 60 minutes. The buffer takes a snapshot every second and keeps events between samples. It discards the oldest history when it reaches the selected duration or 32 MB. Check the available time, especially after startup or a burst of reports. Disabling the buffer, restarting Home Assistant or reloading the integration clears unsaved history. Home Assistant remembers your settings.
+**Enable ring buffer** starts capturing recent history in memory. It starts off. Choose 5, 15 (default), 30 or 60 minutes. The buffer takes a snapshot every second and keeps events between samples. It discards the oldest history when it reaches the selected duration or 32 MB. Check the available time, especially after startup or a burst of reports. Disabling the buffer, restarting Home Assistant or reloading the integration clears unsaved history. Home Assistant remembers your settings. If a saved buffer duration is unreadable or invalid, the buffer stays off until you enable it again.
 
 Select **Mark Event** to flag an observation in the timed recording, the ring buffer or both. A marker in the buffer alone expires with the surrounding history. The optional private note accepts up to 500 characters. The card sends and retrieves notes through authenticated HTTP requests so the text stays out of WebSocket debug logs. Leave credentials and identifiers out. To see the precise UTC time, local offset and note, inspect the saved recording and select the marker under **Recorded row**.
 

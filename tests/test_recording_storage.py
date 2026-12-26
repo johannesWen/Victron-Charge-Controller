@@ -324,3 +324,40 @@ async def test_corrupt_middle_block_preserves_readable_prefix(controller_hass, g
         rows = await recording_rows(hass, saved["session_id"], limit=50)
         assert len(rows) == partial["total_rows"] < saved["total_rows"]
         assert rows[0]["kind"] == "baseline" and rows[-1]["kind"] == "marker"
+
+
+@pytest.mark.parametrize("damage", [
+    "UPDATE sessions SET summary = json_set(summary, '$.started_at', '2026-12-26T01:00:00')",
+    "UPDATE sessions SET summary = json_remove(summary, '$.duration_seconds')",
+    "UPDATE settings SET value = json_set(value, '$.ring_minutes', null)",
+    "UPDATE settings SET value = json_set(value, '$.retention_days', 'bad', '$.profile', json('[]'), "
+    "'$.duration_minutes', -1, '$.ring_enabled', 1, '$.recording_limit', 0)",
+    "UPDATE settings SET value = '[]'",
+])
+async def test_malformed_catalog_never_blocks_setup(controller_hass, gx, tmp_path, damage):
+    hass = controller_hass
+    async with bound_entry(hass, gx) as entry:
+        await websocket(hass, action="configure", ring_enabled=True)
+        started = await action(hass, "start_recording")
+        await action(hass, "stop_recording")
+        await hass.config_entries.async_unload(entry.entry_id)
+
+        def damage_checkpoint():
+            path = next((tmp_path / f".{DOMAIN}").glob("*.sqlite"))
+            with sqlite3.connect(path) as db:
+                db.execute(damage)
+            db.close()
+
+        await asyncio.to_thread(damage_checkpoint)
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        assert (await status(hass))["mode"] == "off"
+        saved = await action(hass, "recording_status")
+        assert not saved["active"]
+        assert await recording_rows(hass, started["session_id"])
+        if damage.startswith("UPDATE sessions"):
+            assert saved["reason"] == "interrupted" and saved["unknown_loss"]
+        else:
+            assert not saved["ring_enabled"] and saved["ring_minutes"] == 15
+            assert saved["recording_limit"] == 20 and saved["retention_days"] == 7
+            restarted = await action(hass, "start_recording")
+            assert restarted["profile"] == "high_detail" and restarted["duration_minutes"] == 60
