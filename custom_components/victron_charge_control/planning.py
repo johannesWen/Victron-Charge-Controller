@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import timedelta, timezone
 from math import isclose, isfinite
 from typing import Any
@@ -35,6 +36,7 @@ def calculate_auto_schedule(
     pv_charge_hours: list[ScheduleSlot],
     now: Any,
     relative_auto_mode: bool = False,
+    observe: Callable | None = None,
 ) -> tuple[list[ScheduleSlot], list[ScheduleSlot]] | None:
     """Select whole source periods within budgets and absolute or relative cutoffs."""
     if control_mode != MODE_AUTO:
@@ -49,6 +51,9 @@ def calculate_auto_schedule(
             charge_price_threshold = max(item.price for item in import_prices) - charge_price_threshold
         if export_prices:
             discharge_price_threshold += min(item.price for item in export_prices)
+
+    if observe:
+        observe(instant, import_prices, export_prices, charge_price_threshold, discharge_price_threshold)
 
     def select(prices, hours, blocked, threshold, discharge=False):
         if not valid_duration(hours):

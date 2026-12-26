@@ -25,6 +25,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .measurements import Measurements
+from .recorded_decisions import DecisionRecorder
 from .recording_store import INTERVALS, RETENTION, ProtectedLimitError, RecordingStore
 
 if TYPE_CHECKING:
@@ -258,17 +259,22 @@ class Recorder:
                 self.current = None
                 return
         self.source = None
+        self.decisions = None
         try:
             self.source = Measurements(self.coordinator, self._change)
             baseline = self.source.snapshot()
+            self._row("baseline", baseline, elapsed, now)
+            self.decisions = DecisionRecorder(self.coordinator, self._event)
+            self.decisions.start()
             self.source.start()
         except Exception:
+            if self.decisions:
+                self.decisions.stop()
             if self.source:
                 self.source.stop()
             self.current = None
             self.error_code = "recording_start_failed"
             raise RecordingError(self.error_code) from None
-        self._row("baseline", baseline, elapsed, now)
         self.unsubscribe = self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self._shutdown)
         self.timer = self.hass.loop.call_at(self.start_time + int(elapsed) + 1, self._tick)
         if not await self._write():
@@ -309,17 +315,21 @@ class Recorder:
             self.gap = None
 
     def _change(self, data: dict | None) -> None:
+        self._event("change", data)
+
+    def _event(self, kind: str, data: dict | None) -> bool:
         """Never wait for the writer or create a task per input report."""
         elapsed = self._elapsed()
         if not self.current or self.current["reason"] or elapsed >= self.duration:
-            return
+            return False
         if data is None or len(self.pending) >= MAX_PENDING:
             self._loss("dropped_events", 1, elapsed, elapsed)
-            return
+            return False
         self._flush_gap(elapsed)
-        self._row("change", data, elapsed, dt_util.utcnow())
+        self._row(kind, data, elapsed, dt_util.utcnow())
         if len(self.pending) >= MAX_PENDING // 2:
             self._schedule_write()
+        return True
 
     def _sample(self, elapsed: float) -> None:
         """Account for each due interval once. Do not backfill missed observations."""
@@ -392,7 +402,7 @@ class Recorder:
                     expected_samples=self.current["expected_samples"],
                     dropped_samples=self.current["expected_samples"] - partial["samples"],
                     dropped_events=self.current["dropped_events"] + sum(
-                        row["kind"] == "change" for row in rows + self.pending
+                        row["kind"] not in ("baseline", "sample", "gap") for row in rows + self.pending
                     ),
                 )
                 # Even under quota pressure the small catalog checkpoint may fit.
@@ -413,6 +423,7 @@ class Recorder:
     def _detach(self) -> None:
         self.timer.cancel()
         self.unsubscribe()
+        self.decisions.stop()
         self.source.stop()
 
     def _end_capture(self, reason: str) -> None:

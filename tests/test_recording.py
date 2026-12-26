@@ -141,7 +141,7 @@ async def test_profile_captures_rows_and_reports_missed_intervals(
         rows = await recording_rows(hass, started["session_id"], limit=2)
         assert len(rows) == summary["total_rows"]
         assert [row["sequence"] for row in rows] == list(range(len(rows)))
-        assert [row["kind"] for row in rows if row["kind"] != "change"] == [
+        assert [row["kind"] for row in rows if row["kind"] in {"baseline", "sample", "gap"}] == [
             "baseline", "gap", "sample", "gap"
         ] + ([] if delay else ["sample"])
         [first, last] = [row for row in rows if row["kind"] == "gap"]

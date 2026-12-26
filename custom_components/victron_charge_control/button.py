@@ -46,4 +46,5 @@ class RecalculateScheduleButton(ButtonEntity):
     async def async_press(self) -> None:
         """Recalculate the schedule."""
         self._coordinator.calculate_auto_schedule()
+        self._coordinator.record_settings(self._context)
         await self._coordinator.async_request_refresh()
