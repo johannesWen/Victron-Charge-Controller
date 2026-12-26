@@ -14,6 +14,11 @@ Read this when adding a view, tracking a stale render or investigating why a new
 | History | `_renderHistoryView` and `_ensureCostStatsLoaded` | Bind replies to the selected statistics window and series. |
 | Diagnostics | [DiagnosticsView](../../frontend/src/diagnostics.mjs), [RecordingChart](../../frontend/src/recording-chart.mjs) and [RecordingExport](../../frontend/src/recording-export.mjs) | Only instantiate the recording UI for active administrators viewing Diagnostics. |
 
+For a Settings control start with `_renderToggle` or `_renderSlider`. Check
+`SETTINGS_HELP` and `RELATIVE_SETTINGS_HELP`. The [Settings help tests](../../frontend/test/overview-card.test.mjs)
+exercise examples with Relative mode both on and off and count reachable
+topics. Update the count only after checking that the new topic opens.
+
 ## Rendering and lifetime
 
 The `hass` setter always keeps the latest object. Plan avoids redrawing large charts for unrelated entity updates by comparing matching entity identities and HA context. New dependencies outside this snapshot need explicit invalidation. Retain the minute refresh for current period boundaries and the independent pending-edit expiry so neither depends on another state push.

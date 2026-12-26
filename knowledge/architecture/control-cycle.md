@@ -21,13 +21,24 @@ flowchart TD
     B -->|Accepted for evaluation| C
     C --> G{Authority and ownership clear?}
     G -->|No| N[Withhold writes]
-    G -->|Active and eligible| F[Verify permanent Idle before active RAM]
+    G -->|Active and eligible| L[Check feed-in setting]
+    L --> F[Verify permanent Idle]
+    F -->|Pending| H[Maintain or release an owned hold]
+    H -->|If due| M
+    L -->|If changed and allowed| M
     G -->|Off with obligations| O[Attempt owned cleanup]
-    F --> M[Commands.send]
+    F -->|Verified and active RAM due| M[Commands.send]
     O --> M
     M -->|Hub setter| Device[GX]
     Device -->|Independent reports| GX
 ```
+
+The diagram follows the active RAM path and the settings that can change while
+permanent Idle is pending. See [GX control](../integration/gx-control.md) for
+other roles. A stop on missing SOC can still permit owned cleanup when session,
+storage, guards and ownership allow it. See `Control.tick` and
+`test_owned_hold_refresh_and_release_do_not_wait_for_idle_verification`
+in [control tests](../../tests/test_gx_control.py).
 
 ## Follow the evidence
 

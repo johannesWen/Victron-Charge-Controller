@@ -21,9 +21,9 @@ For an unchanged RAM target with silent readback, the [fake clock test](../../te
 
 | Evidence | What to expect |
 | --- | --- |
-| Permanent Idle differs | Wait for verification before active RAM. Writes are rate-limited to one per minute. Owned hold maintenance can continue. |
+| Permanent Idle differs | Wait for verification before active RAM. Writes are rate-limited to one per minute. Restoring outstanding permanent verification starts a fresh cooldown. Owned hold maintenance can continue. |
 | Feed-in reading unavailable | Required for setup. During operation withhold export without a verified limit. This exception in `Control.tick` permits import. |
-| Export price unavailable | Leave numeric feed-in and DC PV settings alone. Retain the last confirmed restriction and respect any tighter current limit. |
+| Export price unavailable with price-based feed-in control enabled | Leave numeric feed-in and DC PV settings alone. Retain the last confirmed restriction and respect any tighter current limit. |
 | Hold or DC PV verification fails | Inspect role warnings. A failed auxiliary command alone does not count toward the RAM watchdog. |
 | Selected meter or phase unavailable with measured import limiting | Pause grid charging at bounded Idle. Recovery of usable input can resume the decision if no stop is latched. |
 | Plan read fails | [Coordinator](../integration/coordinator.md) suppresses dispatch and retries restoration. This differs from a lost GX safety record. |

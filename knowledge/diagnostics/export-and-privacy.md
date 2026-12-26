@@ -8,6 +8,23 @@ Read this before exposing new fields, changing administrator access or sharing e
 
 [Recording WebSocket commands](../../custom_components/victron_charge_control/websocket_api.py) require an active administrator. Details and chart points use [hide_private_note](../../custom_components/victron_charge_control/recording_chart.py) to indicate a note exists. The card sends and retrieves its text separately through [MarkerView](../../custom_components/victron_charge_control/marker_api.py) using authenticated HTTP. Reads return a sequence-to-note map with caching disabled. Keep text out of WebSocket frames, query parameters, entity attributes and error messages. The HA action's [marker validator](../../custom_components/victron_charge_control/recording.py) extracts the comment before service event dispatch and hides it in object representations.
 
+## Trace a new measurement
+
+1. Filter sensitive values **before capture**. For derived signals start at
+   [Measurements._derived](../../custom_components/victron_charge_control/measurements.py).
+   Paged [stored details](../../custom_components/victron_charge_control/recording_store.py)
+   hide marker text in the WebSocket handler but bypass the export allowlist.
+2. In [export_fields](../../custom_components/victron_charge_control/export_fields.py)
+   check `READINGS`, `_FIELDS` for nesting and `_LABELS` for allowed strings
+   including units. `READINGS` already includes every GX role from
+   [metrics](../../custom_components/victron_charge_control/victron/metrics.py).
+   Review what an added role exposes even when the export code is unchanged.
+3. `Archive.measurements` writes sample rows to CSV with columns derived from
+   `READINGS` and `READING`. Older samples can leave new columns blank.
+   Check changes in `events.jsonl` as well. Plotting also requires reviewing
+   [chart values](../../custom_components/victron_charge_control/recording_chart.py)
+   and the [card chart](../../frontend/src/recording-chart.mjs).
+
 ## Export a stable window
 
 [ExportView](../../custom_components/victron_charge_control/export_api.py) authorizes each POST to `/api/victron_charge_control/export` and rechecks access before returning data. It accepts completed sessions. Preview, report and download requests validate offset-aware times. The [card](../../frontend/src/recording-export.mjs) can send `expected_rows` so a follow-up that changed the session invalidates an earlier preview.

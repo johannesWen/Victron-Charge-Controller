@@ -18,7 +18,8 @@ def prose(path: Path) -> str:
     fence = ""
     for line in path.read_text(encoding="utf-8").splitlines():
         if fence:
-            if re.fullmatch(re.escape(fence) + fence[0] + "*", line.strip()):
+            marker = line.strip()
+            if marker.startswith(fence) and not marker.strip(fence[0]):
                 fence = ""
         elif match := re.match(r"^\s*(`{3,}|~{3,})", line):
             fence = match[1]
@@ -86,15 +87,21 @@ def validate(root: Path) -> list[str]:
         errors.extend(structure(page, text, numbers))
         for number, line in enumerate(text.splitlines(), 1):
             line = re.sub(r"`[^`]*`", "", line)
+            where = f"{page}:{number}"
+            if re.match(r"^\s*\[[^\]]+\]:", line) or re.search(r"\]\[[^\]]*\]", line):
+                errors.append(f"{where}: use inline Markdown links instead of references")
             for match in LINK.finditer(line):
                 url = match[1].strip("<>")
-                parts = urlsplit(url)
+                try:
+                    parts = urlsplit(url)
+                except ValueError:
+                    errors.append(f"{where}: invalid link {url!r}")
+                    continue
                 if parts.scheme in {"http", "https", "mailto"}:
                     continue
                 target = root / page
                 if parts.path:
                     target = (target.parent / unquote(parts.path)).resolve()
-                where = f"{page}:{number}"
                 if (not url or parts.scheme or parts.netloc or parts.path.startswith("/")
                         or not target.is_relative_to(root) or not target.exists()):
                     errors.append(f"{where}: broken local link {url!r}")

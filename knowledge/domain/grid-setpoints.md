@@ -15,12 +15,12 @@ Start with `_step_decide` and `_compute_setpoint` in [coordinator.py](../../cust
 | Solar-only Discharge | `-surplus` |
 
 - Grid Consumer normally adds the [instantaneous shortfall](solar-and-forecasts.md), including in active Idle.
-- For Charge and full Discharge, battery feedback replaces surplus and consumer compensation with `signed setting + grid - battery`. Check `feedback_source` for measured grid versus the successful command baseline. `_sample_battery_feedback` screens for fresh, settled reports and pair skew. A delayed echo must never become a new correction.
+- For Charge and full Discharge, battery feedback replaces surplus and consumer compensation with `signed setting + grid - battery`. Check `feedback_source` for measured grid versus the successful command baseline. `_sample_battery_feedback` screens for fresh, settled reports and pair skew. Require each report to be newer than its last consumed sample and at least five seconds after the baseline changed. Paired reports must be within twelve seconds of each other. A delayed echo must never become a new correction.
 - With Measured Grid Import Limit, Charge can use a current grid and battery pair or fall back to site load plus the charge request or a held target. Follow `_update_grid_import_limit`, `_SiteLoad.observe_ramp` and `_record_site_command`. Meter movement toward an earlier command may still be inverter response. Counting it as new demand can repeatedly increase the request. Missing meter or exhausted headroom pauses charging at bounded Idle. Ambiguous battery contribution can leave the allowance unknown.
 
 ## Distinguish the limits
 
-[Number entities](../../custom_components/victron_charge_control/number.py) bound restored and edited settings using entry options, with a separate symmetric Idle range. For active control, apply reduced export protection before clamping to Min and Max Grid Setpoint. The reduced limit is a positive magnitude applied as a negative floor to PV Charge, Discharge and feedback or meter-controlled Charge.
+[Number entities](../../custom_components/victron_charge_control/number.py) bound restored and edited settings using entry options, with a separate symmetric Idle range. For active control, apply reduced export protection before clamping to Min and Max Grid Setpoint. The reduced limit is a nonnegative magnitude. Apply a floor of `-reduced_max_grid_feed_in` to PV Charge, Discharge and feedback or meter-controlled Charge. Zero suppresses export in those requests.
 
 `SetpointSettings.is_reduced` compares the [export price](pricing-and-tariffs.md) strictly below the threshold. On price loss trace `price_unavailable` into [GX control](../../custom_components/victron_charge_control/victron/control.py) to check retained restrictions. A false reduced flag alone cannot authorize export.
 

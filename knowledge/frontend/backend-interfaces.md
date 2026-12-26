@@ -12,6 +12,11 @@ Standard controls use HA entity services. See [services and entities](../integra
 
 [Plan sensor attributes](../../custom_components/victron_charge_control/sensor.py) carry the structured periods used by [normalizePlan](../../frontend/src/solar-forecast.mjs). [Local hour labels](../domain/scheduling.md) can repeat and an hour can contain several priced periods. Preserve the absolute start and end through picker selection. Revalidate against live data before applying an edit, including price availability, expiry and changed bounds.
 
+Trace `_planHourGroups`, `_periodIdentity` and `_currentPickerPeriod` on
+both Price and PV charts. Display HA-local times and preserve the offsets
+that distinguish repeated hours. `_pickerRows` disables a source interval
+that spans adjacent hours because an edit cannot target only its visible part.
+
 `_setPlanSlotAction` sends `start_time` and `action` to [set_slot_action](../../custom_components/victron_charge_control/services.py). Legacy entries without a start timestamp fall back to `set_hour_action`. Recurring fixed plans retain hourly edits. Optimistic selections expire or reconcile with backend updates. A delayed failure must only roll back the matching pending edit, leaving newer choices and successful siblings intact.
 
 ## Requests outside entity state

@@ -18,8 +18,9 @@ checkout and keep release publication separate from local verification.
 
 1. Check the [manifest version](../../custom_components/victron_charge_control/manifest.json)
    against the intended `vX.Y.Z` or `vX.Y.Z-rc.N` tag. Both use the same base
-   version. The upload workflow checks the triggering commit and requires the
-   version to advance when `frontend/` differs from the previous full release.
+   version. The upload workflow checks the triggering commit. If a previous
+   full release exists and `frontend/` has changed, it rejects an unchanged
+   manifest version. Check numerical advancement separately.
    The [card URL](../frontend/architecture.md) also changes with bundle content.
 2. Run the card tests and production build. Commit the tracked bundle with
    its sources. Rebuilding the reviewed commit must leave it unchanged.
@@ -35,6 +36,13 @@ checkout and keep release publication separate from local verification.
 5. Follow the [isolated rehearsal](../../dev/gx/rehearsal.md) for fresh setup,
    upgrade, stop, rollback and downloaded release checks. Older successful
    runs describe the cited build only. A simulator cannot establish actual power.
+   The [rehearsal script](../../dev/gx/rehearse_upgrade.py) requires a local
+   `v2.5.0` baseline and pins `RELEASE_VERSION` to `3.0.0`. Review the version
+   and migration assumptions before applying it to later releases.
+
+The upload job uses `gh release upload` with `--clobber` on the triggering
+tag. Before a release, verify that the matching release exists and that
+replacing any existing asset is intended.
 
 ## Verification
 

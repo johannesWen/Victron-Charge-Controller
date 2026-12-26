@@ -50,6 +50,14 @@ class KnowledgeTest(unittest.TestCase):
         self.assertIn("second.md:2: broken local link '../../old.py'", errors)
         self.assertIn("missing heading first.md#old", errors)
 
+    def test_reference_links_cannot_hide_missing_targets(self):
+        self.topic("second", "[Code][file]\n[file]: ../../old.py")
+        self.assertIn("use inline Markdown links", self.errors())
+
+    def test_malformed_url_is_reported_with_location(self):
+        self.topic("second", "[invalid](https://[bad-url)")
+        self.assertIn("second.md:2: invalid link", self.errors())
+
     def test_entry_must_reach_index_directly(self):
         self.put("AGENTS.md", "# Start\n[Topic](knowledge/domain/first.md)")
         self.assertIn("link directly", self.errors())

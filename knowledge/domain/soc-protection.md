@@ -2,6 +2,12 @@
 
 Read this before changing charge cutoffs, discharge stages or restart timing. Reproduce the sequence of state of charge (SOC) readings, including startup and direction of travel. A single reading inside a hysteresis band cannot tell you which action is safe.
 
+For a settings change trace `soc_hysteresis` in [number.py](../../custom_components/victron_charge_control/number.py)
+and its [default](../../custom_components/victron_charge_control/const.py).
+The range is 0–20 percentage points in steps of one, default 2.
+Check the [operator guide](../../docs/operating-guides/battery-and-solar-control.md)
+and [card help](../../frontend/src/victron-charge-controller-card.js) alongside the rule.
+
 ## Charge and discharge have separate memory
 
 [decision.py](../../custom_components/victron_charge_control/decision.py) defines `SocHysteresisState`, `charge_block_transition` and `update_soc_hysteresis`. Let `H` denote hysteresis in percentage points. Charge and PV Charge stop at or above Max SOC. Only a reading **strictly below** `Max SOC - H` clears the upper latch. A missing reading or equality at the release boundary retains the latch.

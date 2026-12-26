@@ -14,8 +14,9 @@ A useful entry answers what to preserve, where to work and how to verify it.
 | Refactor, changed fixtures, CI or release | Check callers, links, symbols and runnable commands. Keep setup recipes in [dev](../../dev/README.md). |
 | Operator-facing behavior | Update the [user guide](../../docs/index.md) and link it where the agent needs context. |
 
-Use the [topic template](templates/topic.md) for a new subject. Prefer extending
-the owner of a rule. Cross-link from other subjects. Keep session notes, dated
+Use the [topic template](templates/topic.md) for a new subject or the
+[architecture template](templates/architecture.md) for a cross-component flow.
+Extend the owner of a rule and link it from other subjects. Keep session notes, dated
 status reports, task lists, private traces and generated inventories out of the tree.
 Git records authors and edits. Keep versions only when compatibility depends on them.
 
@@ -41,8 +42,8 @@ Run `python .github/scripts/validate_knowledge.py` from the root and review
 [the audit modes](audit.md) to check semantics. The [validator](../../.github/scripts/validate_knowledge.py)
 checks the entry point, headings, reachability, local links and ADR records.
 Use single-line inline links with relative paths and simple Markdown heading
-anchors. Avoid reference-style links and raw HTML for navigation. Keep templates
-as fenced examples.
+anchors. Keep templates as fenced examples. The checker works offline. It
+does not validate remote URLs, raw HTML or the meaning of a linked test.
 
 Report **Knowledge impact** with changed topics and why, or a specific reason
 the existing guidance still applies. For example, “Updated the scheduling guide

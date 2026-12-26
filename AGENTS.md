@@ -29,6 +29,8 @@
 - Run `python .github/scripts/validate_knowledge.py` after knowledge, entry
   point or linked path changes. Review the diff for accuracy. Use the
   [audit procedure](knowledge/maintenance/audit.md) for deeper checks.
+- Have another agent verify safety-critical guidance against the code and
+  boundary tests. Resolve discrepancies before calling the guidance verified.
 - Include **Knowledge impact** in the handoff or PR description. Name updated
   topics and why they changed, or give a short reason no update was needed.
   For read-only work, report any gaps without editing files.

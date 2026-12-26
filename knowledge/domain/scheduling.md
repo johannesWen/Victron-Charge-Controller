@@ -12,7 +12,7 @@ In [coordinator.py](../../custom_components/victron_charge_control/coordinator.p
 
 [calculate_auto_schedule](../../custom_components/victron_charge_control/planning.py) uses [native prices](pricing-and-tariffs.md) in each direction. With no unexpired intervals in either direction it returns `None` and the coordinator preserves the plan. With just one direction available the other selection can be empty.
 
-1. Include the current period and all future periods. In [relative mode](../../docs/operating-guides/relative-auto-mode.md), compute the import maximum minus the charge delta and export minimum plus the discharge delta before exclusions. Charge at or below its threshold and discharge at or above its threshold.
+1. Include the current period and all future periods. In [relative mode](../../docs/operating-guides/relative-auto-mode.md), compute the import maximum minus the charge delta and export minimum plus the discharge delta before exclusions. Charge at or below its threshold and discharge at or above its threshold. Only relative mode treats prices within `1e-9` ct/kWh of a threshold as equal. See `test_absolute_thresholds_do_not_use_relative_equality_tolerance` in the interval tests below.
 2. Spend each duration budget on whole periods, including the full duration of a current period. Rank cheap imports and expensive exports first, breaking ties by earliest start. Skip periods touching any blocked local hour in that direction or overlapping base PV slots. Blocked hours constrain Auto selection. Explicit slots can override them.
 3. Resolve overlaps **after** both selections. Absolute mode favors discharge and relative mode favors charge. The losing selection gets no replacement period.
 
@@ -24,5 +24,5 @@ At configured replan hours, `_run_replan` recalculates Auto. Manual clears regul
 
 ## Verification
 
-- [Price interval tests](../../tests/test_price_intervals.py) include `test_independent_forecasts_keep_native_budgets_and_resolve_overlaps`, `test_exact_fallback_occurrences_are_independently_editable` and `test_manual_reset_preserves_manual_pv_base_without_fixed_only_pv`.
+- [Price interval tests](../../tests/test_price_intervals.py) include `test_independent_forecasts_keep_native_budgets_and_resolve_overlaps`, `test_exact_fallback_occurrences_are_independently_editable`, `test_hour_compatibility_changes_both_fallback_occurrences` and `test_manual_reset_preserves_manual_pv_base_without_fixed_only_pv`.
 - [Fixed plan tests](../../tests/test_fixed_plans.py) cover `test_deactivate_restores_base` and `test_clear_schedule_reapplies_active_plan`.

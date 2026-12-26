@@ -15,6 +15,11 @@ Read this before adding a setting, changing stored schedules or investigating be
 
 ## Restore in order
 
+`ControlModeSelect` restores a valid mode only when migration, manual activation,
+a latched stop and pending cleanup are all absent. `ActiveFixedPlanSelect`
+reflects the schedule Store. The recovery checkpoint preserves a Max SOC stop
+inherited from recovery. Ordinary latch history is not fully persisted.
+
 [async_setup_entry](../../custom_components/victron_charge_control/__init__.py) starts the runtime, forwards platforms and attaches the coordinator before coordinator setup. In [coordinator.py](../../custom_components/victron_charge_control/coordinator.py), `_suspend_save` prevents early entity callbacks from overwriting the plan. `_async_load_schedule` restores under the control lock, checks migration obligations and prepares pending [tariff changes](../domain/pricing-and-tariffs.md). Ordinary startup preserves Auto edits. Background forecast work follows initial control.
 
 Distinguish three storage outcomes.

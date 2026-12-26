@@ -26,4 +26,4 @@ Follow `async_shutdown` when adding listeners or tasks. Cancel subscriptions, st
 
 ## Verification
 
-Trace [test_platform_failure_allows_clean_setup_retry and unload failure](../../tests/test_init.py), [test_slow_forecast_setup_does_not_delay_restore_or_control](../../tests/test_coordinator.py), [shutdown during tariff writes](../../tests/test_tariffs.py) and [test_registration_survives_setup_unload_reload](../../tests/test_websocket_api.py). Use the HA fixtures and simulated GX in [conftest](../../tests/conftest.py).
+Trace [test_platform_failure_allows_clean_setup_retry and unload failure](../../tests/test_init.py), [test_slow_forecast_setup_does_not_delay_restore_or_control](../../tests/test_coordinator.py), [shutdown during tariff writes](../../tests/test_tariffs.py) and [test_registration_survives_setup_unload_reload](../../tests/test_websocket_api.py). For HA and a simulated GX use [the flow fixtures](../../tests/test_gx_flow.py). See [fixture selection](../testing/strategy.md) for mocked coordinator tests.
