@@ -14,6 +14,19 @@ checkout and keep release publication separate from local verification.
 | [Pages](../../.github/workflows/docs.yml) | Strict operator site build. Changes to knowledge alone do not trigger deployment on push. |
 | [Release Drafter](../../.github/workflows/release-drafter.yml) | Updates drafts and handles the separate upload job for a pushed version tag. [Label configuration](../../.github/release-drafter.yml) drives categories and version increments. Follow [PR label rules](../../AGENTS.md). |
 
+## Python test runtime
+
+The [test job](../../.github/workflows/tests.yml) runs four pytest-xdist
+workers on one runner. With `--dist worksteal`, idle workers take pending
+tests from busy workers. This spreads the slower [GX loopback tests](../testing/gx-simulator.md)
+across processes while keeping each test's broker and HA configuration isolated.
+pytest-cov combines coverage before the job compares the line counts in
+`coverage.xml` with the v2 baseline.
+
+To reproduce the job, use the [HA test environment](../../dev/README.md#test-v3-with-a-simulated-gx)
+and run the workflow's pytest command from the root. Check the slowest
+durations and any skips. Omit `-n 4 --dist worksteal` for a serial comparison.
+
 ## Prepare a checkout
 
 1. Check the [manifest version](../../custom_components/victron_charge_control/manifest.json)
