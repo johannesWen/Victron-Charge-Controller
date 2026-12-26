@@ -35,6 +35,6 @@ The controller can:
 Configuration, energy counters, and schedules survive Home Assistant restarts.
 Restarting in Auto mode does not replace your saved schedule.
 
-See the [dashboard card](dashboard-card.md) for all four views or [troubleshooting](troubleshooting.md) for setup and operating symptoms.
+See the [dashboard card](dashboard-card.md) for all five views, [investigate a charging incident](operating-guides/investigate-an-incident.md) or [troubleshoot a setup problem](troubleshooting.md).
 
 [Contributing](https://github.com/johannesWen/Victron-Charge-Controller/blob/main/dev/README.md)

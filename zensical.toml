@@ -23,6 +23,7 @@ nav = [
     { "EPEX price formulas" = "operating-guides/epex-price-formulas.md" },
     { "Solcast forecasts" = "operating-guides/solcast-forecasts.md" },
     { "Cost and energy tracking" = "operating-guides/cost-and-energy-tracking.md" },
+    { "Investigate a charging incident" = "operating-guides/investigate-an-incident.md" },
   ] },
   { "Dashboard card" = "dashboard-card.md" },
   { Reference = [
@@ -30,6 +31,8 @@ nav = [
     { Actions = "reference/actions.md" },
     { Defaults = "reference/defaults.md" },
     { "Grid setpoints" = "reference/grid-setpoints.md" },
+    { "Diagnostics resource use" = "reference/diagnostics-load.md" },
+    { "From recording to regression test" = "reference/diagnostics-regression.md" },
   ] },
   { Troubleshooting = "troubleshooting.md" },
 ]
