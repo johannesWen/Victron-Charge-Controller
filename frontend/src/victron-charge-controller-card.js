@@ -108,6 +108,7 @@ const HELP_TEXT = {
   plan: [
     { heading: 'Reading the chart',
       items: [
+        'Select Legend at the right of Today to see the colors, patterns and lines for both days.',
         'With a price formula configured, Price shows aligned Import · Charging and Export · Discharging plots for each day. Each direction uses its own ct/kWh scale across both days and highlights its matching scheduled actions. Without a formula, all actions appear on one price plot.',
         'Hover, tap or keyboard-focus a time slot to see interval prices. In the two-plot view either plot shows both directional prices and the planned action. The full day fits the card width. Hour blocks contain one hourly bar or four separate 15-minute columns.',
         'Times use the Home Assistant time zone; tooltip and picker UTC offsets distinguish repeated times when daylight saving ends.',
@@ -2408,6 +2409,35 @@ class VictronChargeControllerCard extends LitElement {
     `;
   }
 
+  _renderPlanLegendButton() {
+    return html`
+      <button type="button" class="action-btn plan-legend-btn" aria-haspopup="dialog"
+        @click=${() => this.renderRoot.querySelector('.plan-legend-dialog').showModal()}>
+        <ha-icon icon="mdi:format-list-bulleted" aria-hidden="true"></ha-icon>
+        Legend
+      </button>`;
+  }
+
+  _renderPlanLegendDialog(chartItems) {
+    return html`
+      <dialog class="plan-legend-dialog" aria-labelledby="plan-legend-title"
+        @click=${e => { if (e.target === e.currentTarget) e.currentTarget.close(); }}>
+        <div class="vcc-help-dialog">
+          <div class="vcc-help-header">
+            <span class="vcc-help-title" id="plan-legend-title">Legend</span>
+            <button type="button" class="vcc-help-close" aria-label="Close legend" autofocus
+              @click=${e => e.currentTarget.closest('dialog').close()}>
+              <ha-icon icon="mdi:close"></ha-icon>
+            </button>
+          </div>
+          <div class="vcc-help-body">
+            ${this._renderPlanActionLegend()}
+            ${chartItems}
+          </div>
+        </div>
+      </dialog>`;
+  }
+
   _renderPlanActionLegend() {
     return html`
       <div class="plan-legend-item">
@@ -3588,15 +3618,18 @@ class VictronChargeControllerCard extends LitElement {
     return html`
       <div class="plan-chart-container">
         ${charts.days.map((day, index) => html`
-          <div class="plan-chart-label">${index === 0 ? 'Today' : 'Tomorrow'} <span class="plan-chart-date">${day.date}</span> - PV 10%: ${day.pv10Kwh === null ? 'unavailable' : this._formatEnergy(day.pv10Kwh, 1)} - PV: ${day.pvKwh === null ? 'unavailable' : this._formatEnergy(day.pvKwh, 1)}</div>
+          <div class="plan-chart-label">
+            <span>${index === 0 ? 'Today' : 'Tomorrow'} <span class="plan-chart-date">${day.date}</span></span>
+            <span class="plan-pv-totals">PV 10%: ${day.pv10Kwh === null ? 'unavailable' : this._formatEnergy(day.pv10Kwh, 1)} - PV: ${day.pvKwh === null ? 'unavailable' : this._formatEnergy(day.pvKwh, 1)}</span>
+            ${index === 0 ? this._renderPlanLegendButton() : nothing}
+          </div>
           ${day.hours.every(hour => hour.price === null) ? html`<div class="forecast-status">Prices not yet available</div>` : nothing}
           ${this._renderSolarChart(day, charts, forecast.time_zone)}
         `)}
-        <div class="plan-legend">
-          ${this._renderPlanActionLegend()}
+        ${this._renderPlanLegendDialog(html`
           <span class="plan-legend-item"><span class="plan-legend-dot" style="background:#fff59d"></span>PV estimate</span>
           <span class="plan-legend-item"><span class="plan-legend-dot" style="background:#fbc02d"></span>PV lower estimate (10%)</span>
-        </div>
+        `)}
         <div class="forecast-status">${forecast.time_zone}${Number.isFinite(Date.parse(forecast.source_updated_at)) ? ` · Forecast updated: ${forecastTime(Date.parse(forecast.source_updated_at), forecast.time_zone)}` : ''}</div>
       </div>`;
   }
@@ -3703,7 +3736,7 @@ class VictronChargeControllerCard extends LitElement {
         </div>`;
     }
 
-    const { todayDate, tomorrowDate, today, tomorrow, directional } = chart;
+    const { todayDate, tomorrowDate, today, tomorrow } = chart;
     const currentPrice = this._currentPricesLabel();
     const todayPlan = this._enrichPlanDisplayState(today);
     const tomorrowPlan = this._enrichPlanDisplayState(tomorrow);
@@ -3752,21 +3785,21 @@ class VictronChargeControllerCard extends LitElement {
           </div>
         </div>
 
-        ${todayChart ? html`
-          <div class="plan-chart-label">Today <span class="plan-chart-date">${todayDate}</span></div>
-          ${todayChart}
-        ` : directional ? html`<div class="plan-chart-label plan-chart-label-muted">Today — prices unavailable</div>` : nothing}
+        <div class="plan-chart-label">
+          ${todayChart ? html`<span>Today <span class="plan-chart-date">${todayDate}</span></span>`
+            : html`<span class="plan-chart-label-muted">Today — prices unavailable</span>`}
+          ${this._renderPlanLegendButton()}
+        </div>
+        ${todayChart}
 
         ${tomorrowChart ? html`
-          <div class="plan-chart-label">Tomorrow <span class="plan-chart-date">${tomorrowDate}</span></div>
+          <div class="plan-chart-label"><span>Tomorrow <span class="plan-chart-date">${tomorrowDate}</span></span></div>
           ${tomorrowChart}
         ` : html`
           <div class="plan-chart-label plan-chart-label-muted">Tomorrow — prices not yet available</div>
         `}
 
-        <!-- Legend -->
-        <div class="plan-legend">
-          ${this._renderPlanActionLegend()}
+        ${this._renderPlanLegendDialog(html`
           ${ctCharge !== null ? html`
             <div class="plan-legend-item">
               <span class="plan-legend-line" style="border-color: var(--vcc-success)"></span>
@@ -3779,7 +3812,7 @@ class VictronChargeControllerCard extends LitElement {
               <span>${thresholdContext.relative ? 'Discharge Cutoff' : 'Discharge Threshold'}</span>
             </div>
           ` : nothing}
-        </div>
+        `)}
       </div>`;
   }
 
@@ -4925,6 +4958,14 @@ class VictronChargeControllerCard extends LitElement {
       .plan-picker-btn[data-action="charge"] { border-color: var(--vcc-success); }
       .plan-picker-btn[data-action="pv_charge"] { border-color: var(--vcc-pv-charge); }
       .plan-picker-btn[data-action="discharge"] { border-color: var(--vcc-warning); }
+      .plan-legend-dialog {
+        padding: 0; border: 0; border-radius: 10px; background: transparent;
+        max-width: none; box-shadow: 0 10px 40px rgba(0,0,0,.3);
+      }
+      .plan-legend-dialog::backdrop { background: rgba(0,0,0,.35); }
+      .plan-legend-dialog .vcc-help-dialog { width: min(320px, calc(100vw - 32px)); box-shadow: none; }
+      .plan-legend-dialog .plan-legend-item { gap: 10px; }
+      .plan-legend-dialog .plan-legend-dot { box-sizing: border-box; width: 16px; height: 16px; }
       .plan-legend {
         display: flex; flex-wrap: wrap; gap: 12px;
         justify-content: center;
@@ -4958,6 +4999,7 @@ class VictronChargeControllerCard extends LitElement {
         align-self: center;
       }
       .plan-chart-label {
+        display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 4px 8px;
         font-size: 0.85em;
         font-weight: 600;
         color: var(--vcc-text, #212121);
@@ -5005,7 +5047,14 @@ class VictronChargeControllerCard extends LitElement {
         font-size: 0.78em;
         padding: 5px 10px;
       }
-      .plan-recalc-btn:hover {
+      .plan-legend-btn { grid-column: 3; grid-row: 1; font-size: 0.92em; padding: 5px 10px; }
+      @container (max-width: 500px) {
+        .plan-pv-totals { grid-column: 1 / -1; }
+      }
+      @container (max-width: 240px) {
+        .plan-legend-btn ha-icon { display: none !important; }
+      }
+      .plan-recalc-btn:hover, .plan-legend-btn:hover {
         border-color: var(--vcc-accent, #03a9f4);
         color: var(--vcc-accent, #03a9f4);
       }

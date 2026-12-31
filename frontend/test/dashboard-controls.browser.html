@@ -145,10 +145,34 @@ window.controlResults = (async () => {
     assert(calls.length === 2, 'reading the calculation does not write');
 
     visible('plan');
+    card.hass = { ...card.hass, states: {
+      ...card.hass.states,
+      'sensor.garage_charge_plan': { state: 'ready', attributes: { plan: [
+        { date: '2035-01-01', hour: 12, price: 4, action: 'charge' },
+        { date: '2035-01-02', hour: 12, price: 8, action: 'idle' },
+      ] } },
+      'number.garage_charge_price_threshold': { state: '5' },
+    } };
     await card.updateComplete;
     const controls = find('.plan-controls');
     assert(controls.scrollWidth <= controls.clientWidth, 'Plan switches fit a narrow card');
     assert(find('.plan-controls ha-switch[aria-label="Discharge Allowed"]').disabled, 'unavailable switch is disabled');
+    const today = find('.plan-chart-label');
+    const legendButton = today.querySelector('.plan-legend-btn');
+    const legend = find('.plan-legend-dialog');
+    assert(today.textContent.includes('Today') && card.shadowRoot.querySelectorAll('.plan-legend-btn').length === 1,
+      'one legend button serves both days');
+    assert(Math.abs(today.getBoundingClientRect().right - legendButton.getBoundingClientRect().right) < 1
+      && today.scrollWidth <= today.clientWidth, 'Legend fits at the right edge of Today');
+    const planHeight = height();
+    assert(!find('.plan-legend-item').getClientRects().length, 'the legend starts hidden');
+    legendButton.focus();
+    legendButton.click();
+    assert(legend.open && legend.textContent.includes('Blocked Both') && legend.textContent.includes('Charge Threshold'),
+      'the price legend shows actions and thresholds');
+    assert(height() === planHeight, 'opening the legend keeps the chart in place');
+    legend.querySelector('.vcc-help-close').click();
+    assert(!legend.open && card.shadowRoot.activeElement === legendButton, 'closing returns focus to Legend');
     visible('diagnostics');
     card.style.width = '240px';
     await wait(0);

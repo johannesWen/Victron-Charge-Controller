@@ -64,6 +64,8 @@ Check [Grid setpoints](reference/grid-setpoints.md) to interpret the target, and
 
 ![Plan card with electricity prices and active schedule slots](assets/screenshots/plan_card.png)
 
+Select **Legend** at the right of the **Today** row to see what the colors, patterns and lines mean for both days. The legend follows the selected **Price** or **PV forecast** view.
+
 With an import or export price formula configured, the Plan card’s **Price** view shows two plots per day. **Import · Charging** shows the import forecast, charging cutoff and selected charging intervals. **Export · Discharging** shows the corresponding export values. For example, a fixed export formula of `100` appears at 100 ct/kWh for every interval with an export price. The highlighted intervals show when discharge is planned. The plots align by time. Each direction uses its own ct/kWh scale across Today and Tomorrow. Hover over or tap an hour to see both prices and the planned action for each interval. Missing prices appear as gaps.
 
 Without a price formula, Price view shows one combined plot per day. If a separate export sensor is selected, discharge bars use its price.
