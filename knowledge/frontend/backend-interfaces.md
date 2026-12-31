@@ -10,7 +10,11 @@ Standard controls use HA entity services. See [services and entities](../integra
 
 For Battery Power Control, Grid Consumer and Measured Grid Import Limit, `_powerSource` reads [switch attributes](../../custom_components/victron_charge_control/switch.py). Check `source_available` for battery and consumer power and `grid_source_available` for the import limit. Native GX inputs need no HA sensor mirror. Recheck before enabling, accept zero watts and allow an enabled switch to be turned off during a reading outage. The [card tests](../../frontend/test/overview-card.test.mjs) cover an outage between render and click.
 
+`ha-switch` changes its own checked property before dispatching `change`. Read the requested state, restore the HA value and ignore duplicate requests for the current state. An arrow key can request the state already shown. Verify rejected calls and unavailable readings in the [browser fixture](../../frontend/test/dashboard-controls.browser.html).
+
 ## Schedule edits
+
+The [text entities](../../custom_components/victron_charge_control/text.py) replace a complete list of blocked or replan hours on each write. Serialize writes per entity. While waiting, keep subsequent selections and removals separate so a failed write cannot replay a rejected edit. The latest accepted list bridges a delayed state update until confirmation or expiry. After success or rejection, apply queued clicks to a newer Home Assistant list when available, ignoring delayed echoes of earlier lists. These recurring hours are independent of fixed plan and individual slot edits.
 
 [Plan sensor attributes](../../custom_components/victron_charge_control/sensor.py) carry the structured periods used by [normalizePlan](../../frontend/src/solar-forecast.mjs). [Local hour labels](../domain/scheduling.md) can repeat and an hour can contain several priced periods. Preserve the absolute start and end through picker selection. Revalidate against live data before applying an edit, including price availability, expiry and changed bounds.
 
@@ -34,7 +38,7 @@ that spans adjacent hours because an edit cannot target only its visible part.
 
 [Marker requests](../../custom_components/victron_charge_control/marker_api.py) use authenticated HA HTTP calls for private notes. [Downloads](../../frontend/src/recording-export.mjs) use `fetchWithAuth` on `/api/victron_charge_control/export`. Keep private details out of generic error banners.
 
-[History](../domain/energy-accounting.md) uses HA's own `recorder/statistics_during_period` for the grid cost and revenue or import and export pair. It requests `change` and `sum`, retrying with `sum` only. Preserve the preceding baseline for deltas and ignore replies for obsolete range keys.
+[History](../domain/energy-accounting.md) uses HA's own `recorder/statistics_during_period` for the grid cost and revenue or import and export pair. It requests `change` and `sum`, retrying with `sum` only. Preserve the preceding baseline for deltas. Only the current request may retry or publish a result, even if an earlier refresh used the same range key.
 
 ## Verification
 

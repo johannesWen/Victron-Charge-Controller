@@ -687,3 +687,33 @@ test('Price respects the explicit formula flag, missing sides or days even with 
   assert.match(flush(), /No EPEX price data available/);
   assert.equal(priceCharts(flush()).length, 0);
 });
+
+test('A rejected formula stays editable with an inline error after the header alert expires', async () => {
+  const { card, connect, push, flush, formulaField, advance, timers } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  push({ ...card.hass.states, 'text.garage_buy_price': { state: '15' } },
+    { callService: async () => { throw new Error('private-error'); } });
+  connect();
+  const field = () => card._renderPriceFormulaField('buy_price', 'Import price formula');
+  const fire = (name, event) => {
+    const { strings, values } = formulaField();
+    return values[strings.findIndex(part => part.endsWith('@' + name + '='))](event);
+  };
+  field();
+  fire('input', { target: { value: 'price / 0' } });
+  await fire('blur');
+  flush();
+  assert.match(field(), /\.value=price \/ 0/);
+  assert.match(field(), /role="alert".*Could not save/);
+  assert.doesNotMatch(field(), /private-error/);
+  card.isConnected = false;
+  card.disconnectedCallback();
+  flush();
+  assert.equal(timers.size, 0, 'detached cards must not rearm the alert timer');
+  advance(7000);
+  assert.doesNotMatch(flush(), /Service call failed/);
+  assert.match(field(), /Could not save/);
+  fire('keydown', { key: 'Escape', preventDefault() {} });
+  assert.match(field(), /\.value=15/);
+  assert.doesNotMatch(field(), /Could not save/);
+});

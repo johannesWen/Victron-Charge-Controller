@@ -76,6 +76,13 @@
         <option value="discharge">Discharge</option>
       </select>
     </label>
+    <label>Power readings
+      <select id="powerSelect">
+        <option value="zero">0 W</option>
+        <option value="unavailable">Unavailable</option>
+        <option value="missing">Not configured</option>
+      </select>
+    </label>
     <button id="showFixed">Show Fixed Plan</button>
   </div>
 
@@ -131,21 +138,25 @@
         const checked = this.checked;
         this.shadowRoot.innerHTML = `
           <style>
-            :host { display: inline-block; cursor: pointer; }
-            .track { width: 36px; height: 20px; border-radius: 10px;
+            :host { display: inline-flex; }
+            .track:disabled { opacity: .4; cursor: not-allowed; }
+            .track { width: 48px; height: 24px; border-radius: 12px; border: 0; cursor: pointer;
               background: ${checked ? 'var(--primary-color, #03a9f4)' : '#ccc'};
               position: relative; transition: background 0.2s; }
             .thumb { width: 16px; height: 16px; border-radius: 50%;
-              background: #fff; position: absolute; top: 2px;
-              left: ${checked ? '18px' : '2px'};
+              background: #fff; position: absolute; top: 4px;
+              left: ${checked ? '28px' : '4px'};
               transition: left 0.2s; box-shadow: 0 1px 3px rgba(0,0,0,0.3); }
           </style>
-          <div class="track"><div class="thumb"></div></div>`;
+          <button type="button" class="track" ${this.disabled ? 'disabled' : ''}><span class="thumb"></span></button>`;
         this.shadowRoot.querySelector('.track').addEventListener('click', () => {
+          if (this.disabled) return;
           this.checked = !this.checked;
           this.dispatchEvent(new Event('change'));
         });
       }
+      get disabled() { return !!this._disabled; }
+      set disabled(value) { this._disabled = Boolean(value); this._render(); }
       get checked() { return this._checked || false; }
       set checked(v) { this._checked = Boolean(v); this._render(); }
     }
@@ -220,7 +231,8 @@
       // switches
       [e('switch','charge_allowed')]:           { state: 'on', attributes: {} },
       [e('switch','discharge_allowed')]:        { state: 'on', attributes: {} },
-      [e('switch','measured_grid_import_limit')]: { state: 'off', attributes: { grid_source_entity: 'sensor.grid_power' } },
+      [e('sensor','grid_feed_in_status')]:      { state: 'default', attributes: {} },
+      [e('switch','relative_auto_mode')]:      { state: 'off', attributes: {} },
       [e('switch','grid_feed_in_control')]:     { state: 'on', attributes: {} },
       [e('switch','control_dc_coupled_feed_in')]: { state: 'off', attributes: {} },
       // numbers – charge/discharge
@@ -244,6 +256,9 @@
       [e('number','grid_feed_in_price_threshold')]:   { state: '10', attributes: { min: -50, max: 100, step: 0.5 } },
       [e('number','default_max_grid_feed_in')]:       { state: '5000', attributes: { min: 0, max: 10000, step: 100 } },
       [e('number','reduced_max_grid_feed_in')]:       { state: '2000', attributes: { min: 0, max: 10000, step: 100 } },
+      [e('text','buy_price')]:                 { state: '', attributes: {} },
+      [e('text','sell_price')]:                { state: '', attributes: {} },
+      [e('text','replan_hours')]:              { state: '14', attributes: {} },
       // text – blocked hours
       [e('text','blocked_charging_hours')]:     { state: '9, 10', attributes: {} },
       [e('text','blocked_discharging_hours')]:  { state: '8, 10', attributes: {} },
@@ -254,6 +269,25 @@
       }, active: 1 } },
       [EID('select','active_fixed_plan')]:      { state: '1', attributes: { options: ['off', '1', '2'] } },
     };
+
+    function setPowerReadings(mode) {
+      const configured = mode !== 'missing';
+      const available = mode === 'zero';
+      for (const [key, prefix, source] of [
+        ['battery_power_control', '', null],
+        ['grid_consumer', '', 'sensor.ev_power'],
+        ['measured_grid_import_limit', 'grid_', 'sensor.grid_power'],
+      ]) {
+        const id = e('switch', key);
+        states[id] = { state: states[id]?.state ?? 'off', attributes: {
+          [prefix + 'source_configured']: configured,
+          [prefix + 'source_available']: available,
+          [prefix + 'source_entity']: configured ? source : null,
+          [prefix + 'power_w']: available ? 0 : null,
+        } };
+      }
+    }
+    setPowerReadings('zero');
 
     // ── Logging helper ──────────────────────────
     const logEl = document.getElementById('log');
@@ -375,6 +409,12 @@
     document.getElementById('cardContainer').appendChild(card);
 
     // ── Toolbar controls ────────────────────────
+    document.getElementById('powerSelect').addEventListener('change', ev => {
+      states = { ...states };
+      setPowerReadings(ev.target.value);
+      hass.states = states;
+      card.hass = { ...hass };
+    });
     document.getElementById('viewSelect').addEventListener('change', (ev) => {
       card.setConfig({ ...card.config, view: ev.target.value });
     });

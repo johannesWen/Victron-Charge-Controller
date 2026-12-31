@@ -21,6 +21,7 @@ window.messageResults = (async () => {
       'sensor.garage_grid_feed_in_status': { state: 'default' },
       'sensor.garage_desired_action': { state: 'idle' },
     },
+    async callService() {},
     async callWS({ type }) {
       assert(type.endsWith('/gx_control_status'), 'only the GX poll is expected');
       return status;
@@ -34,6 +35,20 @@ window.messageResults = (async () => {
   };
   try {
     await refresh();
+    const gx = () => root.querySelector('.fold');
+    assert(!gx().open, 'GX status starts collapsed');
+    gx().querySelector('summary').click();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    const previous = status;
+    status = null;
+    await refresh();
+    assert(!root.querySelector('.gx-readings'), 'old GX measurements are removed');
+    status = previous;
+    await refresh();
+    assert(gx().open, 'GX status stays open across failed reads');
+    root.querySelector('[data-mode="off"]').click();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    assert(gx().open, 'selecting a mode preserves the GX section');
     const button = root.querySelector('.message-button');
     const dialog = root.querySelector('dialog');
     assert(!dialog.open && !dialog.getClientRects().length, 'messages take no space initially');

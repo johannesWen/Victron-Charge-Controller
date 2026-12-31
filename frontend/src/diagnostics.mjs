@@ -247,7 +247,8 @@ function counts(row) {
 }
 
 export class DiagnosticsView {
-  constructor(callWS, callApi, requestUpdate, connection, fetchWithAuth) {
+  constructor(callWS, callApi, requestUpdate, connection, fetchWithAuth, folds = {}) {
+    this.folds = folds;
     this.exports = new RecordingExport(fetchWithAuth, requestUpdate);
     this.callApi = callApi;
     this.callWS = callWS;
@@ -529,7 +530,7 @@ export class DiagnosticsView {
     const label = armed ? 'Disarm automatic recording' : needsRing
       ? `Enable ${minutes} min ring and arm` : 'Arm automatic recording';
     return html`
-      <details class="fold">
+      <details class="fold" data-fold="automatic" ?open=${this.folds.automatic}>
         <summary><ha-icon icon="mdi:lightning-bolt-outline"></ha-icon>Automatic recording
           <span>${armed ? 'Armed' : 'Off'}</span>
         </summary>
@@ -555,7 +556,7 @@ export class DiagnosticsView {
 
   retention(settings) {
     return html`
-      <details class="fold">
+      <details class="fold" data-fold="storage" ?open=${this.folds.storage}>
         <summary><ha-icon icon="mdi:database-outline"></ha-icon>Recording storage limits
           <span>${settings.storage_limit_mb} MB</span>
         </summary>
@@ -650,13 +651,13 @@ export class DiagnosticsView {
           ${status.active || settings.ring_enabled ? this.marker() : nothing}
         </div>
         ${message ? html`<p role="alert">${message}</p>` : nothing}
-        <details class="fold">
+        <details class="fold" data-fold="recent" ?open=${this.folds.recent}>
           <summary><ha-icon icon="mdi:history"></ha-icon>Recent history
             <span>${settings.ring_enabled ? duration(status.ring_coverage_seconds) : 'Off'}</span>
           </summary>
           ${this.history(settings, status)}
         </details>
-        <details class="fold">
+        <details class="fold" data-fold="saved" ?open=${this.folds.saved}>
           <summary><ha-icon icon="mdi:folder-outline"></ha-icon>Saved recordings
             <span>${recordings.length} · ${size(status.storage_bytes)}</span>
           </summary>

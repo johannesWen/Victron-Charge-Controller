@@ -90,7 +90,7 @@ Use the second page of the Plan card to edit [fixed plans](operating-guides/fixe
 
 ![History card showing costs and revenue](assets/screenshots/costs_card.png)
 
-Select **EUR** for cost and revenue or **kWh** for import and export. Choose a day, week, month, or year and use the period arrows to see earlier data. The summary shows the two totals for the period and their difference, labeled **Net**. Tap or click a bar to inspect a single interval.
+Select **EUR** for cost and revenue or **kWh** for import and export. If one pair of sensors is missing, you can still select the other pair. Choose a day, week, month, or year and use the period arrows to see earlier data. The summary shows the two totals for the period and their difference, labeled **Net**. Tap or click a bar to inspect a single interval.
 
 See [Cost and energy tracking](operating-guides/cost-and-energy-tracking.md) for the required meters and how negative prices contribute to cost or revenue.
 
@@ -100,7 +100,13 @@ See [Cost and energy tracking](operating-guides/cost-and-energy-tracking.md) for
 
 Open the relevant group to adjust SOC limits, charge and discharge power, Auto scheduling thresholds, grid setpoint bounds, feed-in limits, or [price formulas](operating-guides/epex-price-formulas.md). Use [Defaults](reference/defaults.md) to check initial values and the allowed power ranges.
 
-**Battery Power Control**, **Grid Consumer** and **Measured Grid Import Limit** require an available power reading to switch on from the card. If the reading disappears, you can still switch the function off. Hover over the setting name to see the entity ID of an external meter or load sensor.
+**Battery Power Control**, **Grid Consumer** and **Measured Grid Import Limit** require an available power reading to switch on from the card. If the reading disappears, you can still switch the function off. Switches show the state reported by Home Assistant. Tap or hover over the setting name to see the entity ID of an external meter or load sensor.
+
+Hold a slider for one second, drag it and release to save. Each drag needs a new hold. With a keyboard, use the arrow keys to preview a value, then press Enter to save or Escape to cancel. Leaving the slider cancels a keyboard preview. An unavailable value appears as a dash and disables the slider.
+
+If Home Assistant rejects a price formula, the field keeps your draft and displays an error. Correct the formula and press Enter or leave the field to retry. Press Escape in the field to discard the draft.
+
+You can select several **Blocked Hours** or **Replan Hours** in succession. The card sends changes to each list in order. Check the selected hours after a failed save.
 
 ## Diagnostics
 

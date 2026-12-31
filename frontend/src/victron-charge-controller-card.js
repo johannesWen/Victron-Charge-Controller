@@ -49,6 +49,7 @@ const FEED_IN_META = {
   reduced: { icon: 'mdi:transmission-tower-off',      label: 'Reduced' },
 };
 
+const isSliderValue = value => typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value));
 const gxAge = seconds => Number.isFinite(seconds) ? `${Math.max(0, Math.floor(seconds))} s` : null;
 function gxFirstModeBlocked(status) {
   return !!(status.requires_manual_activation || status.resume_mode) && status.required_unavailable?.length > 0;
@@ -90,7 +91,7 @@ const HELP_TEXT = {
       'Example: click Relative beside the switch to learn how a price difference changes the times Auto selects.',
     ] },
     { heading: 'Change a setting', items: [
-      'Press and hold a slider knob to unlock it, then move it to the value you want. Its help dialog shows the smallest value, largest value and step size.',
+      'Press and hold a slider knob to unlock it, then move it and release to save. With the keyboard, use the arrows to preview, Enter to save or Escape to cancel. Its help dialog shows the smallest value, largest value and step size.',
       'Example: Charge Duration moves in 0.25-hour steps. A value of 1.5 h means 1 hour and 30 minutes.',
       'Set Buy price for grid imports and Sell price for grid exports in ct/kWh. Press Enter or leave the field to save. Clear either field to use the EPEX spot price with that direction�s formula.',
       'Choose a mode to decide when the controller runs. Auto chooses times by price and Manual follows your choices in the Plan card. Both use the permission switches for scheduled Charge and Discharge. Battery level limits apply in every active mode.',
@@ -435,14 +436,15 @@ class VictronChargeControllerCard extends LitElement {
 
   constructor() {
     super();
-    this._sliderHoldTimers = new WeakMap();
-    this._sliderUnlocked = new WeakSet();
+    this._sliderEdit = null;
     // Threshold drag state
     this._thresholdDrag = null;
     this._thresholdHoldTimer = null;
     this._onThresholdPointerMoveBound = this._onThresholdPointerMove.bind(this);
     this._onThresholdPointerUpBound = this._onThresholdPointerUp.bind(this);
     this._onThresholdTouchMoveBound = this._onThresholdTouchMove.bind(this);
+    // Blocked and replan hours are whole-list text entities with independent acknowledgements.
+    this._hourEdits = {};
     // Pending threshold edits (until HA confirms them or the write fails)
     this._pendingThresholds = {};
     this._lastThresholdContext = null;
@@ -488,6 +490,7 @@ class VictronChargeControllerCard extends LitElement {
     this._priceFormulaDrafts = {};
     this._warnedMissingFixedPlans = false;
     this._planChartMode = 'price';
+    this._folds = {};
     this._gxStatus = null;
     this._gxPoller = new WebSocketPoller(
       () => this._callWS({ type: 'victron_charge_control/gx_control_status' }),
@@ -503,6 +506,7 @@ class VictronChargeControllerCard extends LitElement {
       this.requestUpdate();
     });
     this._onForecastVisibilityBound = () => {
+      if (document.hidden) this._finishSlider();
       this._syncPolling();
       this._syncPlanTimers();
       if (!document.hidden) this.requestUpdate();
@@ -514,7 +518,11 @@ class VictronChargeControllerCard extends LitElement {
   set hass(value) {
     const previousSnapshot = this._integrationSnapshot;
     const previousContext = this._hassContext;
-    if (this._hass?.connection !== value?.connection || value?.connected === false) this._gxStatus = null;
+    if (this._hass?.connection !== value?.connection || value?.connected === false) {
+      this._gxStatus = null;
+      this._hourEdits = {};
+      this._finishSlider();
+    }
     this._hass = value;
     const snapshot = this._getIntegrationSnapshot();
     const context = [value?.connection, value?.connection?.connected, value?.connected,
@@ -532,6 +540,7 @@ class VictronChargeControllerCard extends LitElement {
           || !this._thresholdContextMatches(dragContext, type)) this._finishThresholdDrag(false);
       }
     }
+    if (this._sliderEdit && !this._sliderCurrent(this._sliderEdit)) this._finishSlider();
     this._hassContext = context;
     if (this.config?.view !== 'plan' || changed || !previousContext
       || context.some((item, index) => item !== previousContext[index])) {
@@ -557,9 +566,18 @@ class VictronChargeControllerCard extends LitElement {
     this.requestUpdate();
   }
 
+  willUpdate() {
+    // Native toggle events are deferred. Capture the current selection before
+    // a failed poll removes the details elements and their stale contents.
+    for (const section of this.renderRoot.querySelectorAll('details[data-fold]')) {
+      this._folds[section.dataset.fold] = section.open;
+    }
+  }
+
   updated() {
     this._syncPolling();
     this._syncPlanTimers();
+    if (this._sliderEdit?.input.isConnected === false) this._finishSlider();
     if (this.isConnected === false) this._chartPeriods = {};
     if (this._pickerBar && (this.config?.view !== 'plan' || this._planPage !== 'auto')) this._closePicker();
   }
@@ -580,7 +598,7 @@ class VictronChargeControllerCard extends LitElement {
     if (diagnostics && !this._diagnostics) {
       this._diagnostics = new DiagnosticsView(
         message => this._callWS(message), (...args) => this.hass.callApi(...args), () => this.requestUpdate(), connection,
-        (...args) => this.hass.fetchWithAuth(...args),
+        (...args) => this.hass.fetchWithAuth(...args), this._folds,
       );
     }
   }
@@ -599,7 +617,8 @@ class VictronChargeControllerCard extends LitElement {
     clearTimeout(this._pendingExpiryTimer);
     this._pendingExpiryTimer = null;
     if (!active) return;
-    const pendings = [...Object.values(this._pendingFixedPlanNames),
+    const pendings = [...Object.values(this._hourEdits).filter(edit => !edit.saving),
+      ...Object.values(this._pendingFixedPlanNames),
       ...Object.values(this._pendingFixedPlanHours).flatMap(Object.values),
       ...Object.values(this._pendingPlanActions), this._pendingActiveFixedPlan].filter(Boolean);
     if (pendings.length) this._pendingExpiryTimer = setTimeout(() => {
@@ -611,6 +630,8 @@ class VictronChargeControllerCard extends LitElement {
 
   disconnectedCallback() {
     super.disconnectedCallback();
+    this._finishSlider();
+    this._hourEdits = {};
     this._forecastPoller.stop();
     this._gxPoller.stop();
     this.renderRoot?.querySelector?.('.message-dialog')?.close();
@@ -640,6 +661,8 @@ class VictronChargeControllerCard extends LitElement {
   // ── Lovelace lifecycle ──────────────────────────────────
 
   setConfig(config) {
+    this._finishSlider();
+    this._hourEdits = {};
     if (this._pickerBar) this._closePicker();
     this._entityAliases = {};
     this._integrationSnapshot = null;
@@ -748,33 +771,48 @@ class VictronChargeControllerCard extends LitElement {
     const draft = this._priceFormulaDrafts[key];
     if (!draft || draft.saving) return;
     draft.saving = true;
+    let saved = false;
+    const message = 'Could not save the price formula. Check the expression and try again.';
     if (this._priceFormulaState(key) !== null) {
       const value = draft.value.trim();
-      await this._callService('text', 'set_value', {
+      saved = await this._callService('text', 'set_value', {
         entity_id: this._eid('text', key),
         value: DECIMAL_COMMA.test(value) ? value.replace(',', '.') : value,
-      }, undefined, 'Could not save the price formula. Check the expression and try again.');
+      }, undefined, message);
     }
     // A later edit may have started while the service call was pending.
     if (this._priceFormulaDrafts[key] === draft) {
-      delete this._priceFormulaDrafts[key];
+      if (saved) delete this._priceFormulaDrafts[key];
+      else this._priceFormulaDrafts[key] = { value: draft.value, error: message };
       this.requestUpdate();
     }
   }
 
   _renderPriceFormulaField(key, label) {
     const value = this._priceFormulaState(key);
+    const draft = this._priceFormulaDrafts[key];
     return html`
       <label class="price-formula-field">
         <span>${label} (ct/kWh)</span>
         <input type="text" autocapitalize="off" spellcheck="false"
-          .value=${live(value === null ? '' : this._priceFormulaDrafts[key]?.value ?? value)}
+          .value=${live(draft?.value ?? value ?? '')}
+          aria-invalid=${!!draft?.error} aria-describedby=${draft?.error ? key : nothing}
           ?disabled=${value === null} placeholder=${value === null ? 'Unavailable' : 'Market price'}
           @input=${({ target }) => {
             this._priceFormulaDrafts[key] = { value: target.value };
+            if (draft?.error) this.requestUpdate();
           }}
           @blur=${() => this._savePriceFormula(key)}
-          @keydown=${e => { if (e.key === 'Enter' && !e.isComposing) e.target.blur(); }}>
+          @keydown=${e => {
+            if (e.isComposing) return;
+            if (e.key === 'Enter') e.target.blur();
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              delete this._priceFormulaDrafts[key];
+              this.requestUpdate();
+            }
+          }}>
+        ${draft?.error ? html`<small id=${key} role="alert">${draft.error}</small>` : nothing}
       </label>`;
   }
 
@@ -809,13 +847,15 @@ class VictronChargeControllerCard extends LitElement {
     }, onFail);
   }
 
-  _toggleSwitch(key) {
+  _changeSwitch(key, input) {
+    const requested = input.checked;
     const state = this._val('switch', key);
-    if (state !== 'on' && state !== 'off') return;
-    const on = state === 'on';
-    if (!on && ['battery_power_control', 'grid_consumer', 'measured_grid_import_limit'].includes(key)
+    // ha-switch changes its own property before dispatching change. Only HA confirms the new state.
+    input.checked = state === 'on';
+    if (input.disabled || typeof requested !== 'boolean' || !['on', 'off'].includes(state) || requested === input.checked) return;
+    if (requested && ['battery_power_control', 'grid_consumer', 'measured_grid_import_limit'].includes(key)
       && this._powerSource(key).disabled) return;
-    this._callService('switch', on ? 'turn_off' : 'turn_on', {
+    return this._callService('switch', requested ? 'turn_on' : 'turn_off', {
       entity_id: this._eid('switch', key),
     });
   }
@@ -907,6 +947,14 @@ class VictronChargeControllerCard extends LitElement {
   // ── Fixed-plan helpers ──────────────────────────────────
 
   _clearStalePendings() {
+    for (const [key, edit] of Object.entries(this._hourEdits)) {
+      const current = this._hourState(key);
+      if (current === null || edit.id !== this._eid('text', key)
+        || (!edit.saving && (current === edit.value || !edit.earlier.has(current)
+          || Date.now() - edit.ts >= PENDING_MAX_AGE_MS))) {
+        delete this._hourEdits[key];
+      }
+    }
     // A coordinator push is atomic: when last_schedule_update changes, the
     // plan data in the same hass update already reflects it. Any schedule
     // recalculation (Recalculate button, replan hour, service edit) bumps
@@ -1190,22 +1238,55 @@ class VictronChargeControllerCard extends LitElement {
     });
   }
 
-  _toggleBlockedHour(type, hour) {
-    const key = type === 'charging'
-      ? 'blocked_charging_hours'
-      : 'blocked_discharging_hours';
-    this._toggleHour(key, hour);
+  _hourState(key) {
+    const value = this._val('text', key);
+    return value == null || value === 'unavailable' || value === 'unknown' ? null : value;
   }
 
-  _toggleHour(key, hour) {
-    const current = this._parseHours(this._val('text', key));
-    const updated = current.includes(hour)
-      ? current.filter(h => h !== hour)
-      : [...current, hour].sort((a, b) => a - b);
-    this._callService('text', 'set_value', {
-      entity_id: this._eid('text', key),
-      value: updated.join(', '),
-    });
+  _selectedHours(edit) {
+    const hours = new Set(this._parseHours(edit.value));
+    for (const [hour, selected] of edit.queued) {
+      if (selected) hours.add(hour);
+      else hours.delete(hour);
+    }
+    return [...hours].sort((a, b) => a - b);
+  }
+
+  async _toggleHour(key, hour) {
+    const current = this._hourState(key);
+    if (current === null) return;
+    // text.set_value replaces the entire list. Serialize writes per entity and
+    // retain clicks made while waiting as explicit selections, including removals.
+    const edit = this._hourEdits[key] ??= {
+      id: this._eid('text', key), value: current, queued: new Map(), earlier: new Set(),
+    };
+    edit.queued.set(hour, !this._selectedHours(edit).includes(hour));
+    this.requestUpdate();
+    if (edit.saving) return;
+    edit.saving = true;
+    while (edit.queued.size) {
+      if (edit.id !== this._eid('text', key) || this._hourState(key) === null) {
+        delete this._hourEdits[key];
+        break;
+      }
+      const previous = edit.value;
+      edit.value = this._selectedHours(edit).join(', ');
+      edit.queued.clear();
+      if (edit.value === previous) break;
+      const saved = await this._callService('text', 'set_value', { entity_id: edit.id, value: edit.value });
+      if (this._hourEdits[key] !== edit) return;
+      // Base queued clicks on fresh HA changes, ignoring late echoes of older lists.
+      if (saved) edit.earlier.add(previous);
+      else edit.value = previous;
+      const latest = this._hourState(key);
+      if (latest !== null && latest !== edit.value && !edit.earlier.has(latest)) {
+        edit.earlier.add(edit.value);
+        edit.value = latest;
+      }
+    }
+    edit.saving = false;
+    edit.ts = Date.now();
+    this.requestUpdate();
   }
 
   _planTimeZone() {
@@ -1276,7 +1357,7 @@ class VictronChargeControllerCard extends LitElement {
   _renderHelpLabel(label, key, className = 'control-label', unit = null, source = '') {
     return html`<button type="button" class="${className} setting-help-label"
       aria-label=${`Help for ${label}`} aria-description=${source || nothing} title=${source || nothing} aria-haspopup="dialog"
-      @click=${(e) => this._openHelp({ key, label, unit }, e.currentTarget)}
+      @click=${(e) => this._openHelp({ key, label, unit, source }, e.currentTarget)}
     >${label}</button>`;
   }
 
@@ -1324,9 +1405,9 @@ class VictronChargeControllerCard extends LitElement {
           aria-label=${disabledReason ? `${label}: ${disabledReason}` : nothing}>
           <ha-switch
             aria-label=${label}
-            .checked=${on}
+            .checked=${live(on)}
             .disabled=${disabled}
-            @change=${() => { if (!disabled) this._toggleSwitch(switchKey); }}
+            @change=${e => this._changeSwitch(switchKey, e.currentTarget)}
           ></ha-switch>
         </span>
       </div>`;
@@ -1390,9 +1471,9 @@ class VictronChargeControllerCard extends LitElement {
               ${this._renderHelpLabel(label, key, 'control-label', null, source)}
               <ha-switch
                 aria-label=${label}
-                .checked=${on}
+                .checked=${live(on)}
                 .disabled=${disabled}
-                @change=${() => { if (!disabled) this._toggleSwitch(key); }}
+                @change=${e => this._changeSwitch(key, e.currentTarget)}
               ></ha-switch>
             </div>
           `;
@@ -1413,126 +1494,121 @@ class VictronChargeControllerCard extends LitElement {
         <div class="plan-control-toggle">
           <ha-icon icon="mdi:battery-plus"></ha-icon>
           <span class="plan-control-label">Charge allowed</span>
-          <ha-switch
-            .checked=${chargeOn}
-            @change=${() => this._toggleSwitch('charge_allowed')}
+          <ha-switch aria-label="Charge Allowed"
+            .checked=${live(chargeOn)}
+            .disabled=${!['on', 'off'].includes(charge.state)}
+            @change=${e => this._changeSwitch('charge_allowed', e.currentTarget)}
           ></ha-switch>
         </div>
         <div class="plan-control-toggle">
           <ha-icon icon="mdi:battery-minus"></ha-icon>
           <span class="plan-control-label">Discharge allowed</span>
-          <ha-switch
-            .checked=${dischargeOn}
-            @change=${() => this._toggleSwitch('discharge_allowed')}
+          <ha-switch aria-label="Discharge Allowed"
+            .checked=${live(dischargeOn)}
+            .disabled=${!['on', 'off'].includes(discharge.state)}
+            @change=${e => this._changeSwitch('discharge_allowed', e.currentTarget)}
           ></ha-switch>
         </div>
       </div>
     `;
   }
 
-  _renderSlider(label, numberKey, unit = '', disabled = false) {
-    const obj = this._state('number', numberKey);
+  _renderSlider(label, key, unit = '') {
+    const obj = this._state('number', key);
     if (!obj) return nothing;
-    const value = parseFloat(obj.state);
-    const { min, max, step } = this._sliderLimits(numberKey);
+    const available = isSliderValue(obj.state);
+    const { min, max, step } = this._sliderLimits(key);
+    const edit = this._sliderEdit?.key === key ? this._sliderEdit : null;
+    const value = edit?.value ?? (available ? String(Number(obj.state)) : String(min));
+    const position = max > min ? (Number(value) - min) / (max - min) : 0;
     return html`
       <div class="control-row slider-row">
-        ${this._renderHelpLabel(label, numberKey, 'control-label', unit)}
+        ${this._renderHelpLabel(label, key, 'control-label', unit)}
         <div class="slider-wrap">
           <div class="slider-container">
             <input type="range"
-              aria-label=${label}
+              aria-label=${label} aria-description="Hold to drag. Use arrows to preview, Enter to save, Escape to cancel."
+              class=${edit?.unlocked ? 'unlocked' : ''}
               min=${min} max=${max} step=${step}
-              .value=${String(value)}
-              .disabled=${disabled}
-              @input=${(e) => this._onSliderInput(e, unit)}
-              @change=${(e) => this._onSliderChange(e, numberKey)}
-              @pointerdown=${(e) => this._onSliderPointerDown(e)}
-              @pointerup=${(e) => this._onSliderPointerUp(e)}
-              @pointercancel=${(e) => this._onSliderPointerUp(e)}
+              .value=${live(value)}
+              .disabled=${!available}
+              @input=${e => this._previewSlider(e.target, key)}
+              @keydown=${e => this._sliderKey(e, key)}
+              @blur=${e => this._finishSlider(e.target)}
+              @pointerdown=${e => this._startSlider(e.target, key, e.pointerId)}
+              @pointerup=${e => this._finishSlider(e.target, true, e.pointerId)}
+              @pointercancel=${e => this._finishSlider(e.target, false, e.pointerId)}
+              @lostpointercapture=${e => this._finishSlider(e.target, false, e.pointerId)}
             />
-            <span class="slider-tooltip" style="display:none;"></span>
-            <div class="slider-hold-progress"></div>
+            ${edit?.unlocked ? html`<span class="slider-tooltip" style=${`left:calc(${position * 100}% + ${(0.5 - position) * 16}px)`}>${value}${unit}</span>` : nothing}
+            <div class="slider-hold-progress ${edit ? edit.unlocked ? 'done' : 'active' : ''}"></div>
           </div>
-          <span class="slider-value">${value}${unit}</span>
+          <span class="slider-value">${available ? value + unit : '–'}</span>
         </div>
+        ${edit?.keyboard ? html`<small>Enter to save · Escape to cancel</small>` : nothing}
       </div>`;
   }
 
-  _onSliderPointerDown(e) {
-    const input = e.target;
-    if (input.disabled) return;
-    // Store the original value to restore if not unlocked
-    input.dataset.lockedValue = input.value;
-    // Prevent the slider from moving until held long enough
-    if (!this._sliderUnlocked.has(input)) {
-      const progress = input.parentElement.querySelector('.slider-hold-progress');
-      progress.classList.add('active');
-      this._sliderHoldTimers.set(input, setTimeout(() => {
-        if (input.disabled) return;
-        this._sliderUnlocked.add(input);
-        input.classList.add('unlocked');
-        progress.classList.remove('active');
-        progress.classList.add('done');
-        // Brief haptic-like visual pulse
-        input.parentElement.classList.add('slider-activated');
-        setTimeout(() => input.parentElement.classList.remove('slider-activated'), 200);
-      }, 1000));
+  _sliderCurrent(edit) {
+    const { min, max, step } = this._sliderLimits(edit.key);
+    return !edit.input.disabled && this._eid('number', edit.key) === edit.id
+      && this._val('number', edit.key) === edit.initial
+      && min === edit.min && max === edit.max && step === edit.step
+      && (!edit.key.endsWith('_price_threshold') || edit.relative === this._relativeAutoMode());
+  }
+
+  _startSlider(input, key, pointerId) {
+    this._finishSlider();
+    const initial = this._val('number', key);
+    if (input.disabled || !isSliderValue(initial)) return;
+    const keyboard = pointerId == null;
+    const edit = this._sliderEdit = {
+      key, id: this._eid('number', key), input, pointerId, keyboard, unlocked: keyboard,
+      // A native range can round HA's value to its step even before the first input event.
+      initial, value: String(Number(initial)), ...this._sliderLimits(key), relative: this._relativeAutoMode(),
+    };
+    if (!keyboard) {
+      edit.timer = setTimeout(() => {
+        if (this._sliderEdit !== edit) return;
+        edit.unlocked = true;
+        this.requestUpdate();
+      }, 1000);
+    }
+    this.requestUpdate();
+  }
+
+  _sliderKey(e, key) {
+    if (e.key === 'Escape' || e.key === 'Enter') {
+      e.preventDefault();
+      this._finishSlider(e.target, e.key === 'Enter' && this._sliderEdit?.keyboard);
+    } else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) {
+      if (!this._sliderEdit) this._startSlider(e.target, key);
+      if (!this._sliderEdit?.keyboard) e.preventDefault();
     }
   }
 
-  _onSliderPointerUp(e) {
-    const input = e.target;
-    const progress = input.parentElement.querySelector('.slider-hold-progress');
-    // Clear pending hold timer
-    const timer = this._sliderHoldTimers.get(input);
-    if (timer) {
-      clearTimeout(timer);
-      this._sliderHoldTimers.delete(input);
-    }
-    progress.classList.remove('active', 'done');
-    // If not unlocked, restore original value immediately
-    if (!this._sliderUnlocked.has(input)) {
-      if (input.dataset.lockedValue !== undefined) {
-        input.value = input.dataset.lockedValue;
-      }
-    }
-    // Don't re-lock here — let _onSliderChange commit first, then re-lock
-  }
-
-  _onSliderInput(e, unit) {
-    const input = e.target;
-    // If disabled or not unlocked, revert to the saved value.
-    if (input.disabled || !this._sliderUnlocked.has(input)) {
-      if (input.dataset.lockedValue !== undefined) {
-        input.value = input.dataset.lockedValue;
-      }
+  _previewSlider(input, key) {
+    const edit = this._sliderEdit;
+    if (edit?.input !== input || !edit.unlocked || !this._sliderCurrent(edit)) {
+      input.value = this._val('number', key);
       return;
     }
-    const tooltip = input.parentElement.querySelector('.slider-tooltip');
-    const val = input.value;
-    const min = parseFloat(input.min);
-    const max = parseFloat(input.max);
-    const pct = (val - min) / (max - min);
-    tooltip.textContent = `${val}${unit}`;
-    tooltip.style.display = 'block';
-    tooltip.style.left = `calc(${pct * 100}% + ${(0.5 - pct) * 16}px)`;
+    edit.value = input.value;
+    this.requestUpdate();
   }
 
-  _onSliderChange(e, numberKey) {
-    const input = e.target;
-    const tooltip = input.parentElement.querySelector('.slider-tooltip');
-    tooltip.style.display = 'none';
-    const disabled = input.disabled;
-    // Commit if the slider was unlocked, then re-lock.
-    if (this._sliderUnlocked.has(input)) {
-      if (!disabled) this._setNumber(numberKey, input.value);
-      this._sliderUnlocked.delete(input);
-      input.classList.remove('unlocked');
-    } else if (input.dataset.lockedValue !== undefined) {
-      input.value = input.dataset.lockedValue;
+  _finishSlider(input, commit = false, pointerId) {
+    const edit = this._sliderEdit;
+    if (!edit || (input && input !== edit.input) || (pointerId != null && pointerId !== edit.pointerId)) return;
+    clearTimeout(edit.timer);
+    this._sliderEdit = null;
+    const value = Number(edit.value);
+    edit.input.value = this._val('number', edit.key);
+    if (commit && edit.unlocked && this._sliderCurrent(edit) && value !== Number(edit.initial)
+      && Number.isFinite(value) && value >= edit.min && value <= edit.max) {
+      this._setNumber(edit.key, value);
     }
-    if (disabled) input.value = this._val('number', numberKey);
+    this.requestUpdate();
   }
 
   // ── Threshold drag handlers ─────────────────────────────
@@ -1785,13 +1861,17 @@ class VictronChargeControllerCard extends LitElement {
   }
 
   _renderHourChips({ key, selected, activeClass = 'blocked', onClick }) {
-    const hours = selected ?? this._parseHours(key ? this._val('text', key) : null);
+    const current = key ? this._hourState(key) : null;
+    const edit = this._hourEdits[key];
+    const hours = selected ?? (edit ? this._selectedHours(edit) : this._parseHours(current));
     const toggle = onClick ?? (h => this._toggleHour(key, h));
     return html`
       <div class="hour-grid">
         ${HOURS.map(h => html`
           <button
             class="hour-chip ${hours.includes(h) ? activeClass : ''}"
+            aria-pressed=${hours.includes(h)}
+            ?disabled=${!!key && current === null}
             @click=${() => toggle(h)}
           >${String(h).padStart(2, '0')}</button>
         `)}
@@ -1919,8 +1999,9 @@ class VictronChargeControllerCard extends LitElement {
 
   _renderGxConnection() {
     const connected = this._gxStatus?.connected;
-    const label = connected === true ? 'GX online' : connected === false ? 'GX offline' : 'GX status unavailable';
-    const icon = connected === true ? 'mdi:lan-connect' : connected === false ? 'mdi:lan-disconnect' : 'mdi:lan-pending';
+    const [label, icon] = connected === true ? ['GX online', 'mdi:lan-connect']
+      : connected === false ? ['GX offline', 'mdi:lan-disconnect']
+      : ['GX status unavailable', 'mdi:lan-pending'];
     return html`<ha-icon class="gx-connection" data-connected=${connected ?? nothing}
       .icon=${icon} role="img" aria-label=${label} title=${label}></ha-icon>`;
   }
@@ -2014,7 +2095,7 @@ class VictronChargeControllerCard extends LitElement {
       </div>`;
     };
     return html`
-      <details class="fold">
+      <details class="fold" data-fold="gx" ?open=${this._folds.gx}>
         <summary><ha-icon icon="mdi:access-point"></ha-icon>GX status</summary>
         ${failed?.role === 'ram' && GX_COMMAND_STATES.includes(failed.state) ? html`
           <div>At stop · RAM ${failed.state} · Requested ${gxTarget('ram', failed.requested)}
@@ -2099,9 +2180,9 @@ class VictronChargeControllerCard extends LitElement {
               role=${relativeUnavailable ? 'group' : nothing}
               aria-label=${relativeUnavailable ? 'Relative Auto Mode switch is unavailable; absolute price settings are shown.' : nothing}>
               <ha-switch aria-label="Relative Auto Mode"
-                .checked=${relative}
+                .checked=${live(relative)}
                 .disabled=${relativeUnavailable}
-                @change=${() => { if (!relativeUnavailable) this._toggleSwitch('relative_auto_mode'); }}
+                @change=${e => this._changeSwitch('relative_auto_mode', e.currentTarget)}
               ></ha-switch>
             </span>
             ${this._renderHelpLabel('Relative', 'relative_auto_mode')}
@@ -2135,11 +2216,11 @@ class VictronChargeControllerCard extends LitElement {
       ${this._renderSection('Blocked Hours', 'mdi:clock-alert', html`
         <div class="blocked-group">
           ${this._renderHelpLabel('Charging', 'blocked_charging_hours', 'blocked-label')}
-          ${this._renderHourChips({ key: 'blocked_charging_hours', activeClass: 'blocked', onClick: h => this._toggleBlockedHour('charging', h) })}
+          ${this._renderHourChips({ key: 'blocked_charging_hours' })}
         </div>
         <div class="blocked-group">
           ${this._renderHelpLabel('Discharging', 'blocked_discharging_hours', 'blocked-label')}
-          ${this._renderHourChips({ key: 'blocked_discharging_hours', activeClass: 'blocked', onClick: h => this._toggleBlockedHour('discharging', h) })}
+          ${this._renderHourChips({ key: 'blocked_discharging_hours' })}
         </div>
       `)}
 
@@ -2891,7 +2972,9 @@ class VictronChargeControllerCard extends LitElement {
     const entityId1 = isEnergy ? this._eid('sensor', 'grid_energy_import') : this._eid('sensor', 'grid_energy_cost');
     const entityId2 = isEnergy ? this._eid('sensor', 'grid_energy_export') : this._eid('sensor', 'grid_energy_revenue');
 
-    this._costStatsState = { status: 'loading', key, points: [], error: null };
+    const loading = { status: 'loading', key, points: [], error: null };
+    this._costStatsState = loading;
+    if (this._tooltipBar?.chartId === 'history') this._tooltipBar = null;
     this.requestUpdate();
 
     const statsMessage = {
@@ -2906,12 +2989,12 @@ class VictronChargeControllerCard extends LitElement {
       ...statsMessage,
       types: ['change', 'sum'],
     })
-      .catch(() => this._callWS({
+      .catch(() => this._costStatsState === loading && this._callWS({
         ...statsMessage,
         types: ['sum'],
       }))
       .then((result) => {
-        if (this._costRange !== range || this._costStatsState.key !== key) return;
+        if (this._costStatsState !== loading) return;
         const points = this._buildCostPoints(result || {}, entityId1, entityId2, window);
         this._costStatsState = {
           status: points.length > 0 ? 'ready' : 'empty',
@@ -2922,7 +3005,7 @@ class VictronChargeControllerCard extends LitElement {
         this.requestUpdate();
       })
       .catch(() => {
-        if (this._costStatsState.key !== key) return;
+        if (this._costStatsState !== loading) return;
         this._costStatsState = {
           status: 'error',
           key,
@@ -3142,13 +3225,34 @@ class VictronChargeControllerCard extends LitElement {
 
   _renderHistoryView() {
     const isEnergy = this._costMode === 'energy';
+    const modes = html`
+      <div class="cost-mode-group">
+        <button
+          class="cost-mode-btn ${!isEnergy ? 'active' : ''}"
+          @click=${() => this._setCostMode('cost')}
+          title="Cost / Revenue in EUR"
+        >
+          <ha-icon icon="mdi:currency-eur"></ha-icon>
+          <span>EUR</span>
+        </button>
+        <button
+          class="cost-mode-btn ${isEnergy ? 'active' : ''}"
+          @click=${() => this._setCostMode('energy')}
+          title="Import / Export in kWh"
+        >
+          <ha-icon icon="mdi:transmission-tower"></ha-icon>
+          <span>kWh</span>
+        </button>
+      </div>`;
     const costEntity1 = isEnergy ? this._state('sensor', 'grid_energy_import') : this._state('sensor', 'grid_energy_cost');
     const costEntity2 = isEnergy ? this._state('sensor', 'grid_energy_export') : this._state('sensor', 'grid_energy_revenue');
     if (!costEntity1 || !costEntity2) {
+      this._costStatsState = { status: 'idle', key: null, points: [], error: null };
       const msg = isEnergy
         ? 'Grid energy import and export sensors are not available for this entity prefix.'
         : 'Grid energy cost and revenue sensors are not available for this entity prefix.';
       return html`
+        ${modes}
         <div class="warning">
           <ha-icon icon="mdi:alert-outline"></ha-icon>
           <span>${msg}</span>
@@ -3169,24 +3273,7 @@ class VictronChargeControllerCard extends LitElement {
     return html`
       <div class="history-container">
         <div class="history-toolbar">
-          <div class="cost-mode-group">
-            <button
-              class="cost-mode-btn ${!isEnergy ? 'active' : ''}"
-              @click=${() => this._setCostMode('cost')}
-              title="Cost / Revenue in EUR"
-            >
-              <ha-icon icon="mdi:currency-eur"></ha-icon>
-              <span>EUR</span>
-            </button>
-            <button
-              class="cost-mode-btn ${isEnergy ? 'active' : ''}"
-              @click=${() => this._setCostMode('energy')}
-              title="Import / Export in kWh"
-            >
-              <ha-icon icon="mdi:transmission-tower"></ha-icon>
-              <span>kWh</span>
-            </button>
-          </div>
+          ${modes}
           <div class="cost-range-group">
             ${Object.entries(COST_RANGES).map(([key, meta]) => html`
               <button
@@ -3692,7 +3779,7 @@ class VictronChargeControllerCard extends LitElement {
     if (remaining <= 0) {
       // Keep a failure readable until the operator closes the dialog.
       if (!this.renderRoot?.querySelector?.('.message-dialog')?.open) this._lastServiceError = null;
-    } else if (!this._serviceErrorTimer) {
+    } else if (this.isConnected && !this._serviceErrorTimer) {
       this._serviceErrorTimer = setTimeout(() => {
         this._serviceErrorTimer = null;
         this.requestUpdate();
@@ -3743,6 +3830,11 @@ class VictronChargeControllerCard extends LitElement {
     };
   }
 
+  _messageIcon(type) {
+    return html`<ha-icon class=${type + '-icon'} icon=${type === 'error' ? 'mdi:exclamation-thick' : 'mdi:alert'}
+      aria-hidden="true"></ha-icon>`;
+  }
+
   _renderMessageButton({ errors, warnings }) {
     if (!errors.length && !warnings.length) return nothing;
     const summary = [
@@ -3753,8 +3845,8 @@ class VictronChargeControllerCard extends LitElement {
       <button class="message-button" type="button" aria-haspopup="dialog"
         aria-label=${`Show messages, ${summary}`} title=${summary}
         @click=${() => this.renderRoot.querySelector('.message-dialog').showModal()}>
-        ${errors.length ? html`<ha-icon class="error-icon" icon="mdi:exclamation-thick" aria-hidden="true"></ha-icon>` : nothing}
-        ${warnings.length ? html`<ha-icon class="warning-icon" icon="mdi:alert" aria-hidden="true"></ha-icon>` : nothing}
+        ${errors.length ? this._messageIcon('error') : nothing}
+        ${warnings.length ? this._messageIcon('warning') : nothing}
       </button>`;
   }
 
@@ -3786,8 +3878,8 @@ class VictronChargeControllerCard extends LitElement {
             </button>
           </div>
           <div class="message-body" aria-live="polite">
-            ${group('Errors', html`<ha-icon class="error-icon" icon="mdi:exclamation-thick"></ha-icon>`, errors)}
-            ${group('Warnings', html`<ha-icon class="warning-icon" icon="mdi:alert"></ha-icon>`, warnings)}
+            ${group('Errors', this._messageIcon('error'), errors)}
+            ${group('Warnings', this._messageIcon('warning'), warnings)}
             ${repair ? html`<a href="/config/repairs">${repair}</a>` : nothing}
             ${!errors.length && !warnings.length ? html`<p>No current messages</p>` : nothing}
           </div>
@@ -3906,6 +3998,10 @@ class VictronChargeControllerCard extends LitElement {
             </button>
           </div>
           <div class="vcc-help-body">
+            ${topic?.source ? html`<section class="vcc-help-section">
+              <h4 class="vcc-help-heading">Power sensor</h4>
+              <code>${topic.source}</code>
+            </section>` : nothing}
             ${limits ? html`
               <section class="vcc-help-section">
                 <h4 class="vcc-help-heading">Allowed range</h4>
@@ -3960,7 +4056,7 @@ class VictronChargeControllerCard extends LitElement {
 
       /* ── Header ────────────────────────────────── */
       .vcc-header {
-        display: flex;
+        display: flex; flex-wrap: wrap; container-type: inline-size;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
@@ -4013,6 +4109,14 @@ class VictronChargeControllerCard extends LitElement {
       }
       .help-btn:hover { color: var(--vcc-accent); background: rgba(0,0,0,0.06); }
       .help-btn ha-icon { --mdc-icon-size: 20px; }
+
+      @container (max-width: 250px) {
+        .header-main { display: contents; }
+        .header-title { font-size: .9em; }
+        .header-title ha-icon { display: none; }
+        .header-badges { order: 1; flex-basis: 100%; justify-content: flex-start; }
+        .header-help { margin-left: auto; }
+      }
 
       /* ── Controller messages ──────────────────── */
       .message-status { display: flex; }
@@ -4107,6 +4211,7 @@ class VictronChargeControllerCard extends LitElement {
         color: var(--vcc-text);
         display: flex; flex-direction: column; gap: 12px;
       }
+      .vcc-help-section code { overflow-wrap: anywhere; }
       .vcc-help-section { display: flex; flex-direction: column; gap: 6px; }
       .vcc-help-heading {
         margin: 0;
@@ -4148,7 +4253,7 @@ class VictronChargeControllerCard extends LitElement {
       @keyframes vcc-help-pop  { from { transform: scale(0.96); opacity: 0; } to { transform: scale(1); opacity: 1; } }
 
       /* ── Content ───────────────────────────────── */
-      .card-content { padding: 12px 16px 16px; }
+      .card-content { container-type: inline-size; padding: 12px 16px 16px; }
 
       .gx-targets { overflow-x: auto; margin: 6px 0; }
       .gx-targets table { width: 100%; border-collapse: collapse; font-size: 0.8em; }
@@ -4216,6 +4321,7 @@ class VictronChargeControllerCard extends LitElement {
         border-radius: 12px; padding: 12px; margin-bottom: 12px;
       }
       .record-heading { font-weight: 600; margin-bottom: 12px; }
+      .record-heading span { flex: none; }
       .record-heading .record-live { color: var(--vcc-error); }
       .record-panel progress { display: block; width: 100%; height: 6px; accent-color: var(--vcc-accent); }
       .record-panel p { margin: 4px 0; color: var(--vcc-text2); font-size: 0.9em; }
@@ -4244,6 +4350,11 @@ class VictronChargeControllerCard extends LitElement {
       .record-panel label { flex-wrap: nowrap; }
       .record-panel label :is(input, select) { flex-shrink: 0; max-width: 60%; }
       .record-panel input[type=text] { flex: 1 1 8em; }
+      @container (max-width: 260px) {
+        .record-panel label { flex-wrap: wrap; }
+        .record-panel label :is(input, select) { width: 100%; max-width: 100%; }
+        .record-panel .record-presets { display: grid; grid-template-columns: repeat(2, 1fr); }
+      }
       .record-panel .record-stats {
         grid-template-columns: repeat(auto-fit, minmax(min(100%, 10em), 1fr));
       }
@@ -4345,6 +4456,13 @@ class VictronChargeControllerCard extends LitElement {
       .toggle-pair-item > .control-label {
         flex: 1; width: auto; text-align: right;
       }
+      @container (max-width: 325px) {
+        .control-row.toggle-pair { flex-direction: column; align-items: stretch; gap: 0; }
+        .overview-toggle-row { grid-template-columns: 1fr; gap: 0; }
+        .toggle-pair-item, .control-row.toggle-row { flex: auto; min-height: 40px; }
+        .toggle-pair-item > .control-label,
+        .control-row.toggle-row:not(.relative-mode-toggle) > .control-label { text-align: left; }
+      }
       .auto-mode-toggles {
         display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0 16px;
       }
@@ -4416,11 +4534,13 @@ class VictronChargeControllerCard extends LitElement {
 
       /* ── Price formulas ──────────────────────────── */
       .price-formula-field {
-        display: flex; align-items: center; justify-content: space-between;
+        display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: center;
         gap: 8px; margin: 6px 0;
       }
+      .price-formula-field small { grid-column: 1 / -1; color: var(--vcc-error); }
+      .price-formula-field input[aria-invalid="true"] { border-color: var(--vcc-error); }
       .price-formula-field input {
-        box-sizing: border-box; min-width: 0; width: 50%; min-height: 36px;
+        box-sizing: border-box; min-width: 0; width: 100%; min-height: 36px;
         padding: 4px 8px; font: inherit; color: var(--vcc-text);
         background: var(--vcc-bg); border: 1px solid var(--vcc-border); border-radius: 6px;
       }
@@ -4500,14 +4620,8 @@ class VictronChargeControllerCard extends LitElement {
       .slider-hold-progress.done::after {
         width: 100%; background: var(--vcc-accent);
       }
-      .slider-activated {
-        animation: slider-pulse 0.2s ease;
-      }
-      @keyframes slider-pulse {
-        0% { transform: scale(1); }
-        50% { transform: scale(1.02); }
-        100% { transform: scale(1); }
-      }
+      .slider-container input:focus-visible { outline: 2px solid var(--vcc-accent); outline-offset: 6px; }
+      .slider-row small { color: var(--vcc-text2); }
       .slider-value {
         font-size: 0.82em; font-weight: 500; color: var(--vcc-text);
         min-width: 70px; text-align: right; white-space: nowrap;
@@ -4530,7 +4644,7 @@ class VictronChargeControllerCard extends LitElement {
         cursor: pointer; font-size: 0.72em; font-family: inherit;
         transition: all 0.15s ease;
       }
-      .hour-chip:hover { border-color: var(--vcc-accent); color: var(--vcc-accent); }
+      .hour-chip:hover:not(:disabled) { border-color: var(--vcc-accent); color: var(--vcc-accent); }
       .hour-chip.blocked {
         background: rgba(244,67,54,0.12); border-color: var(--vcc-error);
         color: var(--vcc-error); font-weight: 600;
@@ -4551,7 +4665,8 @@ class VictronChargeControllerCard extends LitElement {
         background: rgba(255,102,0,0.12); border-color: var(--vcc-warning);
         color: var(--vcc-warning); font-weight: 600;
       }
-      @media (max-width: 350px) {
+      .hour-chip:disabled { opacity: .5; cursor: default; }
+      @container (max-width: 320px) {
         .hour-grid { grid-template-columns: repeat(8, 1fr); }
       }
 
@@ -4830,26 +4945,19 @@ class VictronChargeControllerCard extends LitElement {
         font-size: 0.9em;
       }
       .plan-toolbar {
-        display: flex;
+        display: flex; flex-wrap: wrap; gap: 6px 12px;
         align-items: center;
         justify-content: space-between;
         padding: 0 0 4px;
       }
       .plan-toolbar-right {
-        display: flex;
-        flex-direction: row;
+        display: flex; flex-wrap: wrap; flex: 1 1 auto;
+        justify-content: flex-end;
         align-items: center;
         gap: 8px;
       }
-      .plan-recalc-btn {
-        font-size: 0.78em;
-        padding: 5px 10px;
-      }
-      .plan-recalc-btn:hover {
-        border-color: var(--vcc-accent, #03a9f4);
-        color: var(--vcc-accent, #03a9f4);
-      }
       .plan-last-update {
+        margin-right: auto;
         font-size: 0.75em;
         color: var(--vcc-text2, #757575);
       }
@@ -4875,9 +4983,9 @@ class VictronChargeControllerCard extends LitElement {
       .plan-controls {
         display: flex;
         align-items: center;
-        gap: 12px;
-        padding: 4px 0 8px;
-        flex-wrap: nowrap;
+        gap: 0 12px;
+        padding: 0 0 4px;
+        flex-wrap: wrap;
       }
       .forecast-mode-row {
         display: flex;
@@ -4899,14 +5007,15 @@ class VictronChargeControllerCard extends LitElement {
         gap: 6px;
         font-size: 0.82em;
         color: var(--vcc-text, #212121);
-        white-space: nowrap;
-        flex: 0 0 auto;
+        flex: 1 1 auto;
+        min-height: 40px;
       }
       .plan-control-toggle ha-icon {
         --mdc-icon-size: 16px;
         color: var(--vcc-text2, #757575);
       }
       .plan-control-label {
+        flex: 1;
         color: var(--vcc-text, #212121);
       }
 
@@ -5115,7 +5224,7 @@ class VictronChargeControllerCard extends LitElement {
       .cost-loading ha-icon {
         --mdc-icon-size: 18px;
       }
-      @media (max-width: 420px) {
+      @container (max-width: 388px) {
         .cost-range-btn {
           gap: 3px;
           padding: 7px 4px;
@@ -5142,6 +5251,8 @@ class VictronChargeControllerCard extends LitElement {
         }
         .cost-period-label {
           font-size: 0.82em;
+          white-space: normal;
+          overflow-wrap: anywhere;
         }
         .cost-summary {
           grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -5155,7 +5266,14 @@ class VictronChargeControllerCard extends LitElement {
         }
         .cost-summary-item strong {
           font-size: 0.78em;
+          white-space: normal;
+          overflow-wrap: anywhere;
         }
+      }
+      @container (max-width: 265px) {
+        .cost-range-group { grid-template-columns: repeat(2, 1fr); }
+        .cost-summary { grid-template-columns: 1fr; }
+        .cost-summary-item { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
       }
     `;
   }
