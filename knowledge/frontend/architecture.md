@@ -4,7 +4,7 @@ Read this when adding a view, tracking a stale render or investigating why a new
 
 ## One card, five views
 
-[VictronChargeControllerCard](../../frontend/src/victron-charge-controller-card.js) and its editor share a module. `setConfig` calls [normalizeView](../../frontend/src/view.mjs), which tolerates whitespace and case and falls back to Settings for old or unknown values. Keep the editor's `config-changed` event, routing in `render`, help topics and normalization in sync. All five views share GX status.
+[VictronChargeControllerCard](../../frontend/src/victron-charge-controller-card.js) and its editor share a module. `setConfig` calls [normalizeView](../../frontend/src/view.mjs), which tolerates whitespace and case and falls back to Settings for old or unknown values. Keep the editor's `config-changed` event, routing in `render`, help topics and normalization in sync. All five views share the GX connection icon. Keep connection state separate from control blockers. A connected GX can have a latched stop. Keep the stop and cleanup indicators in the header even when GX status is collapsed.
 
 | View | Where to change behavior | Boundary to preserve |
 | --- | --- | --- |
@@ -18,6 +18,14 @@ For a Settings control start with `_renderToggle` or `_renderSlider`. Check
 `SETTINGS_HELP` and `RELATIVE_SETTINGS_HELP`. The [Settings help tests](../../frontend/test/overview-card.test.mjs)
 exercise examples with Relative mode both on and off and count reachable
 topics. Update the count only after checking that the new topic opens.
+
+Overview and Diagnostics use native `details` for GX status, Recent history and Saved recordings. Leave them closed by default. `willUpdate` captures the open state of each named section before a failed poll removes its contents. Restore only the selection when fresh evidence arrives. The [message](../../frontend/test/controller-messages.browser.html) and [chart](../../frontend/test/recording-chart.browser.html) fixtures check recovery.
+
+The [controls fixture](../../frontend/test/dashboard-controls.browser.html) exercises the built card at narrow widths. A Settings slider unlocks for one pointer gesture. Release without movement, cancellation, focus loss and changes to the underlying value or limits must discard the edit. Keyboard changes are previews until Enter. A failed price formula save retains the draft and an inline error, even after the header alert expires.
+
+## Controller messages
+
+`_gxMessages` filters GX evidence through [the shared message and target lists](../../frontend/src/gx-evidence.mjs). `_headerState` adds card errors and sensor warnings. The header button and native dialog use the same current messages. Preserve both indicators for a stop with pending cleanup. A status refresh can remove the last message while the dialog is open. Keep the dialog open and return focus to Help if the trigger is gone on close. See the [message dialog browser test](../../frontend/test/controller-messages.browser.html) and [operator guide](../../docs/dashboard-card.md#controller-messages).
 
 ## Rendering and lifetime
 

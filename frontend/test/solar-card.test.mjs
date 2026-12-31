@@ -238,7 +238,7 @@ for (const [name, state, explanation] of [
   assert.match(toggle.rendered, /tabindex=0/);
   assert.match(toggle.rendered, /aria-label=Grid Consumer/);
   assert.match(toggle.rendered, /\.disabled=true/);
-  handler(toggle, 'change')(); // Programmatic change events must also respect disabled state.
+  handler(toggle, 'change')({ currentTarget: { checked: true, disabled: true } }); // Programmatic change events must also respect disabled state.
 });
 
 for (const state of ['on', 'off']) test(`Grid Consumer ${state} uses the existing switch service wiring`, () => {
@@ -250,19 +250,18 @@ for (const state of ['on', 'off']) test(`Grid Consumer ${state} uses the existin
   assert.match(toggle.rendered, /\.disabled=false/);
   assert.doesNotMatch(toggle.rendered, /tabindex=0|Configure a Grid consumer power sensor|switch is unavailable/);
   assert.match(toggle.rendered, new RegExp(`\\.checked=${state === 'on'}`));
-  handler(toggle, 'change')();
+  handler(toggle, 'change')({ currentTarget: { checked: state !== 'on' } });
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], 'switch');
   assert.equal(calls[0][1], state === 'on' ? 'turn_off' : 'turn_on');
   assert.equal(calls[0][2].entity_id, 'switch.victron_charge_control_grid_consumer');
 });
 
-for (const state of ['on', 'off']) test(`Grid Consumer invalid power warning follows ${state} state without disabling`, () => {
+for (const state of ['on', 'off']) test(`Grid Consumer with missing legacy power permits only Off from ${state}`, () => {
   const templates = [], instance = gridConsumerCard({ state, attributes: { source_entity: 'sensor.ev', power_w: null } }, templates);
   const rendered = instance._renderGridConsumer();
-  assert.match(rendered, /\.disabled=false/);
-  if (state === 'on') assert.match(rendered, /invalid or unavailable; zero offset/);
-  else assert.doesNotMatch(rendered, /zero offset/);
+  assert.ok(rendered.includes(`.disabled=${state === 'off'}`));
+  assert.doesNotMatch(rendered, /Consumer power is invalid|zero offset|role="status"/);
 });
 
 test('Grid Consumer accepts a valid zero reading without a warning', () => {

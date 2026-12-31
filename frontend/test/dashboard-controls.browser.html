@@ -1,0 +1,118 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dashboard controls Lit regression</title>
+<!-- Build the card, serve the repository root and open this page. -->
+<style>
+  victron-charge-controller-card { display: block; width: 320px; font: 16px system-ui; }
+</style>
+<pre id="results">Running…</pre>
+<script type="module">
+import '../../custom_components/victron_charge_control/static/victron-charge-controller-card.js';
+
+const assert = (condition, message) => { if (!condition) throw new Error(message); };
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+customElements.define('ha-card', class extends HTMLElement {
+  connectedCallback() { this.style.display = 'block'; }
+});
+customElements.define('ha-icon', class extends HTMLElement {
+  connectedCallback() { this.style.cssText = 'display:inline-flex; width:var(--mdc-icon-size,24px); height:var(--mdc-icon-size,24px)'; }
+});
+customElements.define('ha-switch', class extends HTMLElement {
+  connectedCallback() { this.style.cssText = 'display:inline-block; width:48px; height:24px; flex:none'; }
+});
+
+window.controlResults = (async () => {
+  await customElements.whenDefined('victron-charge-controller-card');
+  const card = document.createElement('victron-charge-controller-card');
+  const calls = [];
+  const visible = view => card.setConfig({ view, entity_prefix: 'garage' });
+  visible('settings');
+  const battery = { state: 'off', attributes: { source_configured: true, source_available: true } };
+  card.hass = {
+    user: { is_admin: true },
+    states: {
+      'select.garage_control_mode': { state: 'off' },
+      'sensor.garage_grid_feed_in_status': { state: 'default' },
+      'sensor.garage_desired_action': { state: 'idle' },
+      'sensor.garage_fixed_plans': { state: '0' },
+      'switch.garage_battery_power_control': battery,
+      'switch.garage_charge_allowed': { state: 'on' },
+      'switch.garage_discharge_allowed': { state: 'unavailable' },
+      'number.garage_charge_power': { state: '2550', attributes: { min: 0, max: 5000, step: 100 } },
+    },
+    async callService(domain, service, data) {
+      calls.push({ domain, service, data });
+      if (domain === 'switch') throw new Error('Rejected');
+    },
+    async callWS({ type }) {
+      if (type.endsWith('/gx_control_status')) return { connected: false, mode: 'off', cleanup: ['ram'] };
+      throw new Error('Unavailable');
+    },
+  };
+  document.body.append(card);
+  const find = query => card.shadowRoot.querySelector(query);
+  try {
+    await card.updateComplete;
+    const toggle = find('ha-switch[aria-label="Battery Power Control"]');
+    const change = checked => {
+      toggle.checked = checked;
+      toggle.dispatchEvent(new Event('change'));
+    };
+    change(false);
+    battery.attributes.source_available = false;
+    change(true);
+    assert(!toggle.checked && !calls.length, 'unavailable input or same direction keeps the HA state');
+    battery.attributes.source_available = true;
+    change(true);
+    await wait(0);
+    assert(!toggle.checked && calls.length === 1 && calls[0].service === 'turn_on', 'rejected switch resets');
+
+    const input = find('input[aria-label="Charge Power"]');
+    const original = input.value; // Browsers snap 2550 W to the nearest 100 W step.
+    const pointer = type => input.dispatchEvent(new PointerEvent(type, { pointerId: 1 }));
+    const preview = () => {
+      input.value = '4200';
+      input.dispatchEvent(new Event('input'));
+    };
+    pointer('pointerdown');
+    await wait(1100);
+    pointer('pointerup');
+    assert(calls.length === 1, 'a hold cannot write a step-rounded value without movement');
+    pointer('pointerdown');
+    preview();
+    pointer('pointerup');
+    assert(input.value === original && calls.length === 1, 'a hold without movement cannot unlock a later tap');
+    pointer('pointerdown');
+    await wait(1100);
+    preview();
+    pointer('pointercancel');
+    assert(input.value === original && calls.length === 1, 'cancelled gesture cannot write');
+    pointer('pointerdown');
+    await wait(1100);
+    preview();
+    pointer('pointerup');
+    input.dispatchEvent(new Event('change'));
+    assert(calls.length === 2 && calls[1].data.value === 4200, 'a held drag commits once');
+
+    visible('plan');
+    await card.updateComplete;
+    const controls = find('.plan-controls');
+    assert(controls.scrollWidth <= controls.clientWidth, 'Plan switches fit a narrow card');
+    assert(find('.plan-controls ha-switch[aria-label="Discharge Allowed"]').disabled, 'unavailable switch is disabled');
+    visible('diagnostics');
+    card.style.width = '240px';
+    await wait(0);
+    const title = find('.header-title span').getBoundingClientRect();
+    const icon = find('.error-icon').getBoundingClientRect();
+    assert(title.right <= icon.left || title.bottom <= icon.top, 'Diagnostics title clears the error icon');
+    return { passed: true };
+  } finally {
+    card.remove();
+  }
+})();
+window.controlResults.then(
+  result => { document.querySelector('#results').textContent = JSON.stringify(result); },
+  error => { document.querySelector('#results').textContent = error.stack; },
+);
+</script>

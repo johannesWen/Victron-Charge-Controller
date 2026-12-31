@@ -42,16 +42,18 @@ window.recordingResults = (async () => {
   await customElements.whenDefined('victron-charge-controller-card');
   const card = document.createElement('victron-charge-controller-card');
   const requests = [];
+  let offline = false;
   card.setConfig({ view: 'diagnostics' });
   card.hass = {
     user: { is_admin: true }, states: {}, connection: new EventTarget(),
     async callWS(message) {
       requests.push(message);
+      if (offline) throw new Error('offline');
       switch (message.type.split('/')[1]) {
         case 'gx_control_status': return { connected: false, mode: 'off' };
         case 'recording': return {
           status: { storage_bytes: session.size_bytes }, recordings: [session],
-          settings: { profile: 'high_detail', duration_minutes: 60, ring_minutes: 15 },
+          settings: { profile: 'high_detail', duration_minutes: 60, ring_minutes: 15, storage_limit_mb: 500 },
         };
         case 'recording_details': return { rows: [] };
         case 'recording_chart': return chart;
@@ -74,7 +76,27 @@ window.recordingResults = (async () => {
     button.click();
     await settle();
   };
+  const section = name => [...root.querySelectorAll('summary')].find(row => row.textContent.includes(name)).parentElement;
+  const history = section('Recent history');
+  let saved = section('Saved recordings');
+  assert(!history.open && !saved.open, 'history and saved recordings start collapsed');
+  assert(saved.querySelector('summary').textContent.includes('1 · 98.8 MB'), 'collapsed catalog shows count and size');
+  history.querySelector('summary').click();
+  assert(history.open && !saved.open, 'history opens independently');
+  history.querySelector('summary').click();
+  saved.querySelector('summary').click();
+  await settle();
+  offline = true;
+  await card._diagnostics.poller.refresh();
+  await settle();
+  assert(!root.querySelector('.recording article'), 'no stale recording details after a failed request');
+  offline = false;
+  await card._diagnostics.poller.refresh();
+  await settle();
+  saved = section('Saved recordings');
+  assert(saved.open && !section('Recent history').open, 'only expanded sections reopen on recovery');
   await click('Inspect');
+  assert(saved.open && !section('Recent history').open && saved.isConnected, 'inspection preserves expanded sections');
   await click('Charts & findings');
   await click('60 missing samples');
   assert(root.activeElement?.getAttribute('aria-label') === 'Chart cursor', 'finding moves focus to the selected time');

@@ -25,13 +25,19 @@ Choose a view in the card editor or with the `view` field:
 | `history` | View grid cost, revenue, import, and export by day, week, month, or year. |
 | `diagnostics` | Record measurements and inspect saved readings as a Home Assistant administrator. |
 
-Every view shows GX connection and control status. **Connected** can appear alongside **Control blocked**. Check any safety stop, pending cleanup and links to Repairs before changing mode. The screenshots below predate v3 and omit the GX status displays.
+Every view shows the GX connection beside Help. Green means connected, red means disconnected and gray means the status is unavailable. A green icon can appear while control is blocked. The screenshots below predate v3 and omit the GX status displays.
+
+## Controller messages
+
+A yellow triangle indicates warnings such as paused SOC recovery, pending cleanup or an unavailable feed-in price. A red exclamation mark indicates errors such as a safety stop, GX disconnection or a failed service call. Both icons can appear together. They pulse gently unless reduced motion is enabled.
+
+Select either icon to see **Controller messages**. The dialog lists errors first, then warnings. It updates as new readings arrive. Check the stop reason, current blocker, pending cleanup and any **Repairs** link before changing mode. Press Escape, select the close button or tap outside the dialog to return to the card. Closing the dialog leaves the controller and any safety stop unchanged.
 
 ## Overview
 
 ![Overview card with mode controls and a grid target breakdown](assets/screenshots/overview_card.png)
 
-In **GX status**, compare each command with its latest observation and age.
+Expand **GX status** at the bottom of Overview to compare each command with its latest observation and age. The [message icons](#controller-messages) remain visible for safety stops and pending cleanup when this section is closed.
 
 | Display | How to read it |
 | --- | --- |
@@ -84,7 +90,7 @@ Use the second page of the Plan card to edit [fixed plans](operating-guides/fixe
 
 ![History card showing costs and revenue](assets/screenshots/costs_card.png)
 
-Select **EUR** for cost and revenue or **kWh** for import and export. Choose a day, week, month, or year and use the period arrows to see earlier data. The summary shows the two totals for the period and their difference, labeled **Net**. Tap or click a bar to inspect a single interval.
+Select **EUR** for cost and revenue or **kWh** for import and export. If one pair of sensors is missing, you can still select the other pair. Choose a day, week, month, or year and use the period arrows to see earlier data. The summary shows the two totals for the period and their difference, labeled **Net**. Tap or click a bar to inspect a single interval.
 
 See [Cost and energy tracking](operating-guides/cost-and-energy-tracking.md) for the required meters and how negative prices contribute to cost or revenue.
 
@@ -94,22 +100,30 @@ See [Cost and energy tracking](operating-guides/cost-and-energy-tracking.md) for
 
 Open the relevant group to adjust SOC limits, charge and discharge power, Auto scheduling thresholds, grid setpoint bounds, feed-in limits, or [price formulas](operating-guides/epex-price-formulas.md). Use [Defaults](reference/defaults.md) to check initial values and the allowed power ranges.
 
+**Battery Power Control**, **Grid Consumer** and **Measured Grid Import Limit** require an available power reading to switch on from the card. If the reading disappears, you can still switch the function off. Switches show the state reported by Home Assistant. Tap or hover over the setting name to see the entity ID of an external meter or load sensor.
+
+Hold a slider for one second, drag it and release to save. Each drag needs a new hold. With a keyboard, use the arrow keys to preview a value, then press Enter to save or Escape to cancel. Leaving the slider cancels a keyboard preview. An unavailable value appears as a dash and disables the slider.
+
+If Home Assistant rejects a price formula, the field keeps your draft and displays an error. Correct the formula and press Enter or leave the field to retry. Press Escape in the field to discard the draft.
+
+You can select several **Blocked Hours** or **Replan Hours** in succession. The card sends changes to each list in order. Check the selected hours after a failed save.
+
 ## Diagnostics
 
 If you just noticed unexpected power or a GX stop, [preserve the evidence and investigate](operating-guides/investigate-an-incident.md).
 
-Select **Diagnostics** in the editor or set `view: diagnostics`. Recording starts off. All cards for the integration share one recorder, and Home Assistant saves your duration and profile for the next recording.
+Select **Diagnostics** in the editor or set `view: diagnostics`. Recording starts off. **Recent history** and **Saved recordings** start collapsed. Their headings show the available buffer time when enabled, the number of saved recordings and storage used. All cards for the integration share one recorder, and Home Assistant saves your duration and profile for the next recording.
 
 1. Choose **15 min**, **1 h** (default), **6 h** or **24 h**, or enter a whole number from 15 to 1,440 minutes.
 2. Select **High Detail** for a sample every second (default), **Standard** for every 5 seconds or **Long Term** for every 30 seconds. Longer intervals reduce storage use. Changes and repeated input reports can also appear between samples.
 3. Select **Start recording**. You can close the browser. Recording continues if control switches to Off or the GX disconnects. A second start leaves the current session running.
-4. Wait for the timer or select **Stop & Save** to finish early. Under **Saved recordings**, select **Inspect**. Use the page arrows or enter a page number, then choose a **Recorded row**. Expand a reading to see its source, quality, age and available report and receipt times.
+4. Wait for the timer or select **Stop & Save** to finish early. Expand **Saved recordings** and select **Inspect**. Use the page arrows or enter a page number, then choose a **Recorded row**. Expand a reading to see its source, quality, age and available report and receipt times.
 
 Recordings stay on the Home Assistant host, separate from HA Recorder and the standard diagnostics download. Keep them private. Even filtered readings, prices and exact times can reveal household activity. For automation, see [Diagnostic recording actions](reference/actions.md#diagnostic-recording).
 
 ### Recent history and markers
 
-**Enable ring buffer** starts capturing recent history in memory. It starts off. Choose 5, 15 (default), 30 or 60 minutes. The buffer takes a snapshot every second and keeps events between samples. It discards the oldest history when it reaches the selected duration or 32 MB. Check the available time, especially after startup or a burst of reports. Disabling the buffer, restarting Home Assistant or reloading the integration clears unsaved history. Home Assistant remembers your settings. If a saved buffer duration is unreadable or invalid, the buffer stays off until you enable it again.
+Expand **Recent history** and select **Enable ring buffer** to start capturing recent history in memory. It starts off. Choose 5, 15 (default), 30 or 60 minutes. The buffer takes a snapshot every second and keeps events between samples. It discards the oldest history when it reaches the selected duration or 32 MB. Check the available time, especially after startup or a burst of reports. Disabling the buffer, restarting Home Assistant or reloading the integration clears unsaved history. Home Assistant remembers your settings. If a saved buffer duration is unreadable or invalid, the buffer stays off until you enable it again.
 
 Select **Mark Event** to flag an observation in the timed recording, the ring buffer or both. A marker in the buffer alone expires with the surrounding history. The optional private note accepts up to 500 characters. The card sends and retrieves notes through authenticated HTTP requests so the text stays out of WebSocket debug logs. Leave credentials and identifiers out. To see the precise UTC time, local offset and note, inspect the saved recording and select the marker under **Recorded row**.
 

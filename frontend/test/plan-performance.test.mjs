@@ -170,7 +170,7 @@ test('Plan drops GX control evidence while hidden or switching HA connections', 
   assert.deepEqual(JSON.parse(JSON.stringify(messages[0].message)), { type: 'victron_charge_control/gx_control_status' });
   messages[0].resolve({ connected: true, mode: 'manual' });
   await new Promise(setImmediate);
-  assert.match(flush(), /Control active/);
+  assert.match(flush(), /mdi:lan-connect/);
   visibility(true);
   visibility(false);
   assert.match(flush(), /GX status unavailable/);
@@ -341,7 +341,7 @@ test('Settings sends formula text, uses the latest entity state, and preserves e
   await rejected;
   rendered = flush();
   assert.doesNotMatch(rendered, /leaked-credential/);
-  assert.match(rendered, /Service call failed: Could not save the price formula/);
+  assert.match(rendered, /Service call failed<\/strong><span>Could not save the price formula/);
   assert.match(rendered, /\.value= \(price \+ 3\) \* 1\.25 /);
   field('buy_price', 'Import price formula');
   await fire('blur');
@@ -686,4 +686,34 @@ test('Price respects the explicit formula flag, missing sides or days even with 
   publish(attrs, [missing, { ...missing, date: today[0].date, price: 45 }]);
   assert.match(flush(), /No EPEX price data available/);
   assert.equal(priceCharts(flush()).length, 0);
+});
+
+test('A rejected formula stays editable with an inline error after the header alert expires', async () => {
+  const { card, connect, push, flush, formulaField, advance, timers } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  push({ ...card.hass.states, 'text.garage_buy_price': { state: '15' } },
+    { callService: async () => { throw new Error('private-error'); } });
+  connect();
+  const field = () => card._renderPriceFormulaField('buy_price', 'Import price formula');
+  const fire = (name, event) => {
+    const { strings, values } = formulaField();
+    return values[strings.findIndex(part => part.endsWith('@' + name + '='))](event);
+  };
+  field();
+  fire('input', { target: { value: 'price / 0' } });
+  await fire('blur');
+  flush();
+  assert.match(field(), /\.value=price \/ 0/);
+  assert.match(field(), /role="alert".*Could not save/);
+  assert.doesNotMatch(field(), /private-error/);
+  card.isConnected = false;
+  card.disconnectedCallback();
+  flush();
+  assert.equal(timers.size, 0, 'detached cards must not rearm the alert timer');
+  advance(7000);
+  assert.doesNotMatch(flush(), /Service call failed/);
+  assert.match(field(), /Could not save/);
+  fire('keydown', { key: 'Escape', preventDefault() {} });
+  assert.match(field(), /\.value=15/);
+  assert.doesNotMatch(field(), /Could not save/);
 });

@@ -58,6 +58,8 @@ Check skips. For integration-wide work follow [repository checks](../../AGENTS.m
 From [frontend](../../frontend/package.json) run `npm test` and `npm run build`.
 Node selects `*.test.mjs` only. To exercise Lit in a browser, serve the
 repository root on loopback after building and open the affected fixture for
+[switches, sliders and narrow layouts](../../frontend/test/dashboard-controls.browser.html),
+[controller messages](../../frontend/test/controller-messages.browser.html),
 [Plan updates](../../frontend/test/plan-performance.browser.html),
 [threshold drag](../../frontend/test/threshold-drag.browser.html) or
 [recording charts](../../frontend/test/recording-chart.browser.html).
