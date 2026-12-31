@@ -515,14 +515,13 @@ test('Disable Discharge opens its existing accessible help dialog with behavior 
   assert.doesNotMatch(card._renderPlanView(), /Disable Discharge/);
 });
 
-test('Overview routes from normalized configuration, shows compact controls and server calculation without writes', () => {
+test('Overview routes from normalized configuration and shows only the current setpoint beside the controls', () => {
   const { card, calls } = setup();
   const rendered = card.render();
-  for (const label of ['Overview', 'Mode', 'Settings', 'Charge Allowed', 'Discharge Allowed', 'Grid Consumer', 'Battery Power Control', 'Setting', 'PV charge', 'Surplus', 'Grid consumer', 'Grid setpoint']) {
+  for (const label of ['Overview', 'Mode', 'Settings', 'Charge Allowed', 'Discharge Allowed', 'Grid Consumer', 'Battery Power Control', 'Grid Setpoint']) {
     assert.ok(rendered.includes(label), label);
   }
-  assert.match(rendered, /\+50 W/);
-  assert.ok(rendered.includes(`−${(2000).toLocaleString()} W`));
+  assert.doesNotMatch(rendered, /calculation-terms|Calculation unavailable|setpoint-calculation/);
   assert.match(rendered, /<strong>−450 W<\/strong>/);
   assert.match(rendered, /10\.00 ct\/kWh/);
   assert.doesNotMatch(rendered, /Charge \/ Discharge|Battery Limits|Blocked Hours|Replan Hours|slider-row/);
@@ -602,11 +601,35 @@ test('controls recheck availability if entities become unavailable after renderi
   assert.equal(calls.length, 0);
 });
 
+function setupSetpointDetails() {
+  const fixture = setup();
+  const { card, templates, browser } = fixture;
+  card.render();
+  const title = templates.find(node => node.rendered.includes('aria-label=Help for Grid Setpoint'));
+  browser.addEventListener = () => {};
+  card.updateComplete = Promise.resolve();
+  binding(title, '@click')({ currentTarget: {} });
+  return fixture;
+}
+
+test('Grid Setpoint title opens the live calculation in the help dialog without writes', () => {
+  const { card, calls } = setupSetpointDetails();
+  const dialog = card._renderHelpDialog('overview', 'Overview');
+  assert.match(dialog, /role="dialog" aria-modal="true" aria-label=Grid Setpoint/);
+  assert.match(dialog, /\+50 W/);
+  assert.ok(dialog.includes(`−${(2000).toLocaleString()} W`));
+  assert.doesNotMatch(dialog, /Mode and permissions/);
+  card._closeHelp();
+  assert.doesNotMatch(card.render(), /calculation-terms/);
+  assert.deepEqual(calls, []);
+});
+
 test('Overview displays a capped target and preserves zero and unavailable calculation states', () => {
-  const { card, states, prefix } = setup();
+  const { card, states, prefix } = setupSetpointDetails();
   const sensor = states[`sensor.${prefix}_target_setpoint`];
   sensor.state = '-400';
   sensor.attributes.calculation.limits_w = 50;
+  assert.match(card._renderOverviewView(), /<strong>−400 W<\/strong>/);
   assert.match(card.render(), /<strong>−400 W \(−450 W\)<\/strong>/);
   const consumerId = `switch.${prefix}_grid_consumer`;
   for (const consumer of [
@@ -627,6 +650,7 @@ test('Overview displays a capped target and preserves zero and unavailable calcu
   assert.match(card.render(), /<strong>0 W<\/strong>/);
   assert.match(card.render(), /<dt>Grid consumer<\/dt>/);
   sensor.state = 'unavailable';
+  assert.doesNotMatch(card._renderOverviewView(), /Calculation unavailable|calculation-terms/);
   assert.match(card.render(), /Calculation unavailable/);
   assert.match(card.render(), /<strong>—<\/strong>/);
   delete states[`sensor.${prefix}_target_setpoint`];
@@ -799,7 +823,7 @@ for (const [limitStatus, message] of [
 });
 
 for (const sign of [1, -1]) test(`Overview includes signed battery feedback and clamps (${sign})`, () => {
-  const { card, states, prefix } = setup();
+  const { card, states, prefix } = setupSetpointDetails();
   const sensor = states[`sensor.${prefix}_target_setpoint`];
   sensor.attributes.calculation = { setting_w: sign * 3000, battery_feedback_w: sign * 1000,
     pv_charge_w: 0, surplus_w: 0, grid_consumer_w: 0, limits_w: sign * -500 };
@@ -811,7 +835,7 @@ for (const sign of [1, -1]) test(`Overview includes signed battery feedback and 
 });
 
 test('Overview hides zero or absent battery feedback and preserves consumer terms', () => {
-  const { card, states, prefix } = setup();
+  const { card, states, prefix } = setupSetpointDetails();
   const calculation = states[`sensor.${prefix}_target_setpoint`].attributes.calculation;
   for (const present of [false, true]) {
     if (present) calculation.battery_feedback_w = 0;
@@ -824,7 +848,7 @@ test('Overview hides zero or absent battery feedback and preserves consumer term
 
 for (const value of [NaN, Infinity, -Infinity, null, undefined, '1000']) {
   test(`Overview rejects explicitly invalid battery feedback ${String(value)}`, () => {
-    const { card, states, prefix } = setup();
+    const { card, states, prefix } = setupSetpointDetails();
     states[`sensor.${prefix}_target_setpoint`].attributes.calculation.battery_feedback_w = value;
     assert.match(card.render(), /Calculation unavailable/);
   });
@@ -1618,7 +1642,7 @@ test('configured power and idle ranges reach Settings sliders and their help aft
 });
 
 test('Overview separates Charge Power from the signed site load in a meter target', () => {
-  const { card, states, prefix } = setup();
+  const { card, states, prefix } = setupSetpointDetails();
   const sensor = states[`sensor.${prefix}_target_setpoint`];
   for (const [site, target] of [[1001, 4001], [-1001, 1999]]) {
     sensor.state = String(target);
@@ -1628,7 +1652,7 @@ test('Overview separates Charge Power from the signed site load in a meter targe
     };
     const rendered = card.render();
     assert.ok(rendered.includes(`<strong>${target.toLocaleString()} W</strong>`));
-    const settingRow = rendered.match(/<dt>Setting<\/dt>\s*<dd>([^<]+)<\/dd>\s*<span>Mode power/);
+    const settingRow = rendered.match(/<dt>Setting<\/dt>\s*<dd>([^<]+)<\/dd>\s*<dd class="calculation-detail">Mode power/);
     assert.equal(settingRow?.[1], `+${(3000).toLocaleString()} W`);
     const siteRow = rendered.match(/<dt>Site load<\/dt>\s*<dd>([^<]+)<\/dd>/);
     assert.equal(siteRow?.[1], `${site < 0 ? '−' : '+'}${(1001).toLocaleString()} W`);
@@ -1636,7 +1660,7 @@ test('Overview separates Charge Power from the signed site load in a meter targe
 });
 
 test('Overview explains held export and revised import targets when site load is uncertain', () => {
-  const { card, states, prefix } = setup();
+  const { card, states, prefix } = setupSetpointDetails();
   const sensor = states[`sensor.${prefix}_target_setpoint`];
   for (const [setting, adjustment] of [[2200, -4000], [2000, -1500]]) {
     const target = setting + adjustment;
@@ -1648,7 +1672,7 @@ test('Overview explains held export and revised import targets when site load is
     const rendered = card.render();
     assert.ok(rendered.includes(`<strong>${target < 0 ? '−' : ''}${Math.abs(target).toLocaleString()} W</strong>`));
     assert.ok(rendered.includes(`<dd>+${setting.toLocaleString()} W</dd>`));
-    const fallback = rendered.match(/<dt>Meter fallback<\/dt>\s*<dd>([^<]+)<\/dd>\s*<span>Adjustment while site load is uncertain/);
+    const fallback = rendered.match(/<dt>Meter fallback<\/dt>\s*<dd>([^<]+)<\/dd>\s*<dd class="calculation-detail">Adjustment while site load is uncertain/);
     assert.equal(fallback?.[1], `−${Math.abs(adjustment).toLocaleString()} W`);
     assert.ok(!rendered.includes('<dt>Site load</dt>'));
   }

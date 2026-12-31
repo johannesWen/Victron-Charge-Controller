@@ -29,9 +29,9 @@ Check the selected meter and phase count. Losing L2 on a three-phase source inva
 
 ## Unexpected power readings
 
-1. Compare **Desired Action** and **Target Setpoint** with the **Overview** calculation. Target Setpoint is net grid power in W. Battery power and grid power have different [sign conventions](reference/grid-setpoints.md#sign-convention).
+1. Select **Grid Setpoint** in [Overview](dashboard-card.md#overview) and compare the calculation with **Desired Action** and **Target Setpoint**. Target Setpoint is net grid power in W. Battery power and grid power have different [sign conventions](reference/grid-setpoints.md#sign-convention).
 2. Check SOC if the action is Idle. For scheduled Charge or Discharge in Auto or Manual, also check the corresponding permission switch. [Battery and Solar Control](operating-guides/battery-and-solar-control.md) explains hysteresis and solar-only export at Min SOC. Allow the confirmation delay after SOC recovery described under [Grid setpoints](reference/grid-setpoints.md#permanent-and-temporary-targets).
-3. If the **Limits** term changes the target, check Min Grid Setpoint, Max Grid Setpoint, and reduced feed-in status. Compare the effective export price with the feed-in threshold.
+3. If the dialog shows a value in parentheses, a limit changed the target. Check Min Grid Setpoint, Max Grid Setpoint, and reduced feed-in status. Compare the effective export price with the feed-in threshold.
 4. If **Battery Power Control** is enabled, inspect the switch’s `feedback_source`, `feedback_status`, `power_w` (battery) and `grid_power_w`. For paired feedback, check that the latest grid and battery report timestamps are at most 12 seconds apart. See [Battery Power Control](operating-guides/battery-power-control.md) for units, signs and fallback behavior.
 5. If **Grid Consumer** is enabled, check the load and solar surplus readings. See [Grid Consumer](operating-guides/grid-consumer.md) for the adjustment, delay, and fallback behavior.
 

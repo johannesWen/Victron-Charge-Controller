@@ -95,6 +95,55 @@ window.controlResults = (async () => {
     input.dispatchEvent(new Event('change'));
     assert(calls.length === 2 && calls[1].data.value === 4200, 'a held drag commits once');
 
+    visible('overview');
+    const setTarget = async (action, state, terms) => {
+      const calculation = terms && { pv_charge_w: 0, surplus_w: 0, grid_consumer_w: 0, limits_w: 0, ...terms };
+      card.hass = { ...card.hass, states: {
+        ...card.hass.states,
+        'sensor.garage_desired_action': { state: action },
+        'sensor.garage_target_setpoint': { state, attributes: { calculation } },
+      } };
+      await card.updateComplete;
+    };
+    const height = () => find('ha-card').getBoundingClientRect().height;
+    await setTarget('idle', '0', { setting_w: 0 });
+    const idleHeight = height();
+    await setTarget('charge', '500', { setting_w: 450, site_load_w: 100, limits_w: -50 });
+    assert(height() === idleHeight && !find('.calculation-terms'), 'charging keeps Overview compact');
+    const titleButton = find('.section-header button[aria-label="Help for Grid Setpoint"]');
+    const target = find('.section-header .setpoint-result strong');
+    assert(target?.textContent === '500 W', 'only the capped target stays in the heading');
+    const assertRightAlignedTarget = () => {
+      const label = titleButton.getBoundingClientRect();
+      const value = target.getBoundingClientRect();
+      const row = find('.setpoint-header').getBoundingClientRect();
+      assert(value.left > label.right && Math.abs(row.right - value.right) < 1
+        && value.top < label.bottom && value.bottom > label.top,
+        'the target is right-aligned on the same line as the title');
+    };
+    assertRightAlignedTarget();
+    titleButton.click();
+    await card.updateComplete;
+    const details = find('.vcc-help-dialog[aria-label="Grid Setpoint"]');
+    assert(details.textContent.includes('500 W (550 W)') && details.textContent.includes('Site load'), 'title opens the calculation');
+    await setTarget('discharge', '-400', { setting_w: -300, battery_feedback_w: -100 });
+    assert(details.textContent.includes('−400 W') && details.textContent.includes('Battery feedback')
+      && !details.textContent.includes('Site load'), 'open calculation follows the latest reading');
+    assert(height() === idleHeight, 'discharging and the dialog leave the card height unchanged');
+    await setTarget('idle', 'unavailable');
+    assert(details.textContent.includes('Calculation unavailable') && !find('.calculation-terms'), 'stale terms clear');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await card.updateComplete;
+    assert(!find('.vcc-help-overlay') && card.shadowRoot.activeElement === titleButton, 'Escape restores focus to the title');
+    assert(height() === idleHeight && find('.setpoint-result strong').textContent === '—', 'missing target keeps its space');
+    card.style.width = '240px';
+    const narrowHeight = height();
+    await setTarget('discharge', '-14999.9', { setting_w: -14999.9 });
+    assertRightAlignedTarget();
+    assert(height() === narrowHeight, 'a long negative target keeps the narrow card height stable');
+    card.style.width = '';
+    assert(calls.length === 2, 'reading the calculation does not write');
+
     visible('plan');
     await card.updateComplete;
     const controls = find('.plan-controls');

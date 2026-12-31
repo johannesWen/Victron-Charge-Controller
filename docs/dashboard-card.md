@@ -25,7 +25,7 @@ Choose a view in the card editor or with the `view` field:
 | `history` | View grid cost, revenue, import, and export by day, week, month, or year. |
 | `diagnostics` | Record measurements and inspect saved readings as a Home Assistant administrator. |
 
-Every view shows the GX connection beside Help. Green means connected, red means disconnected and gray means the status is unavailable. A green icon can appear while control is blocked. The screenshots below predate v3 and omit the GX status displays.
+Every view shows the GX connection beside Help. Green means connected, red means disconnected and gray means the status is unavailable. A green icon can appear while control is blocked. The screenshots below predate v3. They omit the GX status displays and show the old inline Grid Setpoint calculation.
 
 ## Controller messages
 
@@ -52,9 +52,11 @@ A command may be pending, sent, confirmed, blocked or failed. A mismatch means a
 
 Charge Allowed and Discharge Allowed apply to scheduled Charge and Discharge in Auto and Manual. You can change them during either Force mode, and the latest settings apply when you return to Auto or Manual.
 
-Overview shows how mode power, solar power, Grid Consumer, and signed battery feedback contribute to the grid target.
-Zero battery feedback is hidden; older controller calculations without that term remain supported.
-When a limit caps the target, the original result appears in parentheses, such as `5,000 W (6,000 W)`.
+The value beside **Grid Setpoint** is the current grid target in watts. A dash means the target is unavailable.
+Select the underlined **Grid Setpoint** title to see the calculation. The dialog updates as readings change.
+It shows the contributions from mode power, solar power, Grid Consumer and battery feedback. Zero battery feedback stays hidden.
+When a limit caps the target, the dialog shows the original result in parentheses, such as `5,000 W (6,000 W)`.
+If the calculation is unavailable, you can still see the target whenever the controller reports it.
 
 Check [Grid setpoints](reference/grid-setpoints.md) to interpret the target, and [Choose a control mode](operating-guides/choose-a-control-mode.md) for the mode selector.
 

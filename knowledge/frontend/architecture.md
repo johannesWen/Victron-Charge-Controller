@@ -19,9 +19,15 @@ For a Settings control start with `_renderToggle` or `_renderSlider`. Check
 exercise examples with Relative mode both on and off and count reachable
 topics. Update the count only after checking that the new topic opens.
 
+Overview uses `_renderHelpLabel` for the Grid Setpoint title. Right-align the current
+target on the same line. The shared help dialog renders `_renderSetpoint`
+with `details: true` from the latest sensor state so changing terms, limits
+and missing data do not resize the card. Reserve space in the Overview header
+for longer action labels at narrow widths.
+
 Overview and Diagnostics use native `details` for GX status, Recent history and Saved recordings. Leave them closed by default. `willUpdate` captures the open state of each named section before a failed poll removes its contents. Restore only the selection when fresh evidence arrives. The [message](../../frontend/test/controller-messages.browser.html) and [chart](../../frontend/test/recording-chart.browser.html) fixtures check recovery.
 
-The [controls fixture](../../frontend/test/dashboard-controls.browser.html) exercises the built card at narrow widths. A Settings slider unlocks for one pointer gesture. Release without movement, cancellation, focus loss and changes to the underlying value or limits must discard the edit. Keyboard changes are previews until Enter. A failed price formula save retains the draft and an inline error, even after the header alert expires.
+The [controls fixture](../../frontend/test/dashboard-controls.browser.html) exercises the built card at narrow widths. It checks Overview height across action changes, live calculation updates and focus on close. A Settings slider unlocks for one pointer gesture. Release without movement, cancellation, focus loss and changes to the underlying value or limits must discard the edit. Keyboard changes are previews until Enter. A failed price formula save retains the draft and an inline error, even after the header alert expires.
 
 ## Controller messages
 

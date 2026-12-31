@@ -36,8 +36,9 @@ With **Measured Grid Import Limit** off, scheduled charging and SOC recovery use
 For example, `3000 W` applied grid, `2000 W` measured battery charging and `3000 W` desired
 battery charging request `4000 W` grid. A discharge target uses negative desired battery watts.
 Both methods account for loads and generation. While feedback is active the separate solar-surplus
-and Grid Consumer offsets are zero. In Overview, **Setting** shows the desired signed battery power,
-**Battery feedback** shows grid watts minus measured battery watts, and **Limits** shows any clamp.
+and Grid Consumer offsets are zero. In [Overview](../dashboard-card.md#overview), select **Grid Setpoint**.
+**Setting** shows the desired signed battery power. **Battery feedback** shows grid watts minus
+measured battery watts when the result is nonzero. If a limit applies, the original target appears in parentheses.
 
 ## Feedback status
 
