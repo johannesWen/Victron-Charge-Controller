@@ -29,6 +29,8 @@ Overview and Diagnostics use native `details` for GX status, Recent history and 
 
 The [controls fixture](../../frontend/test/dashboard-controls.browser.html) exercises the built card at narrow widths. It checks Overview height across action changes, live calculation updates and focus on close. A Settings slider unlocks for one pointer gesture. Release without movement, cancellation, focus loss and changes to the underlying value or limits must discard the edit. Keyboard changes are previews until Enter. A failed price formula save retains the draft and an inline error, even after the header alert expires.
 
+On the automatic Plan page, Price and PV forecast place one `_renderPlanLegendButton` in the Today row for both days. `_renderPlanLegendDialog` combines shared action markers with the current chart's threshold lines or PV estimates. Keep History's inline legend separate. The [controls fixture](../../frontend/test/dashboard-controls.browser.html) checks placement, card height and focus. The [PV tests](../../frontend/test/solar-card.test.mjs) check the forecast legend without prices.
+
 ## Controller messages
 
 `_gxMessages` filters GX evidence through [the shared message and target lists](../../frontend/src/gx-evidence.mjs). `_headerState` adds card errors and sensor warnings. The header button and native dialog use the same current messages. Preserve both indicators for a stop with pending cleanup. A status refresh can remove the last message while the dialog is open. Keep the dialog open and return focus to Help if the trigger is gone on close. See the [message dialog browser test](../../frontend/test/controller-messages.browser.html) and [operator guide](../../docs/dashboard-card.md#controller-messages).

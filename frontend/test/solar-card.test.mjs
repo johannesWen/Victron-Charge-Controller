@@ -60,6 +60,18 @@ test('auto-page switch remains visible and explains unavailable forecast without
   assert.match(rendered, /\.disabled=true/);
   assert.match(rendered, /not configured/);
   assert.match(rendered, /No charge plan data available/);
+  assert.doesNotMatch(rendered, /plan-legend-btn/);
+});
+
+test('the Today row keeps the legend available when only tomorrow has prices', () => {
+  const instance = card();
+  published(instance, [
+    { date: '2026-10-15', hour: 12, price: null },
+    { date: '2026-10-16', hour: 12, price: 4 },
+  ]);
+  const rendered = instance._renderAutoPlanContent();
+  assert.match(rendered, /Today — prices unavailable[\s\S]*plan-legend-btn[\s\S]*Tomorrow/);
+  assert.equal((rendered.match(/plan-legend-btn/g) || []).length, 1);
 });
 
 test('PV view renders accessible forecasts on both days without prices or editable actions', () => {
@@ -77,8 +89,15 @@ test('PV view renders accessible forecasts on both days without prices or editab
   const rendered = instance._renderAutoPlanPage();
   assert.match(rendered, /Today/);
   assert.match(rendered, /Tomorrow/);
-  assert.match(rendered, /Today <span class="plan-chart-date">2026-10-15<\/span> - PV 10%: unavailable - PV: 0.0 kWh/);
-  assert.match(rendered, /Tomorrow <span class="plan-chart-date">2026-10-16<\/span> - PV 10%: unavailable - PV: unavailable/);
+  assert.match(rendered, /Today <span class="plan-chart-date">2026-10-15<\/span>/);
+  assert.match(rendered, /Tomorrow <span class="plan-chart-date">2026-10-16<\/span>/);
+  assert.deepEqual([...rendered.matchAll(/class="plan-pv-totals">([^<]+)/g)].map(match => match[1]), [
+    'PV 10%: unavailable - PV: 0.0 kWh',
+    'PV 10%: unavailable - PV: unavailable',
+  ]);
+  assert.equal((rendered.match(/plan-legend-btn/g) || []).length, 1);
+  assert.match(rendered, /Today[\s\S]*plan-legend-btn[\s\S]*Tomorrow/);
+  assert.match(rendered, /<dialog class="plan-legend-dialog"[\s\S]*Blocked Both[\s\S]*PV estimate[\s\S]*PV lower estimate \(10%\)[\s\S]*<\/dialog>/);
   assert.match(rendered, /No editable price intervals/);
   assert.equal((rendered.match(/Prices not yet available/g) || []).length, 2);
   assert.doesNotMatch(rendered, /class="plan-picker"|threshold-hit|Charge Threshold|_setPlanHourAction/);
