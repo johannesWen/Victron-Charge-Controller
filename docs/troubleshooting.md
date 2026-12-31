@@ -2,7 +2,7 @@
 
 ## Controller switched to Off or stopped updating
 
-1. Read the **Victron Charge Control** notification and [Overview](dashboard-card.md#overview). Note the previous mode, stop reason, current blocker and pending cleanup. Pause mode automations. Active refreshes stop, but an offline GX may retain an earlier request.
+1. Check the **Victron Charge Control** notification for the previous mode. In Overview, select the red exclamation mark or yellow triangle to open [Controller messages](dashboard-card.md#controller-messages). Check the stop reason, current blocker and pending cleanup. Pause mode automations. Active refreshes stop, but an offline GX may retain an earlier request.
 2. Restore the original GX connection. Both the MQTT Hub and the independent observation channel must be healthy. Check the installation, selected instances, SOC and permanent and RAM values. Follow the [single-writer checks](getting-started/installation.md#give-one-controller-access-to-ess-settings). A competing RAM override must become inactive. Investigate uncertain ownership with your installer.
 3. Wait for fresh readings and verification of outstanding cleanup on the original targets. For example, if communication failed during a discharge hold and Dynamic ESS is now enabled, the controller waits without overwriting it. After the conflict clears, check permanent Idle, the RAM reset and [hold release](operating-guides/disable-discharge.md). Confirm no pending cleanup remains.
 4. As an administrator, use **Overview → Clear stop to Off** or **Configure → Release the GX safety stop**. Review the current event again if it changed. Confirm the mode is still **Off**.
@@ -93,7 +93,7 @@ The card, copied report and ZIP use the same rules. Choose the same interval for
 
 ### Follow GX commands and safety stops
 
-In **Diagnostics → Inspect**, use **Recorded row** to follow the sequence between samples. A recording keeps collecting while control is Off, a stop is latched or the GX is disconnected. The first GX health row shows the starting state. An **existing** command predates the recording and may lack its decision or original limits.
+In **Diagnostics → Saved recordings → Inspect**, use **Recorded row** to follow the sequence between samples. A recording keeps collecting while control is Off, a stop is latched or the GX is disconnected. The first GX health row shows the starting state. An **existing** command predates the recording and may lack its decision or original limits.
 
 1. Find the **sent** row for permanent Idle, the RAM setpoint, discharge hold, maximum feed-in or DC PV feed-in. Compare **Requested** with **Effective**, the grid bounds, the verified export limit and the device step. A blocked or suppressed request did not cause a write. For example, an unchanged target can wait until refresh is due.
 2. Follow the same command reference through readbacks and verification attempts. A refresh with the same value has a new reference. A superseded or cancelled command cannot claim a later observation. Use the decision reference when available. Cleanup may have no planning decision.

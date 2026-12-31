@@ -8,6 +8,8 @@ Read this when a displayed value, write or permission changes. Start with the [c
 
 Standard controls use HA entity services. See [services and entities](../integration/services-and-entities.md) for the corresponding platforms. Treat zero as data and an unavailable state as a reason to check whether the action is still safe. With a valid mode entity, Off remains selectable even when GX status is missing. Active modes require fresh readiness checks. Releasing a stop sends its current identifier and leaves the controller Off. Resuming a previously forced mode needs confirmation. `_runModeAction` invalidates cached status after the attempt.
 
+For Battery Power Control, Grid Consumer and Measured Grid Import Limit, `_powerSource` reads [switch attributes](../../custom_components/victron_charge_control/switch.py). Check `source_available` for battery and consumer power and `grid_source_available` for the import limit. Native GX inputs need no HA sensor mirror. Recheck before enabling, accept zero watts and allow an enabled switch to be turned off during a reading outage. The [card tests](../../frontend/test/overview-card.test.mjs) cover an outage between render and click.
+
 ## Schedule edits
 
 [Plan sensor attributes](../../custom_components/victron_charge_control/sensor.py) carry the structured periods used by [normalizePlan](../../frontend/src/solar-forecast.mjs). [Local hour labels](../domain/scheduling.md) can repeat and an hour can contain several priced periods. Preserve the absolute start and end through picker selection. Revalidate against live data before applying an edit, including price availability, expiry and changed bounds.

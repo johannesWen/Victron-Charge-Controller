@@ -356,7 +356,12 @@ export class DiagnosticsView {
 
   active(status) {
     return html`
-      <div class="section-header">Recording <span>${PROFILES[status.profile]}</span></div>
+      <div class="record-heading">
+        <ha-icon icon="mdi:record-circle" class="record-live"></ha-icon>Recording
+        <span>${PROFILES[status.profile]}</span>
+      </div>
+      <progress aria-label="Recording progress" value=${status.elapsed_seconds}
+        max=${status.elapsed_seconds + status.remaining_seconds}></progress>
       <div class="record-stats">
         <div>Elapsed <strong>${duration(status.elapsed_seconds)}</strong></div>
         <div>Remaining <strong>${duration(status.remaining_seconds)}</strong></div>
@@ -365,17 +370,19 @@ export class DiagnosticsView {
       </div>
       ${incidents(status)}
       <button class="record-action" ?disabled=${!!this.pending}
-        @click=${() => this.command('stop')}>Stop & Save</button>
+        @click=${() => this.command('stop')}><ha-icon icon="mdi:stop"></ha-icon>Stop & Save</button>
     `;
   }
 
   idle(settings) {
     return html`
-      <div class="section-header">Timed recording · Idle</div>
+      <div class="record-heading">
+        <ha-icon icon="mdi:timer-outline"></ha-icon>Timed recording <span>Idle</span>
+      </div>
       ${this.duration(settings.duration_minutes)}
       ${this.profile(settings.profile)}
       <button class="record-action" ?disabled=${this.invalidDuration != null || this.pending?.action === 'start' || this.pending?.start}
-        @click=${() => this.command('start')}>Start recording</button>
+        @click=${() => this.command('start')}><ha-icon icon="mdi:record-circle-outline"></ha-icon>Start recording</button>
     `;
   }
 
@@ -454,7 +461,7 @@ export class DiagnosticsView {
     const invalid = this.lookback === null
       || (this.lookback && (!Number.isInteger(minutes) || minutes < 1 || minutes > 60));
     return html`
-      <div class="section-header">Recent history <span>Memory only · 32 MB</span></div>
+      <p>Memory only · 32 MB</p>
       <label>Buffer duration
         <select .value=${live(String(ring_minutes))} ?disabled=${!!this.pending}
           @change=${event => this.command('configure', { ring_minutes: Number(event.target.value) })}>
@@ -490,7 +497,7 @@ export class DiagnosticsView {
           .value=${live(this.note ?? '')} @input=${event => { this.note = event.target.value; }}>
       </label>
       <p>Do not enter credentials or identifiers.</p>
-      <button class="record-action" ?disabled=${!!this.pending}
+      <button class="record-action record-marker" ?disabled=${!!this.pending}
         @click=${() => this.command('mark', this.note ? { comment: this.note } : {})}>Mark Event</button>
     `;
   }
@@ -522,8 +529,10 @@ export class DiagnosticsView {
     const label = armed ? 'Disarm automatic recording' : needsRing
       ? `Enable ${minutes} min ring and arm` : 'Arm automatic recording';
     return html`
-      <details>
-        <summary>Automatic recording · ${armed ? 'Armed' : 'Off'}</summary>
+      <details class="fold">
+        <summary><ha-icon icon="mdi:lightning-bolt-outline"></ha-icon>Automatic recording
+          <span>${armed ? 'Armed' : 'Off'}</span>
+        </summary>
         <p>Changes apply to all cards. Use zero minutes before an incident to record without a ring.</p>
         ${this.numberOption(settings, 'before_minutes', 'Before incident (min)', 0, 60)}
         ${this.numberOption(settings, 'after_minutes', 'After incident (min)', 0, 30)}
@@ -546,8 +555,10 @@ export class DiagnosticsView {
 
   retention(settings) {
     return html`
-      <details>
-        <summary>Recording storage limits</summary>
+      <details class="fold">
+        <summary><ha-icon icon="mdi:database-outline"></ha-icon>Recording storage limits
+          <span>${settings.storage_limit_mb} MB</span>
+        </summary>
         <p>Changes apply to all cards immediately and can delete older unprotected recordings.</p>
         ${[
           ['retention_days', 'Retention days', 1, 30],
@@ -628,20 +639,32 @@ export class DiagnosticsView {
 
   render() {
     if (!this.state) return html`<p>Recording status unavailable</p>`;
-    const { last_error, last_error_code } = this.state.status;
+    const { status, settings, recordings } = this.state;
+    const { last_error, last_error_code } = status;
     const message = this.invalidDuration != null ? 'Choose a whole number of minutes from 15 to 1440.'
       : this.error || RECORDING_ERRORS.get(last_error_code) || ((last_error_code || last_error) && 'Recording failed.');
     return html`
-      <section class="recording section">
-        ${this.state.status.active ? this.active(this.state.status) : this.idle(this.state.settings)}
+      <section class="recording">
+        <div class="record-panel">
+          ${status.active ? this.active(status) : this.idle(settings)}
+          ${status.active || settings.ring_enabled ? this.marker() : nothing}
+        </div>
         ${message ? html`<p role="alert">${message}</p>` : nothing}
-        ${this.history(this.state.settings, this.state.status)}
-        ${this.state.status.active || this.state.settings.ring_enabled ? this.marker() : nothing}
-        ${this.automatic(this.state.settings)}
-        ${this.retention(this.state.settings)}
-        <div class="section-header">Saved recordings <span>${size(this.state.status.storage_bytes)} used</span></div>
-        ${this.state.recordings.length ? this.state.recordings.map(session => this.saved(session))
-          : html`<span>No saved recordings</span>`}
+        <details class="fold">
+          <summary><ha-icon icon="mdi:history"></ha-icon>Recent history
+            <span>${settings.ring_enabled ? duration(status.ring_coverage_seconds) : 'Off'}</span>
+          </summary>
+          ${this.history(settings, status)}
+        </details>
+        <details class="fold">
+          <summary><ha-icon icon="mdi:folder-outline"></ha-icon>Saved recordings
+            <span>${recordings.length} · ${size(status.storage_bytes)}</span>
+          </summary>
+          ${recordings.length ? recordings.map(session => this.saved(session))
+            : html`<p>No saved recordings</p>`}
+        </details>
+        ${this.automatic(settings)}
+        ${this.retention(settings)}
       </section>
     `;
   }

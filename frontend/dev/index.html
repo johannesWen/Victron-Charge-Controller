@@ -185,7 +185,7 @@
     //                   suffix collision; card must resolve via fallback)
     //   missingentity — drop the fixed_plans sensor entirely (card must warn)
     //   failservice   — reject every service call (card must drop the
-    //                   optimistic state instantly and show the banner)
+    //                   optimistic state instantly and flag the error in the header)
     //   devicename    — prefix all integration entities with a device name
     //                   (sensor.garage_...; card must resolve via fallback)
     const MODES = window.location.hash.slice(1).split(',').filter(Boolean);

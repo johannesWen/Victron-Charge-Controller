@@ -257,12 +257,11 @@ for (const state of ['on', 'off']) test(`Grid Consumer ${state} uses the existin
   assert.equal(calls[0][2].entity_id, 'switch.victron_charge_control_grid_consumer');
 });
 
-for (const state of ['on', 'off']) test(`Grid Consumer invalid power warning follows ${state} state without disabling`, () => {
+for (const state of ['on', 'off']) test(`Grid Consumer with missing legacy power permits only Off from ${state}`, () => {
   const templates = [], instance = gridConsumerCard({ state, attributes: { source_entity: 'sensor.ev', power_w: null } }, templates);
   const rendered = instance._renderGridConsumer();
-  assert.match(rendered, /\.disabled=false/);
-  if (state === 'on') assert.match(rendered, /invalid or unavailable; zero offset/);
-  else assert.doesNotMatch(rendered, /zero offset/);
+  assert.ok(rendered.includes(`.disabled=${state === 'off'}`));
+  assert.doesNotMatch(rendered, /Consumer power is invalid|zero offset|role="status"/);
 });
 
 test('Grid Consumer accepts a valid zero reading without a warning', () => {

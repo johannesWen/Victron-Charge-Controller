@@ -17,7 +17,7 @@ It does not apply in Off mode. Active Battery Power Control replaces this offset
 The controller subtracts current solar surplus from the load and adds any remaining demand to the grid target.
 It then applies grid and feed-in limits.
 Without a valid solar reading, it adds the full load.
-With an invalid consumer reading, it removes the adjustment and shows a warning.
+With an invalid consumer reading, it removes the adjustment. The card lets you turn Grid Consumer off and waits for a valid reading before allowing you to turn it on again.
 
 For example, a `3,000 W` load with `2,000 W` of solar surplus adds `1,000 W` to the target.
 Without solar surplus, a `3,000 W` charging target plus a `3,000 W` load requests `6,000 W`.

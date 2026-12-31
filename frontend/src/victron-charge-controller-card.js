@@ -27,8 +27,8 @@ const MODE_META = {
 };
 
 const ACTION_META = {
-  unavailable: { icon: 'mdi:help-circle-outline', label: 'Action unavailable' },
-  blocked:     { icon: 'mdi:cancel',              label: 'Action blocked' },
+  unavailable: { label: 'Action unavailable' },
+  blocked:     { label: 'Action blocked' },
   idle:      { icon: 'mdi:pause-circle-outline', label: 'Idle' },
   charge:    { icon: 'mdi:battery-charging',     label: 'Charging' },
   pv_charge: { icon: 'mdi:solar-power-variant',  label: 'PV Charging' },
@@ -43,8 +43,8 @@ const RECOVERY_PAUSE_REASONS = new Map([
 ]);
 
 const FEED_IN_META = {
-  'Price unavailable': { icon: 'mdi:currency-eur-off', label: 'Price unavailable' },
-  unavailable: { icon: 'mdi:help-circle-outline', label: 'Feed-in unavailable' },
+  'Price unavailable': { label: 'Price unavailable' },
+  unavailable: { label: 'Feed-in unavailable' },
   default: { icon: 'mdi:transmission-tower',          label: 'Default' },
   reduced: { icon: 'mdi:transmission-tower-off',      label: 'Reduced' },
 };
@@ -67,7 +67,7 @@ const HELP_TEXT = {
     { heading: 'Timed recordings', items: [
       'Administrators share one recorder per integration. Duration and profile changes apply to the next recording.',
       'Home Assistant keeps recording when you close the dashboard, switch to Off or lose the GX connection. Stop & Save finishes early.',
-      'Open Inspect, then Charts & findings to review a recording. The shared UTC cursor avoids ambiguous local times.',
+      'Expand Saved recordings and choose Inspect, then Charts & findings to review a recording. The shared UTC cursor avoids ambiguous local times.',
       'Set start and Set end narrow the timeline at the cursor. Export this range opens a fresh Support preview form.',
       'Charts preserve extremes. A dash means a signal is unavailable. A marker count groups nearby events of one kind. Use Previous row and Next row for the originals.',
       'Samples include unavailable readings. A gap means rows or events were lost. Positive grid and battery power mean import and charging respectively.',
@@ -613,6 +613,9 @@ class VictronChargeControllerCard extends LitElement {
     super.disconnectedCallback();
     this._forecastPoller.stop();
     this._gxPoller.stop();
+    this.renderRoot?.querySelector?.('.message-dialog')?.close();
+    clearTimeout(this._serviceErrorTimer);
+    this._serviceErrorTimer = null;
     this._diagnostics?.stop();
     this._diagnostics = null;
     this._gxStatus = null;
@@ -810,6 +813,8 @@ class VictronChargeControllerCard extends LitElement {
     const state = this._val('switch', key);
     if (state !== 'on' && state !== 'off') return;
     const on = state === 'on';
+    if (!on && ['battery_power_control', 'grid_consumer', 'measured_grid_import_limit'].includes(key)
+      && this._powerSource(key).disabled) return;
     this._callService('switch', on ? 'turn_off' : 'turn_on', {
       entity_id: this._eid('switch', key),
     });
@@ -1270,9 +1275,9 @@ class VictronChargeControllerCard extends LitElement {
 
   _renderHelpLabel(label, key, className = 'control-label', unit = null, source = '') {
     return html`<button type="button" class="${className} setting-help-label"
-      aria-label=${`Help for ${label}`} aria-description=${source || nothing} aria-haspopup="dialog"
+      aria-label=${`Help for ${label}`} aria-description=${source || nothing} title=${source || nothing} aria-haspopup="dialog"
       @click=${(e) => this._openHelp({ key, label, unit }, e.currentTarget)}
-    >${label}${source ? html`<small class="power-source">${source}</small>` : nothing}</button>`;
+    >${label}</button>`;
   }
 
   _renderHelpIcon(label, key) {
@@ -1288,17 +1293,24 @@ class VictronChargeControllerCard extends LitElement {
     return { min, max, step };
   }
 
-  _powerSource(state, gxLabel, prefix = '') {
+  _powerSource(key) {
+    const state = this._state('switch', key);
     const attrs = state?.attributes ?? {};
+    const prefix = key === 'measured_grid_import_limit' ? 'grid_' : '';
     const entity = attrs[`${prefix}source_entity`];
-    // Older switches identify their input only by its HA entity.
-    const configured = attrs[`${prefix}source_configured`] ?? Boolean(entity);
-    const available = attrs[`${prefix}source_available`];
-    const name = attrs[`${prefix}source_type`] === 'gx' ? gxLabel
-      : typeof entity === 'string' && /^sensor\.[a-z0-9_]+$/.test(entity) ? entity : '';
-    const status = typeof available === 'boolean' ? ` · ${available ? 'available' : 'unavailable'}` : '';
-    const source = configured && name ? name + status : '';
-    return { configured, available, source };
+    const source = typeof entity === 'string' && /^sensor\.[a-z0-9_]+$/.test(entity) ? entity : '';
+    const configured = attrs[`${prefix}source_configured`] ?? Boolean(source);
+    // Older switches may expose only the source entity or watts without an availability flag.
+    const watts = attrs[`${prefix}power_w`];
+    let available = attrs[`${prefix}source_available`];
+    if (available == null) {
+      const reading = this.hass?.states?.[source]?.state;
+      available = watts === undefined
+        ? typeof reading === 'string' && reading.trim() !== '' && Number.isFinite(Number(reading))
+        : Number.isFinite(watts);
+    }
+    const disabled = state?.state !== 'on' && (state?.state !== 'off' || !configured || available !== true);
+    return { configured, disabled, source };
   }
 
   _renderToggle(label, switchKey, disabled = false, disabledReason = '', source = '') {
@@ -1321,20 +1333,10 @@ class VictronChargeControllerCard extends LitElement {
   }
 
   _renderGridConsumer() {
-    const state = this._state('switch', 'grid_consumer');
-    const { configured, available, source } = this._powerSource(state);
-    const disabled = !configured || !['on', 'off'].includes(state?.state);
-    const message = !configured
-      ? 'Configure a Grid consumer power sensor in the integration options to enable Grid Consumer.'
-      : disabled
-        ? 'Grid Consumer switch is unavailable.'
-        : state.state === 'on' && !(available ?? state.attributes.power_w != null)
-          ? 'Consumer power is invalid or unavailable; zero offset is applied.'
-          : '';
-    return html`
-      ${this._renderToggle('Grid Consumer', 'grid_consumer', disabled, disabled ? message : '', source)}
-      ${message && !disabled ? html`<div class="forecast-status" role="status">${message}</div>` : nothing}
-    `;
+    const { configured, disabled, source } = this._powerSource('grid_consumer');
+    const message = configured ? 'Grid Consumer switch is unavailable. Check the power reading.'
+      : 'Configure a Grid consumer power sensor in the integration options to enable Grid Consumer.';
+    return this._renderToggle('Grid Consumer', 'grid_consumer', disabled, disabled ? message : '', source);
   }
 
   _renderBatteryPowerControl(showDisableDischarge = true) {
@@ -1350,12 +1352,11 @@ class VictronChargeControllerCard extends LitElement {
       disabled: 'The controller uses the normal grid target.',
       inactive: 'The controller uses the normal grid target.',
     }[limitStatus];
-    const { configured, source } = this._powerSource(state, 'GX battery');
-    const disabled = state?.state !== 'on' && (!configured || state?.state !== 'off');
+    const { configured, disabled, source } = this._powerSource('battery_power_control');
     const message = !configured
       ? 'GX battery power is unavailable. Check the GX connection and battery readings.'
       : disabled
-        ? 'Battery Power Control switch is unavailable.'
+        ? 'Battery Power Control switch or battery reading is unavailable.'
         : state.state === 'on' ? ({
           inactive: 'Battery feedback is inactive for the current action; grid-only control is active.',
           waiting: paired ? 'Waiting for settled grid and battery reports before the next feedback adjustment.'
@@ -1820,7 +1821,7 @@ class VictronChargeControllerCard extends LitElement {
     const gridConsumer = this._state('switch', 'grid_consumer');
     const visibleTerms = terms.filter(([key]) => (!['battery_feedback_w', 'site_load_w', 'meter_fallback_w'].includes(key) || calculation?.[key] !== 0)
       && (key !== 'grid_consumer_w'
-        || (gridConsumer?.state === 'on' && this._powerSource(gridConsumer).configured)));
+        || (gridConsumer?.state === 'on' && this._powerSource('grid_consumer').configured)));
     const watts = value => `${Math.abs(value).toLocaleString(undefined, { maximumFractionDigits: 1 })} W`;
     const direction = value => value > 0 ? 'charge' : value < 0 ? 'discharge' : 'idle';
 
@@ -1916,28 +1917,54 @@ class VictronChargeControllerCard extends LitElement {
       `, 'control_mode')}`;
   }
 
-  _renderGxStatus() {
+  _renderGxConnection() {
+    const connected = this._gxStatus?.connected;
+    const label = connected === true ? 'GX online' : connected === false ? 'GX offline' : 'GX status unavailable';
+    const icon = connected === true ? 'mdi:lan-connect' : connected === false ? 'mdi:lan-disconnect' : 'mdi:lan-pending';
+    return html`<ha-icon class="gx-connection" data-connected=${connected ?? nothing}
+      .icon=${icon} role="img" aria-label=${label} title=${label}></ha-icon>`;
+  }
+
+  _gxMessages() {
     const status = this._gxStatus;
-    if (!status) return html`<div class="gx-status">GX status unavailable · Control unavailable</div>`;
+    const errors = [], warnings = [];
+    if (!status) {
+      warnings.push(['Control unavailable', 'GX status unavailable']);
+      return { errors, warnings };
+    }
     const cleanup = status.cleanup?.filter(key => Object.hasOwn(GX_TARGETS, key)).map(key => GX_TARGETS[key]) || [];
     const stopReason = status.latched ? gxMessage(status.reason) : null;
     const blocker = status.blocker ? gxMessage(status.blocker)
+      : status.conflicts?.length ? gxMessage(status.conflicts.join(', '))
       : gxFirstModeBlocked(status) ? gxUnavailable(status.required_unavailable) : null;
-    const blocked = !status.connected || blocker || status.latched || status.conflict
-      || status.migration_pending || status.cleanup?.length;
+    const blocked = !status.connected || !!blocker || status.latched || status.conflict
+      || status.migration_pending || status.cleanup?.length > 0;
     const repair = status.migration_pending ? 'Complete GX setup in Repairs'
       : status.conflict ? 'Review GX control conflict in Repairs'
       : CONTROL_MODES.includes(status.resume_mode) && status.resume_mode !== 'off' ? 'Review previous mode in Repairs' : null;
-    const control = blocked ? 'blocked' : status.mode === 'off' ? 'off'
-      : CONTROL_MODES.includes(status.mode) ? 'active' : 'unavailable';
-    return html`
-      <div class="gx-status" role="status" data-control=${control}>
-        GX ${status.connected ? 'connected' : 'offline'} · Control ${control}
-        ${stopReason ? html`<div>Safety stop — ${stopReason}</div>` : nothing}
-        ${cleanup.length ? html`<div>Pending cleanup — ${cleanup.join(', ')}</div>` : nothing}
-        ${blocker && blocker !== stopReason && !status.migration_pending ? html`<div>${blocker}</div>` : nothing}
-        ${repair ? html`<a href="/config/repairs">${repair}</a>` : nothing}
-      </div>`;
+
+    if (stopReason) errors.push(['Safety stop', stopReason]);
+    if (status.migration_pending) {
+      warnings.push(['GX setup required', 'Complete setup before selecting an active mode.']);
+    } else if (blocker && blocker !== stopReason) {
+      errors.push(['Current blocker', blocker]);
+    } else if (!status.connected && !stopReason) {
+      errors.push(['Current blocker', 'GX disconnected']);
+    } else if (status.conflict && !stopReason) {
+      errors.push(['Current blocker', 'GX control conflict']);
+    } else if (!blocked && !CONTROL_MODES.includes(status.mode)) {
+      warnings.push(['Control unavailable', 'The current mode is unknown.']);
+    }
+    if (status.cleanup?.length) warnings.push(['Pending cleanup', cleanup.join(', ') || 'Details unavailable']);
+    if (status.warnings) {
+      for (const [key, label] of Object.entries(GX_TARGETS)) {
+        if (status.warnings[key]) warnings.push([label, gxMessage(status.warnings[key])]);
+      }
+    }
+    if (repair && !status.migration_pending && !status.conflict) {
+      warnings.push(['Previous mode available', MODE_META[status.resume_mode].label]);
+    }
+    return { errors, warnings, repair, blocked, off: !blocked && status.mode === 'off' };
   }
 
   _renderGxTargets(status) {
@@ -1986,31 +2013,30 @@ class VictronChargeControllerCard extends LitElement {
         <dd>${Number.isFinite(value) ? `${value}${key === 'soc' ? '%' : ' W'}` : gxState(status.capabilities?.[key])}${time ? ` · ${time}` : ''}</dd>
       </div>`;
     };
-    return this._renderSection('GX status', 'mdi:access-point', html`
-      ${failed?.role === 'ram' && GX_COMMAND_STATES.includes(failed.state) ? html`
-        <div>At stop · RAM ${failed.state} · Requested ${gxTarget('ram', failed.requested)}
-          · Effective ${gxTarget('ram', failed.value)} · Observed ${gxTarget('ram', failed.observation?.value)}</div>
-      ` : nothing}
-      ${Object.entries(GX_TARGETS).map(([key, label]) => status.warnings?.[key]
-        ? html`<div>Warning · ${label} — ${gxMessage(status.warnings[key])}</div>` : nothing)}
-      ${this._renderGxTargets(status)}
-      <dl class="gx-readings">
-        <div><dt>Last communication</dt><dd>${age ? `${age} ago` : 'unavailable'}</dd></div>
-        ${measured.map(reading)}
-      </dl>
-      ${unavailable.length ? html`
-        <details>
-          <summary>Unavailable capabilities (${unavailable.length})</summary>
-          <dl class="gx-readings">${unavailable.map(reading)}</dl>
-        </details>` : nothing}
-    `);
+    return html`
+      <details class="fold">
+        <summary><ha-icon icon="mdi:access-point"></ha-icon>GX status</summary>
+        ${failed?.role === 'ram' && GX_COMMAND_STATES.includes(failed.state) ? html`
+          <div>At stop · RAM ${failed.state} · Requested ${gxTarget('ram', failed.requested)}
+            · Effective ${gxTarget('ram', failed.value)} · Observed ${gxTarget('ram', failed.observation?.value)}</div>
+        ` : nothing}
+        ${this._renderGxTargets(status)}
+        <dl class="gx-readings">
+          <div><dt>Last communication</dt><dd>${age ? `${age} ago` : 'unavailable'}</dd></div>
+          ${measured.map(reading)}
+        </dl>
+        ${unavailable.length ? html`
+          <details>
+            <summary>Unavailable capabilities (${unavailable.length})</summary>
+            <dl class="gx-readings">${unavailable.map(reading)}</dl>
+          </details>` : nothing}
+      </details>
+    `;
   }
 
   _renderOverviewView() {
     return html`
-      ${this._renderServiceErrorBanner()}
       ${this._renderModeSection(true)}
-      ${this._renderGxEvidence()}
       ${this._renderSection('Grid Setpoint', 'mdi:transmission-tower', this._renderSetpointCalculation())}
       ${this._renderSection('Settings', 'mdi:cog', html`
         ${this._renderTogglePair([
@@ -2021,14 +2047,12 @@ class VictronChargeControllerCard extends LitElement {
           ${this._renderBatteryPowerControl(false)}
           <div>${this._renderGridConsumer()}</div>
         </div>
-      `)}`;
+      `)}
+      ${this._renderGxEvidence()}`;
   }
 
   _renderControlsView() {
-    const importLimit = this._state('switch', 'measured_grid_import_limit');
-    const grid = this._powerSource(importLimit, 'GX grid', 'grid_');
-    const importLimitUnavailable = importLimit?.state !== 'on'
-      && (importLimit?.state !== 'off' || !grid.configured);
+    const grid = this._powerSource('measured_grid_import_limit');
     const feedIn = this._val('switch', 'grid_feed_in_control') === 'on';
     const relative = this._relativeAutoMode();
     const relativeUnavailable = !['on', 'off'].includes(this._val('switch', 'relative_auto_mode'));
@@ -2060,8 +2084,8 @@ class VictronChargeControllerCard extends LitElement {
         ${this._renderSlider('Idle Setpoint', 'idle_setpoint', ' W')}
         ${this._renderSlider('Min Grid Setpoint', 'min_grid_setpoint', ' W')}
         ${this._renderSlider('Max Grid Setpoint', 'max_grid_setpoint', ' W')}
-        ${this._renderToggle('Measured Grid Import Limit', 'measured_grid_import_limit', importLimitUnavailable,
-          importLimitUnavailable ? 'Switch unavailable. Check the grid power source in the integration settings.' : '', grid.source)}
+        ${this._renderToggle('Measured Grid Import Limit', 'measured_grid_import_limit', grid.disabled,
+          grid.disabled ? 'Switch unavailable. Check the grid power source in the integration settings.' : '', grid.source)}
       `)}
 
       <!-- Keep automatic scheduling settings available in every control mode. -->
@@ -2093,7 +2117,6 @@ class VictronChargeControllerCard extends LitElement {
         ${this._renderPriceFormulaField('buy_price', 'Import price formula')}
         ${this._renderPriceFormulaField('sell_price', 'Export price formula')}
       `, 'price_formulas')}
-      ${this._renderServiceErrorBanner()}
 
       <!-- Grid Feed-in -->
       ${this._renderSection('Grid Feed-in', 'mdi:solar-power', html`
@@ -2698,7 +2721,7 @@ class VictronChargeControllerCard extends LitElement {
     this.requestUpdate();
     this.updateComplete.then(() => {
       if (!this._helpOpen) return;
-      const closeBtn = this.renderRoot?.querySelector?.('.vcc-help-close');
+      const closeBtn = this.renderRoot?.querySelector?.('.vcc-help-overlay .vcc-help-close');
       if (closeBtn) closeBtn.focus();
     });
   }
@@ -2727,7 +2750,7 @@ class VictronChargeControllerCard extends LitElement {
       // The close button is the dialog's only interactive element. Trap both
       // Tab directions here so the underlying settings cannot receive input.
       e.preventDefault();
-      this.renderRoot?.querySelector?.('.vcc-help-close')?.focus();
+      this.renderRoot?.querySelector?.('.vcc-help-overlay .vcc-help-close')?.focus();
     }
   }
 
@@ -3244,8 +3267,6 @@ class VictronChargeControllerCard extends LitElement {
   _renderPlanView() {
     return html`
       <div class="plan-container">
-        ${this._renderFixedPlansWarning()}
-        ${this._renderServiceErrorBanner()}
         ${this._renderPlanTabs()}
         ${this._planPage === 'auto'
           ? this._renderAutoPlanPage()
@@ -3253,8 +3274,8 @@ class VictronChargeControllerCard extends LitElement {
       </div>`;
   }
 
-  _renderFixedPlansWarning() {
-    if (this._state('sensor', 'fixed_plans')) return nothing;
+  _fixedPlansWarning() {
+    if (this._state('sensor', 'fixed_plans')) return null;
     if (!this._warnedMissingFixedPlans) {
       this._warnedMissingFixedPlans = true;
       console.warn(
@@ -3263,34 +3284,7 @@ class VictronChargeControllerCard extends LitElement {
         + 'Update/restart Home Assistant so card and integration match.',
       );
     }
-    return html`
-      <div class="warning">
-        <ha-icon icon="mdi:alert-outline"></ha-icon>
-        <span>
-          Fixed-plan data not found — no entity matching
-          <code>*${this.config.entity_prefix}_fixed_plans</code>.
-          Update or restart Home Assistant so the integration matches the card.
-        </span>
-      </div>`;
-  }
-
-  _renderServiceErrorBanner() {
-    if (!this._lastServiceError) return nothing;
-    if (Date.now() - this._lastServiceError.ts > 6000) {
-      this._lastServiceError = null;
-      return nothing;
-    }
-    if (!this._serviceErrorBannerTimer) {
-      this._serviceErrorBannerTimer = setTimeout(() => {
-        this._serviceErrorBannerTimer = null;
-        this.requestUpdate();
-      }, 6500);
-    }
-    return html`
-      <div class="warning" role="alert">
-        <ha-icon icon="mdi:alert-outline"></ha-icon>
-        <span>Service call failed: ${this._lastServiceError.message}</span>
-      </div>`;
+    return `Check *${this.config.entity_prefix}_fixed_plans. Update or restart Home Assistant so the integration matches the card.`;
   }
 
   _openPlanPage(page) {
@@ -3690,6 +3684,117 @@ class VictronChargeControllerCard extends LitElement {
       </div>`;
   }
 
+  // ── Shared header and messages ────────────────────────────
+
+  _currentServiceError() {
+    if (!this._lastServiceError) return null;
+    const remaining = this._lastServiceError.ts + 6000 - Date.now();
+    if (remaining <= 0) {
+      // Keep a failure readable until the operator closes the dialog.
+      if (!this.renderRoot?.querySelector?.('.message-dialog')?.open) this._lastServiceError = null;
+    } else if (!this._serviceErrorTimer) {
+      this._serviceErrorTimer = setTimeout(() => {
+        this._serviceErrorTimer = null;
+        this.requestUpdate();
+      }, remaining);
+    }
+    return this._lastServiceError?.message;
+  }
+
+  _headerState(modeEntity, view) {
+    const messages = this._gxMessages();
+    const { errors, warnings } = messages;
+    const serviceError = this._currentServiceError();
+    if (serviceError) errors.push(['Service call failed', serviceError]);
+    if (!modeEntity && view !== 'diagnostics') {
+      errors.push(['Victron Charge Control entities not found', `Check entity prefix: ${this.config.entity_prefix}`]);
+      return { messages };
+    }
+    const fixedPlansWarning = view === 'plan' && this._fixedPlansWarning();
+    if (fixedPlansWarning) warnings.push(['Fixed-plan data not found', fixedPlansWarning]);
+
+    const actionSensor = this._state('sensor', 'desired_action');
+    const action = Object.hasOwn(ACTION_META, actionSensor?.state) ? actionSensor.state : 'unavailable';
+    const recovery = ['auto', 'manual'].includes(modeEntity?.state) ? actionSensor?.attributes : undefined;
+    const recoveryTarget = recovery?.soc_recovery_target;
+    const recoveryPauseReason = RECOVERY_PAUSE_REASONS.get(recovery?.soc_recovery_pause_reason);
+    let chargingTarget;
+    if (recoveryPauseReason) {
+      const target = Number.isFinite(recoveryTarget) ? ` to ${recoveryTarget}%` : '';
+      warnings.push([`SOC recovery${target} paused`, recoveryPauseReason]);
+    } else if (Number.isFinite(recoveryTarget)) {
+      if (action === 'charge') {
+        chargingTarget = `${recoveryTarget}%`;
+      } else if (action === 'idle') {
+        warnings.push([`SOC recovery to ${recoveryTarget}%`,
+          recovery.soc_recovery_paused_by_max_soc ? 'Paused by Max SOC' : 'Awaiting restart']);
+      }
+    }
+    const feedIn = this._val('sensor', 'grid_feed_in_status');
+    const feedInStatus = Object.hasOwn(FEED_IN_META, feedIn) ? feedIn : 'unavailable';
+    const showFeedIn = ['default', 'reduced'].includes(feedInStatus);
+    const showAction = !['unavailable', 'blocked'].includes(action);
+    if (!showFeedIn) warnings.push(['Grid feed-in', FEED_IN_META[feedInStatus].label]);
+    if (!showAction) warnings.push(['Desired action', ACTION_META[action].label]);
+    return {
+      messages, chargingTarget,
+      action: showAction ? action : null,
+      feedInStatus: showFeedIn ? feedInStatus : null,
+    };
+  }
+
+  _renderMessageButton({ errors, warnings }) {
+    if (!errors.length && !warnings.length) return nothing;
+    const summary = [
+      errors.length && `${errors.length} error${errors.length === 1 ? '' : 's'}`,
+      warnings.length && `${warnings.length} warning${warnings.length === 1 ? '' : 's'}`,
+    ].filter(Boolean).join(', ');
+    return html`
+      <button class="message-button" type="button" aria-haspopup="dialog"
+        aria-label=${`Show messages, ${summary}`} title=${summary}
+        @click=${() => this.renderRoot.querySelector('.message-dialog').showModal()}>
+        ${errors.length ? html`<ha-icon class="error-icon" icon="mdi:exclamation-thick" aria-hidden="true"></ha-icon>` : nothing}
+        ${warnings.length ? html`<ha-icon class="warning-icon" icon="mdi:alert" aria-hidden="true"></ha-icon>` : nothing}
+      </button>`;
+  }
+
+  _renderMessageDialog({ errors, warnings, repair, blocked }) {
+    const group = (heading, icon, items) => items.length ? html`
+      <section class="message-group">
+        <h3>${icon}${heading} <span>${items.length}</span></h3>
+        <ul>
+          ${items.map(([title, detail]) => html`<li><strong>${title}</strong><span>${detail}</span></li>`)}
+        </ul>
+      </section>` : nothing;
+    return html`
+      <dialog class="message-dialog" aria-labelledby="message-title"
+        @click=${e => { if (e.target === e.currentTarget) e.currentTarget.close(); }}
+        @close=${() => {
+          if (!this.isConnected) return;
+          this.requestUpdate();
+          this.updateComplete.then(() => this.renderRoot.querySelector('.message-button, .help-btn')?.focus());
+        }}>
+        <div class="vcc-help-dialog">
+          <div class="vcc-help-header">
+            <div>
+              <h2 id="message-title">Controller messages</h2>
+              ${blocked ? html`<span class="control-blocked">Control blocked</span>` : nothing}
+            </div>
+            <button type="button" class="vcc-help-close" aria-label="Close messages" autofocus
+              @click=${e => e.currentTarget.closest('dialog').close()}>
+              <ha-icon icon="mdi:close"></ha-icon>
+            </button>
+          </div>
+          <div class="message-body" aria-live="polite">
+            ${group('Errors', html`<ha-icon class="error-icon" icon="mdi:exclamation-thick"></ha-icon>`, errors)}
+            ${group('Warnings', html`<ha-icon class="warning-icon" icon="mdi:alert"></ha-icon>`, warnings)}
+            ${repair ? html`<a href="/config/repairs">${repair}</a>` : nothing}
+            ${!errors.length && !warnings.length ? html`<p>No current messages</p>` : nothing}
+          </div>
+        </div>
+      </dialog>`;
+  }
+
   // ── Main render ─────────────────────────────────────────
 
   render() {
@@ -3700,41 +3805,7 @@ class VictronChargeControllerCard extends LitElement {
 
     const modeEntity = this._state('select', 'control_mode');
     const view = normalizeView(this.config.view);
-    if (!modeEntity && view !== 'diagnostics') {
-      return html`
-        <ha-card>
-          <div class="card-content">
-            ${this._renderGxStatus()}
-            <div class="warning">
-              <ha-icon icon="mdi:alert-outline"></ha-icon>
-              <span>
-                Victron Charge Control entities not found.
-                Check entity prefix: <code>${this.config.entity_prefix}</code>
-              </span>
-            </div>
-          </div>
-        </ha-card>`;
-    }
-
-    const actionSensor = this._state('sensor', 'desired_action');
-    const action = Object.hasOwn(ACTION_META, actionSensor?.state) ? actionSensor.state : 'unavailable';
-    const recovery = ['auto', 'manual'].includes(modeEntity?.state) ? actionSensor?.attributes : undefined;
-    const recoveryTarget = recovery?.soc_recovery_target;
-    const recoveryPauseReason = RECOVERY_PAUSE_REASONS.get(recovery?.soc_recovery_pause_reason);
-    const actMeta = ACTION_META[action];
-    let actionLabel = actMeta.label;
-    if (!recoveryPauseReason && Number.isFinite(recoveryTarget) && ['charge', 'idle'].includes(action)) {
-      if (action === 'charge') {
-        actionLabel = `SOC recovery charging to ${recoveryTarget}%`;
-      } else {
-        const status = recovery.soc_recovery_paused_by_max_soc
-          ? 'paused by Max SOC' : 'awaiting restart';
-        actionLabel = `SOC recovery to ${recoveryTarget}% ${status}`;
-      }
-    }
-    const feedIn = this._val('sensor', 'grid_feed_in_status');
-    const feedInStatus = Object.hasOwn(FEED_IN_META, feedIn) ? feedIn : 'unavailable';
-    const feedInMeta = FEED_IN_META[feedInStatus];
+    const { action, feedInStatus, chargingTarget, messages } = this._headerState(modeEntity, view);
     const viewTitle = view[0].toUpperCase() + view.slice(1);
     const viewIcon = {
       settings: 'mdi:battery-charging-wireless', overview: 'mdi:view-dashboard',
@@ -3743,30 +3814,30 @@ class VictronChargeControllerCard extends LitElement {
 
     return html`
       <ha-card>
-        <div class="card-header">
-          <div class="header-title">
-            <ha-icon .icon=${viewIcon}></ha-icon>
-            <span>${viewTitle}</span>
-          </div>
-          <div class="header-center">
+        <div class="vcc-header">
+          <div class="header-main">
+            <div class="header-title">
+              <ha-icon .icon=${viewIcon}></ha-icon>
+              <span>${viewTitle}</span>
+            </div>
             <div class="header-badges">
-              <div class="header-badge" data-feed-in=${feedInStatus}>
-                <ha-icon .icon=${feedInMeta.icon}></ha-icon>
-                <span>${feedInMeta.label}</span>
-              </div>
-              <div class="header-badge" data-action=${action}>
-                <ha-icon .icon=${actMeta.icon}></ha-icon>
-                <span>${actionLabel}</span>
-              </div>
-              ${recoveryPauseReason ? html`
-                <div class="header-badge" data-recovery="paused">
-                  <ha-icon icon="mdi:pause-circle-outline"></ha-icon>
-                  <span>SOC recovery${Number.isFinite(recoveryTarget) ? ` to ${recoveryTarget}%` : ''} paused — ${recoveryPauseReason}</span>
-                </div>
-              ` : nothing}
+              ${messages.off ? html`<div class="header-badge" data-control="off" title="Control off">Off</div>` : nothing}
+              ${feedInStatus ? html`
+                <div class="header-badge" data-feed-in=${feedInStatus}>
+                  <ha-icon .icon=${FEED_IN_META[feedInStatus].icon}></ha-icon>
+                  <span>${FEED_IN_META[feedInStatus].label}</span>
+                </div>` : nothing}
+              ${action ? html`
+                <div class="header-badge" data-action=${action}
+                  title=${chargingTarget ? `SOC recovery charging to ${chargingTarget}` : nothing}>
+                  <ha-icon .icon=${ACTION_META[action].icon}></ha-icon>
+                  <span>${chargingTarget ? `Recovery ${chargingTarget}` : ACTION_META[action].label}</span>
+                </div>` : nothing}
             </div>
           </div>
           <div class="header-help">
+            <span class="message-status" role="status">${this._renderMessageButton(messages)}</span>
+            ${this._renderGxConnection()}
             <button
               class="help-btn"
               type="button"
@@ -3779,9 +3850,10 @@ class VictronChargeControllerCard extends LitElement {
             </button>
           </div>
         </div>
+        ${this._renderMessageDialog(messages)}
         <div class="card-content">
-          ${this._renderGxStatus()}
-          ${view === 'diagnostics' ? this._renderDiagnosticsView()
+          ${!modeEntity && view !== 'diagnostics' ? html`<div class="warning">Entities not found</div>`
+            : view === 'diagnostics' ? this._renderDiagnosticsView()
             : view === 'overview' ? this._renderOverviewView() : view === 'plan'
             ? this._renderPlanView()
             : (view === 'history' ? this._renderHistoryView() : this._renderControlsView())}
@@ -3887,12 +3959,12 @@ class VictronChargeControllerCard extends LitElement {
       ha-card { overflow: hidden; }
 
       /* ── Header ────────────────────────────────── */
-      .card-header {
+      .vcc-header {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
-        padding: 16px 16px 0;
+        padding: 12px 16px 0;
       }
       .header-title {
         display: flex; align-items: center; gap: 8px;
@@ -3901,33 +3973,37 @@ class VictronChargeControllerCard extends LitElement {
       }
       .header-title ha-icon { color: var(--vcc-accent); --mdc-icon-size: 22px; }
 
-      .header-center {
-        flex: 1 1 auto;
-        display: flex; align-items: center; justify-content: center;
-        min-width: 0;
+      .header-main {
+        flex: 1; min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px;
       }
       .header-badges {
-        display: flex; align-items: center; gap: 4px;
+        display: flex; align-items: center; gap: 4px; flex: 1 1 max-content; min-width: 0;
         flex-wrap: wrap; justify-content: center;
       }
+      .header-badges:not(:has(.header-badge)) { display: none; }
       .header-badge {
         display: flex; align-items: center; gap: 3px;
-        padding: 2px 6px; border-radius: 12px;
-        font-size: 0.65em; font-weight: 600;
-        background: rgba(158,158,158,0.12); color: var(--vcc-disabled);
+        box-sizing: border-box; max-width: 100%; overflow-wrap: anywhere;
+        padding: 2px 5px; border-radius: 8px;
+        font-size: 11px; line-height: 1.2; font-weight: 500;
+        background: rgba(158,158,158,0.12); color: var(--vcc-text2);
       }
       .header-badge[data-action="charge"]    { background: rgba(76,175,80,0.12);  color: var(--vcc-success); }
       .header-badge[data-action="pv_charge"] { background: rgba(255,183,77,0.12); color: var(--vcc-pv-charge); }
       .header-badge[data-action="discharge"] { background: rgba(255,152,0,0.12);  color: var(--vcc-warning); }
       .header-badge[data-feed-in="default"]  { background: rgba(76,175,80,0.12);  color: var(--vcc-success); }
-      .header-badge[data-action="blocked"],
-      .header-badge[data-feed-in="Price unavailable"],
-      .header-badge[data-recovery="paused"],
       .header-badge[data-feed-in="reduced"]  { background: rgba(255,152,0,0.12);  color: var(--vcc-warning); }
-      .header-badge ha-icon { --mdc-icon-size: 11px; }
+      .header-badge ha-icon { --mdc-icon-size: 11px; flex: none; }
+      .header-badge:is([data-action="idle"], [data-feed-in="default"], [data-control="off"]) {
+        padding: 1px 5px; font-size: 10px;
+      }
+      .header-badge:is([data-action="idle"], [data-feed-in="default"]) ha-icon { display: none; }
+      .gx-connection { --mdc-icon-size: 20px; color: var(--vcc-text2); }
+      .gx-connection[data-connected="true"] { color: var(--vcc-success); }
+      .gx-connection[data-connected="false"] { color: var(--vcc-error); }
 
       .header-help {
-        flex: 0 0 auto;
+        flex: 0 0 auto; gap: 4px;
         display: flex; align-items: center;
       }
       .help-btn {
@@ -3937,6 +4013,61 @@ class VictronChargeControllerCard extends LitElement {
       }
       .help-btn:hover { color: var(--vcc-accent); background: rgba(0,0,0,0.06); }
       .help-btn ha-icon { --mdc-icon-size: 20px; }
+
+      /* ── Controller messages ──────────────────── */
+      .message-status { display: flex; }
+      .message-status:empty { position: absolute; }
+      .message-button {
+        display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+        min-width: 32px; min-height: 32px; padding: 4px; border: 0; border-radius: 16px;
+        background: none; cursor: pointer;
+      }
+      .message-button:hover { background: color-mix(in srgb, var(--vcc-text) 6%, transparent); }
+      .warning-icon { --mdc-icon-size: 21px; color: #f5bc00; }
+      .error-icon {
+        --mdc-icon-size: 20px; color: var(--vcc-error); border-radius: 50%;
+        background: color-mix(in srgb, currentColor 14%, transparent);
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .message-button:not(:hover, :focus-visible) ha-icon {
+          animation: vcc-pulse 2.6s ease-in-out infinite;
+        }
+      }
+      @keyframes vcc-pulse { 50% { opacity: .58; } }
+      .message-dialog {
+        width: min(420px, calc(100% - 32px)); max-width: none;
+        padding: 0; border: 0; border-radius: 14px; background: var(--vcc-bg);
+        box-shadow: 0 12px 48px rgba(0,0,0,.25);
+      }
+      .message-dialog::backdrop { background: rgba(0,0,0,.4); }
+      .message-dialog .vcc-help-dialog {
+        width: 100%; padding: 0; gap: 0; overflow: hidden; box-shadow: none; animation: none;
+      }
+      .message-dialog .vcc-help-header {
+        flex: none; padding: 14px 16px; border-bottom: 1px solid var(--vcc-border);
+      }
+      .message-dialog h2 { font-size: 16px; line-height: 1.4; margin: 0; }
+      .control-blocked { font-size: 13px; color: var(--vcc-text2); }
+      .message-body {
+        display: flex; flex-direction: column; gap: 16px; padding: 16px; overflow: auto;
+        overscroll-behavior: contain; overflow-wrap: anywhere; font-size: 14px; line-height: 1.4;
+      }
+      .message-group h3 {
+        display: flex; align-items: center; gap: 8px; margin: 0 0 8px; font-size: inherit;
+      }
+      .message-group h3 span {
+        font-size: 12px; color: var(--vcc-text2); margin-left: auto;
+      }
+      .message-group ul {
+        margin: 0; padding: 0 12px; border-radius: 10px; list-style: none;
+        background: color-mix(in srgb, var(--vcc-text) 4%, var(--vcc-bg));
+      }
+      .message-group li { padding: 10px 0; }
+      .message-group li + li { border-top: 1px solid var(--vcc-border); }
+      .message-group li strong { display: block; font-size: 13px; font-weight: 600; }
+      .message-group li span { color: var(--vcc-text2); }
+      .message-body a { color: var(--vcc-accent); font-weight: 500; }
+      .message-body p { margin: 0; }
 
       /* ── Help dialog ─────────────────────────── */
       .vcc-help-overlay {
@@ -4010,7 +4141,7 @@ class VictronChargeControllerCard extends LitElement {
       .setting-help-icon ha-icon { --mdc-icon-size: 20px; }
       .setting-help-icon:hover { background: rgba(3,155,229,0.12); }
       .setting-help-label:focus-visible, .setting-help-icon:focus-visible,
-      .vcc-help-close:focus-visible, .help-btn:focus-visible {
+      .vcc-help-close:focus-visible, .help-btn:focus-visible, .message-button:focus-visible {
         outline: 2px solid var(--vcc-help-color, #039be5); outline-offset: 3px;
       }
       @keyframes vcc-help-fade { from { opacity: 0; } to { opacity: 1; } }
@@ -4019,12 +4150,6 @@ class VictronChargeControllerCard extends LitElement {
       /* ── Content ───────────────────────────────── */
       .card-content { padding: 12px 16px 16px; }
 
-      .gx-status {
-        font-size: 0.85em; font-weight: 500; line-height: 1.5;
-        margin-bottom: 10px; color: var(--vcc-text);
-      }
-      .gx-status[data-control="blocked"] { color: var(--vcc-warning); }
-      .gx-status a { display: block; color: var(--vcc-accent); }
       .gx-targets { overflow-x: auto; margin: 6px 0; }
       .gx-targets table { width: 100%; border-collapse: collapse; font-size: 0.8em; }
       .gx-targets th, .gx-targets td {
@@ -4060,11 +4185,40 @@ class VictronChargeControllerCard extends LitElement {
       .section-header ha-icon { --mdc-icon-size: 16px; }
       .section-content { display: flex; flex-direction: column; gap: 0px; }
 
+      .fold { border-top: 1px solid var(--vcc-border); }
+      .fold > summary, .record-heading {
+        display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 500;
+        color: var(--vcc-text); line-height: 1.35;
+      }
+      .fold > summary { cursor: pointer; min-height: 44px; list-style: none; }
+      .fold > summary::-webkit-details-marker { display: none; }
+      .fold > summary::after {
+        content: ''; width: 7px; height: 7px; flex: none; margin: 0 5px 4px auto;
+        border: solid var(--vcc-text2); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg);
+      }
+      .fold[open] > summary::after { transform: rotate(225deg); margin-block: 4px 0; }
+      .fold > summary ha-icon, .record-heading ha-icon {
+        flex: none; --mdc-icon-size: 18px; color: var(--vcc-accent);
+      }
+      .fold > summary span { white-space: nowrap; }
+      .fold > summary span, .record-heading span {
+        margin-left: auto; font-size: 12px; font-weight: 400; color: var(--vcc-text2); text-align: right;
+      }
+      .recording .fold > summary::after { margin-left: 6px; }
+
       /* ── Diagnostics ──────────────────────────── */
       .recording {
         font-size: 0.9em; color: var(--vcc-text); line-height: 1.5;
         overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
       }
+      .record-panel {
+        background: color-mix(in srgb, var(--vcc-accent) 5%, var(--vcc-bg));
+        border-radius: 12px; padding: 12px; margin-bottom: 12px;
+      }
+      .record-heading { font-weight: 600; margin-bottom: 12px; }
+      .record-heading .record-live { color: var(--vcc-error); }
+      .record-panel progress { display: block; width: 100%; height: 6px; accent-color: var(--vcc-accent); }
+      .record-panel p { margin: 4px 0; color: var(--vcc-text2); font-size: 0.9em; }
       .recording label, .record-title, .record-pages, .record-presets {
         display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
         justify-content: space-between; margin: 8px 0;
@@ -4086,7 +4240,25 @@ class VictronChargeControllerCard extends LitElement {
         color: var(--text-primary-color, white); background: var(--vcc-accent); border-color: var(--vcc-accent);
       }
       .recording .record-action { width: 100%; margin: 8px 0 16px; }
-      .record-presets button { flex: 1 0 auto; }
+      .record-panel :is(input, select) { min-height: 36px; }
+      .record-panel label { flex-wrap: nowrap; }
+      .record-panel label :is(input, select) { flex-shrink: 0; max-width: 60%; }
+      .record-panel input[type=text] { flex: 1 1 8em; }
+      .record-panel .record-stats {
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 10em), 1fr));
+      }
+      .record-panel .record-action {
+        display: flex; align-items: center; justify-content: center; gap: 6px; --mdc-icon-size: 18px;
+        margin: 12px 0 0; min-height: 40px;
+      }
+      .record-panel .record-marker {
+        background: var(--vcc-bg); color: var(--vcc-text); border-color: var(--vcc-border);
+      }
+      .record-presets { gap: 4px; }
+      .record-presets button { flex: 1 0 auto; padding: 4px; min-height: 34px; }
+      .record-presets button[aria-pressed=true] {
+        color: var(--vcc-text); background: color-mix(in srgb, var(--vcc-accent) 15%, var(--vcc-bg));
+      }
       .record-pages button { min-width: 44px; font-size: 1.3em; }
       .record-pages { display: grid; grid-template-columns: auto 1fr auto; gap: 4px; }
       .record-pages label { flex-wrap: nowrap; gap: 4px; justify-content: center; min-width: 0; }
@@ -4100,10 +4272,10 @@ class VictronChargeControllerCard extends LitElement {
         grid-template-columns: repeat(auto-fit, minmax(min(100%, 12em), 1fr));
       }
       .record-stats div { display: flex; flex-wrap: wrap; gap: 4px; justify-content: space-between; }
-      .recording details { border-top: 1px solid var(--vcc-border); padding: 2px 0; }
-      .recording summary { display: flex; padding: 10px 0; gap: 6px; cursor: pointer; }
-      .recording summary::before { content: '▸'; }
-      .recording details[open] summary::before { content: '▾'; }
+      .recording details:not(.fold) { border-top: 1px solid var(--vcc-border); padding: 2px 0; }
+      .recording details:not(.fold) > summary { display: flex; padding: 10px 0; gap: 6px; cursor: pointer; }
+      .recording details:not(.fold) > summary::before { content: '▸'; }
+      .recording details:not(.fold)[open] > summary::before { content: '▾'; }
       .recording summary strong { margin-left: auto; text-align: right; }
       .recording [role=alert] { color: var(--vcc-error); }
       .plot-key, .plot-axis {
@@ -4173,9 +4345,6 @@ class VictronChargeControllerCard extends LitElement {
       .toggle-pair-item > .control-label {
         flex: 1; width: auto; text-align: right;
       }
-      .power-source {
-        display: block; color: var(--vcc-text2); overflow-wrap: anywhere;
-      }
       .auto-mode-toggles {
         display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0 16px;
       }
@@ -4190,6 +4359,7 @@ class VictronChargeControllerCard extends LitElement {
       }
       .gx-recovery .mode-btn { font-size: inherit; color: var(--vcc-accent); }
       .mode-group {
+        container-type: inline-size;
         display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 8px;
       }
       .mode-btn {
@@ -4199,7 +4369,7 @@ class VictronChargeControllerCard extends LitElement {
         cursor: pointer; font-size: 0.78em; font-family: inherit;
         transition: all 0.15s ease;
       }
-      .mode-btn ha-icon { --mdc-icon-size: 16px; }
+      .mode-btn ha-icon { --mdc-icon-size: 16px; flex: none; }
       .mode-btn:hover:not(:disabled) { border-color: var(--vcc-accent); color: var(--vcc-accent); }
       .mode-btn:disabled { cursor: not-allowed; opacity: 0.5; }
 
@@ -4209,9 +4379,9 @@ class VictronChargeControllerCard extends LitElement {
       .mode-btn[data-mode="force_charge"].active    { background: rgba(76,175,80,0.12);   border-color: var(--vcc-success);  color: var(--vcc-success);  font-weight: 600; }
       .mode-btn[data-mode="force_discharge"].active { background: rgba(244,67,54,0.12);   border-color: var(--vcc-error);    color: var(--vcc-error);    font-weight: 600; }
 
-      @media (max-width: 400px) {
-        .mode-btn .mode-label { display: none; }
-        .mode-btn { padding: 8px; }
+      @container (max-width: 490px) {
+        .mode-group .mode-btn { flex: 1 0 29%; justify-content: center; padding: 6px 4px; }
+        .mode-group .mode-btn[data-mode^="force_"] { flex-basis: 45%; }
       }
 
       /* ── Status row ────────────────────────────── */
@@ -4228,8 +4398,8 @@ class VictronChargeControllerCard extends LitElement {
         color: var(--vcc-text); font-variant-numeric: tabular-nums;
       }
       .calculation-terms {
-        display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
-        gap: 12px; margin: 12px 0 0;
+        display: grid; grid-template-columns: repeat(auto-fit, minmax(86px, 1fr));
+        gap: 10px; margin: 10px 0 0;
       }
       .calculation-term dt { font-size: 0.7em; color: var(--vcc-text2); }
       .calculation-term dd { margin: 4px 0; font-size: 0.85em; font-weight: 600; }
@@ -4239,7 +4409,7 @@ class VictronChargeControllerCard extends LitElement {
         border-bottom: 1px solid var(--vcc-border);
       }
       .setpoint-result strong { font-weight: 600; }
-      .setpoint-calculation [data-direction="idle"] :is(dd, strong) { color: var(--vcc-disabled); }
+      .setpoint-calculation [data-direction="idle"] :is(dd, strong) { color: var(--vcc-text2); }
       .setpoint-calculation [data-direction="charge"] :is(dd, strong) { color: var(--vcc-success); }
       .setpoint-calculation [data-direction="discharge"] :is(dd, strong) { color: var(--vcc-error); }
       .calculation-unavailable { padding: 12px 0; font-size: 0.8em; color: var(--vcc-text2); }

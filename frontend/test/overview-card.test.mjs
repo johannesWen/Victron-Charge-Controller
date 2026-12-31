@@ -72,6 +72,7 @@ function binding(node, name) {
   assert.notEqual(index, -1, `${name} binding exists`);
   return node.values[index];
 }
+const messageText = output => output.split('<dialog')[1].split('</dialog>')[0].replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
 const modes = templates => templates.filter(node => node.strings.join('').includes('class="mode-btn '));
 const switches = templates => templates.filter(node => node.strings.join('').includes('class="toggle-pair-item"'));
 
@@ -88,14 +89,17 @@ async function connectGx(t, status) {
   return fixture;
 }
 
-test('All five views show live GX connection and control next to existing card content', async t => {
+test('All five headers show the GX icon without a redundant active status row', async t => {
   const { card, calls } = await connectGx(t, { connected: true, mode: 'auto', latched: false, blocker: null });
   for (const view of ['Overview', 'Plan', 'History', 'Settings', 'Diagnostics']) {
     card.setConfig({ ...card.config, view });
     const output = card.render();
     assert.ok(output.includes(`<span>${view}</span>`));
-    assert.match(output, /GX connected/);
-    assert.match(output, /Control active/);
+    assert.match(output, /data-connected=true\s+\.icon=mdi:lan-connect role="img" aria-label=GX online/);
+    assert.doesNotMatch(output, /GX connected|Control active|class="gx-status"/);
+    if (view === 'Overview') {
+      assert.match(output, /Help for Grid Consumer[\s\S]*<details class="fold">\s*<summary>.*GX status<\/summary>/);
+    }
   }
   assert.deepEqual(calls, []);
 });
@@ -110,37 +114,83 @@ test('GX polling drops old data on disconnect and retries read failures without 
   t.after(() => card.disconnectedCallback());
   pending[0].resolve({ connected: true, mode: 'auto' });
   await new Promise(setImmediate);
-  assert.match(card.render(), /GX connected/);
+  assert.match(card.render(), /mdi:lan-connect/);
   t.mock.timers.tick(5000);
   connection.dispatchEvent(new Event('disconnected'));
-  assert.match(card.render(), /GX status unavailable/);
+  assert.match(card.render(), /mdi:lan-pending.*GX status unavailable/);
   connection.dispatchEvent(new Event('ready'));
   pending[2].reject(new Error('private-error'));
   pending[1].resolve({ connected: true, mode: 'auto' });
   await new Promise(setImmediate);
-  assert.doesNotMatch(card.render(), /private-error|GX connected|Control active/);
+  assert.doesNotMatch(card.render(), /private-error|mdi:lan-connect|Control active/);
   t.mock.timers.tick(5000);
   pending[3].resolve({ connected: false, mode: 'off', blocker: 'GX disconnected' });
   await new Promise(setImmediate);
-  assert.match(card.render(), /GX offline · Control blocked/);
+  assert.match(card.render(), /data-connected=false\s+\.icon=mdi:lan-disconnect[\s\S]*Control blocked/);
 });
 
 test('A stalled GX status request cannot leave active control on screen indefinitely', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   let status = { connected: true, mode: 'auto' };
   const { card } = await connectGx(t, () => status);
-  assert.match(card.render(), /Control active/);
+  assert.match(card.render(), /mdi:lan-connect/);
   status = new Promise(() => {});
   t.mock.timers.tick(10000);
-  assert.match(card.render(), /GX status unavailable/);
+  assert.match(card.render(), /mdi:lan-pending.*GX status unavailable/);
 });
 
-test('Unknown actions and unavailable feed-in prices are explicit in the header', () => {
+test('Healthy headers keep normal badges and only show the relevant message icons on changes', async t => {
+  const { card, states, prefix, calls } = await connectGx(t, { connected: true, mode: 'auto', latched: false });
+  states[`sensor.${prefix}_grid_feed_in_status`] = { state: 'default' };
+  states[`sensor.${prefix}_desired_action`] = { state: 'idle' };
+  states[`sensor.${prefix}_fixed_plans`] = { state: 'ready' };
+  const header = () => card.render().split('<dialog')[0];
+  for (const view of ['overview', 'settings', 'plan', 'history', 'diagnostics']) {
+    card.setConfig({ ...card.config, view });
+    const online = { connected: true, mode: 'auto', latched: false };
+    card._gxStatus = online;
+    assert.doesNotMatch(header(), /message-button/);
+    assert.match(header(), /<span>Default<\/span>[\s\S]*<span>Idle<\/span>/);
+
+    card._gxStatus = { ...online, warnings: { hold: 'GX setting unavailable' } };
+    assert.match(header(), /Show messages, 1 warning[\s\S]*mdi:alert/);
+    assert.doesNotMatch(header(), /mdi:exclamation-thick|GX setting unavailable/);
+    card._gxStatus = { ...online, latched: true, reason: 'GX connection lost', blocker: 'GX connection lost' };
+    assert.match(header(), /Show messages, 1 error[\s\S]*mdi:exclamation-thick/);
+    assert.doesNotMatch(header(), /mdi:alert|GX connection lost/);
+    assert.equal(card.render().match(/GX connection lost/g).length, 1);
+    card._gxStatus.cleanup = ['ram'];
+    assert.match(header(), /Show messages, 1 error, 1 warning[\s\S]*mdi:exclamation-thick[\s\S]*mdi:alert/);
+    assert.doesNotMatch(header(), /Pending cleanup/);
+  }
+  assert.deepEqual(calls, []);
+});
+
+test('A service failure stays readable while the dialog is open and clears after expiry', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { card } = setup();
+  const dialog = { open: false };
+  card.renderRoot = { querySelector: () => dialog };
+  card.hass.callService = async () => { throw new Error('private-error'); };
+  await card._callService('switch', 'turn_on', {});
+  const output = card.render();
+  assert.match(output.split('<dialog')[0], /mdi:exclamation-thick/);
+  assert.doesNotMatch(output, /private-error/);
+  dialog.open = true;
+  card._lastServiceError.ts -= 6001;
+  t.mock.timers.tick(6001);
+  assert.match(messageText(card.render()), /Service call failed switch\.turn_on/);
+  dialog.open = false;
+  assert.doesNotMatch(card.render(), /mdi:exclamation-thick|Service call failed/);
+});
+
+test('Unknown actions and unavailable feed-in prices appear only in the message dialog', () => {
   const { card, states, prefix, renderAction } = setup();
   states[`sensor.${prefix}_grid_feed_in_status`] = { state: 'Price unavailable' };
   for (const output of [card.render(), ...['unknown', 'unavailable', 'private-action'].map(
     state => renderAction(state, { soc_recovery_target: 20 }),
   )]) {
+    assert.doesNotMatch(output.split('<dialog')[0], /Action unavailable|Price unavailable/);
     assert.match(output, /<span>Action unavailable<\/span>/);
     assert.match(output, /<span>Price unavailable<\/span>/);
     assert.doesNotMatch(output, /private-action|<span>(Idle|Default)<\/span>/);
@@ -163,6 +213,10 @@ test('A control conflict explains the safety stop, cleanup and Repair without ex
   assert.match(output, /Waiting for the competing RAM override to become inactive/);
   assert.match(output, /Pending cleanup.*Permanent AC power, RAM grid setpoint, Discharge hold/);
   assert.match(output, /Discharge hold.*Cannot verify ownership for discharge release/);
+  const [header, dialog] = output.split('<dialog');
+  assert.match(header, /mdi:exclamation-thick[\s\S]*mdi:alert[\s\S]*mdi:lan-connect/);
+  assert.doesNotMatch(header, /Safety stop|Pending cleanup|Control blocked/);
+  assert.match(dialog.split('</dialog>')[0], /Safety stop[\s\S]*Pending cleanup[\s\S]*Cannot verify ownership for discharge release/);
   assert.match(output, /href="\/config\/repairs">Review GX control conflict in Repairs/);
   assert.doesNotMatch(output, /private-/);
 });
@@ -176,7 +230,7 @@ test('GX migration links to Repairs before entities load, then offers the previo
   const mode = states[modeId];
   delete states[modeId];
   const pending = card.render();
-  assert.match(pending, /GX offline · Control blocked/);
+  assert.match(pending, /data-connected=false\s+\.icon=mdi:lan-disconnect[\s\S]*Control blocked/);
   assert.match(pending, /href="\/config\/repairs">Complete GX setup in Repairs/);
   assert.doesNotMatch(pending, /Review previous mode/);
   states[modeId] = mode;
@@ -294,45 +348,45 @@ test('Overview distinguishes recovery charging from a regular charge slot', () =
   assert.match(card.render(), /SOC recovery charging to 20\.5%/);
   action.state = 'idle';
   action.attributes.soc_recovery_paused_by_max_soc = true;
-  assert.match(card.render(), /SOC recovery to 20\.5% paused by Max SOC/);
+  assert.match(messageText(card.render()), /SOC recovery to 20\.5% Paused by Max SOC/);
   assert.doesNotMatch(card.render(), /SOC recovery charging/);
   action.attributes.soc_recovery_paused_by_max_soc = false;
-  assert.match(card.render(), /SOC recovery to 20\.5% awaiting restart/);
+  assert.match(messageText(card.render()), /SOC recovery to 20\.5% Awaiting restart/);
   action.attributes.soc_recovery_target = null;
   assert.doesNotMatch(card.render(), /SOC recovery/);
 });
 
 test('Overview explains a missing GX minimum alongside a scheduled charge and clears it when recovery resumes', () => {
   const { renderAction } = setup();
-  const pauseReason = /SOC recovery paused — GX minimum SOC unavailable/;
+  const pauseReason = /SOC recovery paused GX minimum SOC unavailable/;
   const pausedAttributes = { soc_recovery_pause_reason: 'gx_minimum_unavailable' };
 
   const idle = renderAction('idle', { ...pausedAttributes, soc_recovery_target: null });
   assert.match(idle, /<span>Idle<\/span>/);
-  assert.match(idle, pauseReason);
+  assert.match(messageText(idle), pauseReason);
 
   const scheduledCharge = renderAction('charge', pausedAttributes);
   assert.match(scheduledCharge, /<span>Charging<\/span>/);
-  assert.match(scheduledCharge, pauseReason);
+  assert.match(messageText(scheduledCharge), pauseReason);
   assert.doesNotMatch(scheduledCharge, /SOC recovery charging/);
 
   const resumed = renderAction('charge', { soc_recovery_target: 20 });
   assert.match(resumed, /SOC recovery charging to 20%/);
-  assert.doesNotMatch(resumed, pauseReason);
+  assert.doesNotMatch(messageText(resumed), pauseReason);
 });
 
 test('Overview explains a missing battery SOC during startup until recovery resumes or control turns Off', () => {
   const { renderAction, states, prefix } = setup();
-  const pauseReason = /SOC recovery to 20% paused — battery SOC unavailable/;
+  const pauseReason = /SOC recovery to 20% paused battery SOC unavailable/;
   const pausedAttributes = {
     soc_recovery_target: 20, soc_recovery_pause_reason: 'battery_soc_unavailable',
   };
 
-  assert.match(renderAction('idle', pausedAttributes), pauseReason);
+  assert.match(messageText(renderAction('idle', pausedAttributes)), pauseReason);
 
   const resumed = renderAction('charge', { soc_recovery_target: 20, soc_recovery_pause_reason: null });
   assert.match(resumed, /SOC recovery charging to 20%/);
-  assert.doesNotMatch(resumed, pauseReason);
+  assert.doesNotMatch(messageText(resumed), pauseReason);
 
   states[`select.${prefix}_control_mode`] = { state: 'off', attributes: {} };
   const off = renderAction('idle', pausedAttributes);
@@ -346,9 +400,9 @@ test('Overview distinguishes recovery pauses at the import ceiling and during a 
 
   assert.match(renderAction('charge', recoveryAttributes), /SOC recovery charging to 20%/);
   const atImportLimit = renderAction('idle', { ...recoveryAttributes, soc_recovery_pause_reason: 'import_limit_reached' });
-  assert.match(atImportLimit, /SOC recovery to 20% paused — grid import limit reached/);
+  assert.match(messageText(atImportLimit), /SOC recovery to 20% paused grid import limit reached/);
   const gridMeterOutage = renderAction('idle', { ...recoveryAttributes, soc_recovery_pause_reason: 'grid_meter_unavailable' });
-  assert.match(gridMeterOutage, /SOC recovery to 20% paused — grid meter unavailable/);
+  assert.match(messageText(gridMeterOutage), /SOC recovery to 20% paused grid meter unavailable/);
 
   const resumed = renderAction('charge', recoveryAttributes);
   assert.match(resumed, /SOC recovery charging to 20%/);
@@ -586,6 +640,7 @@ for (const view of ['settings', 'overview']) for (const state of ['on', 'off', '
   test(`${view} Battery Power Control binds ${state} and targets the configured prefix`, () => {
     const { card, templates, calls, states, prefix } = setup();
     const entityId = `switch.${prefix}_battery_power_control`;
+    states['sensor.battery'] = { state: '0' };
     if (state !== null) states[entityId] = { state, attributes: { source_entity: 'sensor.battery', feedback_status: 'active' } };
     card.setConfig({ ...card.config, view });
     card.render();
@@ -623,7 +678,7 @@ test('Overview uses the GX battery input without an HA power mirror and keeps Of
   const toggle = () => switches(templates).find(node => binding(node, 'aria-label') === 'Battery Power Control');
   card.render();
   assert.equal(binding(toggle(), '.disabled'), false);
-  assert.match(toggle().rendered, /GX battery · available/);
+  assert.doesNotMatch(toggle().rendered, /GX battery ·|power-source/);
   binding(toggle(), '@change')();
 
   states[entityId] = { state: 'on', attributes: {
@@ -631,7 +686,7 @@ test('Overview uses the GX battery input without an HA power mirror and keeps Of
   } };
   templates.length = 0;
   card.render();
-  assert.match(toggle().rendered, /GX battery · unavailable/);
+  assert.doesNotMatch(toggle().rendered, /GX battery ·|power-source/);
   assert.equal(binding(toggle(), '.disabled'), false);
   binding(toggle(), '@change')();
   assert.deepEqual(plain(calls), [
@@ -799,6 +854,7 @@ for (const [state, gridSource, service] of [
   test(`Settings Measured Grid Import Limit handles ${state ?? 'missing'} with ${gridSource ?? 'no grid power sensor'}`, () => {
     const { card, templates, calls, states, prefix } = setup();
     const entityId = `switch.${prefix}_measured_grid_import_limit`;
+    if (gridSource) states[gridSource] = { state: '-50' };
     if (state !== null) states[entityId] = { state, attributes: { grid_source_entity: gridSource } };
     states[`number.${prefix}_max_grid_setpoint`] = { state: '3000', attributes: {} };
     card.setConfig({ ...card.config, view: 'settings' });
@@ -818,7 +874,7 @@ for (const [state, gridSource, service] of [
   });
 }
 
-test('Settings uses GX grid power without a mirror and keeps the selected source visible after phase loss', () => {
+test('Settings uses GX grid power without a mirror and keeps Off available after phase loss', () => {
   const { card, templates, calls, states, prefix } = setup();
   card.setConfig({ ...card.config, view: 'settings' });
   const entityId = `switch.${prefix}_measured_grid_import_limit`;
@@ -827,7 +883,7 @@ test('Settings uses GX grid power without a mirror and keeps the selected source
   const toggle = () => templates.find(node => node.rendered.includes('aria-label=Measured Grid Import Limit'));
   card.render();
   assert.equal(binding(toggle(), '.disabled'), false);
-  assert.match(toggle().rendered, /GX grid · available/);
+  assert.doesNotMatch(toggle().rendered, /GX grid ·|power-source/);
   binding(toggle(), '@change')();
 
   states[entityId] = { state: 'on', attributes: {
@@ -835,7 +891,7 @@ test('Settings uses GX grid power without a mirror and keeps the selected source
   } };
   templates.length = 0;
   card.render();
-  assert.match(toggle().rendered, /GX grid · unavailable/);
+  assert.doesNotMatch(toggle().rendered, /GX grid ·|power-source/);
   assert.equal(binding(toggle(), '.disabled'), false);
   binding(toggle(), '@change')();
   assert.deepEqual(plain(calls), [
@@ -851,11 +907,16 @@ test('Settings preserves legacy external references without inventing their avai
     state: 'off', attributes: { grid_source_entity: 'sensor.external' },
   };
   const rendered = card.render();
-  assert.ok(rendered.includes('>sensor.external<'));
-  assert.ok(rendered.includes('>sensor.ev_power<'));
+  assert.ok(rendered.includes('title=sensor.external'));
+  assert.ok(rendered.includes('title=sensor.ev_power'));
+  assert.equal(card._powerSource('measured_grid_import_limit').disabled, true);
+  states['sensor.external'] = { state: 'unavailable' };
+  assert.equal(card._powerSource('measured_grid_import_limit').disabled, true);
+  states['sensor.external'] = { state: '0' };
+  assert.equal(card._powerSource('measured_grid_import_limit').disabled, false);
 });
 
-test('Settings keeps the actual external grid and consumer sensor IDs visible through an outage', () => {
+test('Settings keeps the external grid and consumer sensor IDs in tooltips through an outage', () => {
   const { card, calls, states, templates, prefix } = setup();
   card.setConfig({ ...card.config, view: 'settings' });
   const limit = `switch.${prefix}_measured_grid_import_limit`;
@@ -868,15 +929,15 @@ test('Settings keeps the actual external grid and consumer sensor IDs visible th
     source_type: 'ha', source_entity: 'sensor.load', source_configured: true, source_available: true, power_w: 50,
   } };
   const ready = card.render();
-  assert.ok(ready.includes('sensor.external · available'));
-  assert.ok(ready.includes('sensor.load · available'));
+  assert.ok(ready.includes('title=sensor.external'));
+  assert.ok(ready.includes('title=sensor.load'));
   Object.assign(states[limit].attributes, { grid_source_available: false, grid_power_w: null });
   Object.assign(states[consumer].attributes, { source_available: false, power_w: null });
   templates.length = 0;
   const outage = card.render();
-  assert.ok(outage.includes('sensor.external · unavailable'));
-  assert.ok(outage.includes('sensor.load · unavailable'));
-  assert.match(outage, /zero offset is applied/);
+  assert.ok(outage.includes('title=sensor.external'));
+  assert.ok(outage.includes('title=sensor.load'));
+  assert.doesNotMatch(outage, /power-source|Consumer power is invalid|zero offset is applied/);
   for (const label of ['Measured Grid Import Limit', 'Grid Consumer']) {
     const toggle = templates.find(node => node.rendered.includes(`aria-label=${label}`));
     binding(toggle, '@change')();
@@ -885,6 +946,43 @@ test('Settings keeps the actual external grid and consumer sensor IDs visible th
     ['switch', 'turn_off', { entity_id: limit }],
     ['switch', 'turn_off', { entity_id: consumer }],
   ]);
+});
+
+for (const [label, key, prefix] of [
+  ['Battery Power Control', 'battery_power_control', ''],
+  ['Grid Consumer', 'grid_consumer', ''],
+  ['Measured Grid Import Limit', 'measured_grid_import_limit', 'grid_'],
+]) test(`${label} rechecks its reading before enabling and allows Off during an outage`, () => {
+  const { card, calls, states, templates, prefix: device } = setup();
+  card.setConfig({ ...card.config, view: 'settings' });
+  const entity_id = `switch.${device}_${key}`;
+  const attributes = { [prefix + 'source_configured']: true, [prefix + 'source_available']: true, [prefix + 'power_w']: 0 };
+  const state = states[entity_id] = { state: 'off', attributes };
+  const render = () => {
+    templates.length = 0;
+    card.render();
+    return templates.find(node => node.rendered.includes(`aria-label=${label}`)
+      && node.strings.some(part => part.endsWith('.disabled=')));
+  };
+  const ready = render();
+  assert.equal(binding(ready, '.disabled'), false);
+  attributes[prefix + 'source_available'] = false;
+  attributes[prefix + 'power_w'] = null;
+  binding(ready, '@change')();
+  const unavailable = render();
+  assert.equal(binding(unavailable, '.disabled'), true);
+  binding(unavailable, '@change')();
+  assert.deepEqual(calls, []);
+  state.state = 'on';
+  const enabled = render();
+  assert.equal(binding(enabled, '.disabled'), false);
+  binding(enabled, '@change')();
+  assert.deepEqual(plain(calls), [['switch', 'turn_off', { entity_id }]]);
+  state.state = 'off';
+  attributes[prefix + 'source_available'] = true;
+  attributes[prefix + 'power_w'] = 0;
+  binding(render(), '@change')();
+  assert.equal(calls[1][1], 'turn_on');
 });
 
 test('Settings Measured Grid Import Limit help opens while the toggle is disabled', () => {
@@ -1268,7 +1366,7 @@ for (const synchronous of [false, true]) {
     assert.equal(card._pendingThresholds.charge?.value, 9);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(card._pendingThresholds.charge, undefined);
-    assert.match(card.render(), /Service call failed: number\.set_value/);
+    assert.match(messageText(card.render()), /Service call failed number\.set_value/);
     assert.deepEqual(chartCutoffs(result).filter(([type]) => type === 'charge'), [['charge', -6], ['charge', -6]]);
 
     dragToNine();
@@ -1592,15 +1690,15 @@ test('Missing or blocked GX status prevents active mode selections in Overview a
   assert.equal(binding(modes(templates)[1], '?disabled'), true);
 });
 
-test('Settings shows the trip reason and pending cleanup where the stop can be cleared', async t => {
+test('Settings keeps the trip reason and cleanup current in the dialog while gating release', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   const { card, action, render, update } = await recoveryCard(t, {
     latched: true, stop_id: 'stop-secret', reason: 'GX connection lost', cleanup: ['ram', 'private-key'],
   });
   card.setConfig({ ...card.config, view: 'settings' });
   const blocked = render();
-  assert.match(blocked, /Safety stop — GX connection lost/);
-  assert.match(blocked, /Pending cleanup — RAM grid setpoint/);
+  assert.match(messageText(blocked), /Safety stop GX connection lost/);
+  assert.match(messageText(blocked), /Pending cleanup RAM grid setpoint/);
   assert.doesNotMatch(blocked, /stop-secret|private-key/);
   assert.equal(binding(action('Clear stop to Off'), '?disabled'), true);
 
@@ -1608,7 +1706,7 @@ test('Settings shows the trip reason and pending cleanup where the stop can be c
   t.mock.timers.tick(5000);
   await new Promise(setImmediate);
   const ready = render();
-  assert.match(ready, /Safety stop — GX connection lost/);
+  assert.match(messageText(ready), /Safety stop GX connection lost/);
   assert.doesNotMatch(ready, /Pending cleanup/);
   assert.equal(binding(action('Clear stop to Off'), '?disabled'), false);
 });
@@ -1748,11 +1846,12 @@ test('A missing feed-in reading blocks the first mode choice, even after declini
     }
     assert.deepEqual(calls, []);
   }
-  for (const [current, label] of [['off', 'Control off'], ['manual', 'Control active']]) {
+  for (const [current, label] of [['off', 'Control off'], ['manual', 'mdi:lan-connect']]) {
     const { render, mode } = await recoveryCard(t, {
       mode: current, requires_manual_activation: false, required_unavailable: ['feed_in'],
     });
     assert.ok(render().includes(label));
+    assert.doesNotMatch(render(), /Control blocked/);
     assert.equal(binding(mode('auto'), '?disabled'), false);
   }
 });
@@ -1855,7 +1954,7 @@ test('Diagnostics only requests recording data for an administrator in this view
   assert.match(ordinary.read(), /administrator/);
   assert.deepEqual(ordinary.messages, []);
   const { card, read, messages } = await diagnostics(t, idle);
-  assert.match(read(), /GX offline/);
+  assert.match(card.render(), /mdi:lan-disconnect/);
   assert.match(read(), /Start recording/);
   assert.deepEqual(messages, [{ type: recordingType, action: 'status' }]);
   card.setConfig({ view: 'settings' });
@@ -1909,7 +2008,8 @@ test('Recording starts once, shows progress during a GX outage and can stop earl
   first.card.disconnectedCallback();
   const next = await diagnostics(t, reply);
   const output = next.read();
-  for (const label of ['GX offline', 'Standard · 5 s', 'Elapsed 00:00:31', 'Remaining 00:14:29',
+  assert.match(next.card.render(), /<progress aria-label="Recording progress" value=31\s+max=900>/);
+  for (const label of ['Control blocked', 'Standard · 5 s', 'Elapsed 00:00:31', 'Remaining 00:14:29',
     'Samples 5 / 6', 'Dropped samples 1', 'Dropped events 2', 'Unknown loss', '4.3 kB']) {
     assert.ok(output.includes(label), label);
   }
@@ -2020,7 +2120,7 @@ test('Diagnostics reports storage errors separately from GX status and rejects i
   recorder.status.last_error_code = 'recording_insufficient_space';
   recorder.status.last_error = 'private-error';
   const { control, read, messages } = await diagnostics(t, () => recorder);
-  assert.match(read(), /GX offline.*Insufficient recording space/);
+  assert.match(read(), /Control blocked.*Insufficient recording space/);
   assert.doesNotMatch(read(), /private-error/);
   recorder.status.last_error_code = 'private-error-code';
   assert.match(read(), /Recording failed/);
@@ -2386,7 +2486,7 @@ test('Automatic capture requires visible ring consent and configures individual 
     return structuredClone(shared);
   };
   const { control, messages, read } = await diagnostics(t, reply);
-  assert.match(read(), /Automatic recording · Off/);
+  assert.match(read(), /Automatic recording Off/);
   assert.equal(messages.length, 1);
   await control('Enable 15 min ring and arm')();
   assert.deepEqual(messages.findLast(m => m.action === 'configure'), {
@@ -2397,7 +2497,7 @@ test('Automatic capture requires visible ring consent and configures individual 
   assert.equal(shared.settings.trigger_watchdog, false);
   assert.equal(shared.settings.trigger_feedback, true);
   const second = await diagnostics(t, reply);
-  assert.match(second.read(), /Automatic recording · Armed/);
+  assert.match(second.read(), /Automatic recording Armed/);
   for (const label of ['GX disconnect', 'Repeated verification failures', 'Control conflict', 'Required sensor unavailable',
     'Repeated action changes', 'Setpoint oscillation', 'Measured import above ceiling']) assert.ok(second.read().includes(label));
   await second.control('Before incident', '@change')({ target: { value: '0' } });

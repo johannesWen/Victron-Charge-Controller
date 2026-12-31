@@ -1,0 +1,75 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Controller messages Lit regression</title>
+<!-- Build the card, serve the repository root and open this page. -->
+<pre id="results">Running…</pre>
+<script type="module">
+import '../../custom_components/victron_charge_control/static/victron-charge-controller-card.js';
+
+const assert = (condition, message) => { if (!condition) throw new Error(message); };
+window.messageResults = (async () => {
+  await customElements.whenDefined('victron-charge-controller-card');
+  const card = document.createElement('victron-charge-controller-card');
+  const online = { connected: true, mode: 'auto', latched: false };
+  let status = { ...online, warnings: { hold: 'GX setting unavailable' } };
+  card.setConfig({ view: 'overview', entity_prefix: 'garage' });
+  card.hass = {
+    connection: new EventTarget(),
+    states: {
+      'select.garage_control_mode': { state: 'auto' },
+      'sensor.garage_grid_feed_in_status': { state: 'default' },
+      'sensor.garage_desired_action': { state: 'idle' },
+    },
+    async callWS({ type }) {
+      assert(type.endsWith('/gx_control_status'), 'only the GX poll is expected');
+      return status;
+    },
+  };
+  document.body.append(card);
+  const root = card.shadowRoot;
+  const refresh = async () => {
+    await card._gxPoller.refresh();
+    await card.updateComplete;
+  };
+  try {
+    await refresh();
+    const button = root.querySelector('.message-button');
+    const dialog = root.querySelector('dialog');
+    assert(!dialog.open && !dialog.getClientRects().length, 'messages take no space initially');
+    assert(!root.querySelector('.vcc-header').textContent.includes('GX setting unavailable'), 'header stays compact');
+    button.click();
+    assert(dialog.matches(':modal') && dialog.textContent.includes('GX setting unavailable'), 'opens warning details');
+    const close = dialog.querySelector('button');
+    assert(root.activeElement === close, 'close button receives focus');
+
+    status = { ...online, mode: 'off', latched: true, reason: 'GX connection lost', conflict: true, cleanup: ['ram'] };
+    await refresh();
+    assert(dialog.open && !dialog.textContent.includes('GX setting unavailable'), 'old warning clears while open');
+    assert(dialog.textContent.includes('Safety stop') && dialog.textContent.includes('Pending cleanup'), 'new messages arrive');
+    assert(dialog.scrollWidth <= dialog.clientWidth, 'message dialog fits the viewport');
+    assert(dialog.querySelector('a').getAttribute('href') === '/config/repairs', 'Repairs is reachable');
+    assert(root.querySelector('.gx-connection').dataset.connected === 'true', 'a stop is distinct from a disconnect');
+    status = online;
+    await refresh();
+    assert(!root.querySelector('.message-button') && dialog.open, 'no remaining alerts');
+    assert(dialog.textContent.includes('No current messages') && !dialog.querySelector('a'), 'stale links clear');
+    const closed = new Promise(resolve => dialog.addEventListener('close', resolve, { once: true }));
+    close.click();
+    await closed;
+    await card.updateComplete;
+    assert(root.activeElement === root.querySelector('.help-btn'), 'focus returns even when the trigger disappeared');
+    root.activeElement.click();
+    await card.updateComplete;
+    assert(root.activeElement === root.querySelector('.vcc-help-overlay .vcc-help-close'), 'help retains its own focus');
+    card._closeHelp();
+    return { passed: true };
+  } finally {
+    card.remove();
+  }
+})();
+window.messageResults.then(
+  result => { document.querySelector('#results').textContent = JSON.stringify(result); },
+  error => { document.querySelector('#results').textContent = error.stack; },
+);
+</script>

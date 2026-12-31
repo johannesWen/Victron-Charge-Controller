@@ -170,7 +170,7 @@ test('Plan drops GX control evidence while hidden or switching HA connections', 
   assert.deepEqual(JSON.parse(JSON.stringify(messages[0].message)), { type: 'victron_charge_control/gx_control_status' });
   messages[0].resolve({ connected: true, mode: 'manual' });
   await new Promise(setImmediate);
-  assert.match(flush(), /Control active/);
+  assert.match(flush(), /mdi:lan-connect/);
   visibility(true);
   visibility(false);
   assert.match(flush(), /GX status unavailable/);
@@ -341,7 +341,7 @@ test('Settings sends formula text, uses the latest entity state, and preserves e
   await rejected;
   rendered = flush();
   assert.doesNotMatch(rendered, /leaked-credential/);
-  assert.match(rendered, /Service call failed: Could not save the price formula/);
+  assert.match(rendered, /Service call failed<\/strong><span>Could not save the price formula/);
   assert.match(rendered, /\.value= \(price \+ 3\) \* 1\.25 /);
   field('buy_price', 'Import price formula');
   await fire('blur');

@@ -51,7 +51,7 @@ window.recordingResults = (async () => {
         case 'gx_control_status': return { connected: false, mode: 'off' };
         case 'recording': return {
           status: { storage_bytes: session.size_bytes }, recordings: [session],
-          settings: { profile: 'high_detail', duration_minutes: 60, ring_minutes: 15 },
+          settings: { profile: 'high_detail', duration_minutes: 60, ring_minutes: 15, storage_limit_mb: 500 },
         };
         case 'recording_details': return { rows: [] };
         case 'recording_chart': return chart;
@@ -74,7 +74,17 @@ window.recordingResults = (async () => {
     button.click();
     await settle();
   };
+  const section = name => [...root.querySelectorAll('summary')].find(row => row.textContent.includes(name)).parentElement;
+  const history = section('Recent history');
+  const saved = section('Saved recordings');
+  assert(!history.open && !saved.open, 'history and saved recordings start collapsed');
+  assert(saved.querySelector('summary').textContent.includes('1 · 98.8 MB'), 'collapsed catalog shows count and size');
+  history.querySelector('summary').click();
+  assert(history.open && !saved.open, 'history opens independently');
+  history.querySelector('summary').click();
+  saved.querySelector('summary').click();
   await click('Inspect');
+  assert(saved.open && !history.open && saved.isConnected, 'inspection preserves expanded sections');
   await click('Charts & findings');
   await click('60 missing samples');
   assert(root.activeElement?.getAttribute('aria-label') === 'Chart cursor', 'finding moves focus to the selected time');
