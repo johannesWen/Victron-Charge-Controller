@@ -302,7 +302,7 @@ test('Grid Consumer help label opens its accessible topic with limits, timing an
   }
 });
 
-test('Overview shows the setpoint above its signed calculation without a duplicate action', () => {
+test('Overview keeps the signed calculation in Grid Setpoint details without a duplicate action', () => {
   const instance = card();
   instance._state = (domain, key) => key === 'target_setpoint' ? {
     state: '-450', attributes: { calculation: {
@@ -310,7 +310,10 @@ test('Overview shows the setpoint above its signed calculation without a duplica
     } },
   } : key === 'grid_consumer' ? { state: 'on', attributes: { source_entity: 'sensor.ev_power' } } : undefined;
   instance._val = (domain, key) => key === 'desired_action' ? 'pv_charge' : undefined;
-  const rendered = instance._renderOverviewView();
+  const overview = instance._renderOverviewView();
+  assert.match(overview, /<strong>−450 W<\/strong>/);
+  assert.doesNotMatch(overview, /calculation-terms|<span>PV Charge<\/span>/);
+  const rendered = instance._renderSetpoint({ details: true });
   for (const label of ['Setting', 'PV charge', 'Surplus', 'Grid consumer', 'Grid setpoint']) {
     assert.ok(rendered.includes(label), label);
   }
@@ -329,7 +332,7 @@ for (const [target, setting, consumer, limit, expected] of [
   instance._state = () => ({ state: target, attributes: { calculation: {
     setting_w: setting, pv_charge_w: 0, surplus_w: 0, grid_consumer_w: consumer, limits_w: limit,
   } } });
-  const rendered = instance._renderSetpointCalculation();
+  const rendered = instance._renderSetpoint({ details: true });
   assert.doesNotMatch(rendered, /<dt>Limits<\/dt>/);
   assert.ok(rendered.includes(`<strong>${expected}</strong>`));
 });
@@ -338,9 +341,11 @@ for (const state of [undefined, 'unavailable', 'unknown', '', ' ', null, 'NaN', 
   test(`setpoint calculation handles missing data with state ${state}`, () => {
     const instance = card();
     instance._state = () => state === undefined ? undefined : { state, attributes: {} };
-    const rendered = instance._renderSetpointCalculation();
+    const rendered = instance._renderSetpoint({ details: true });
     assert.match(rendered, /Calculation unavailable/);
-    assert.ok(rendered.includes(state === '0' ? '<strong>0 W</strong>' : '<strong>—</strong>'));
+    const target = state === '0' ? '<strong>0 W</strong>' : '<strong>—</strong>';
+    assert.ok(rendered.includes(target));
+    assert.ok(instance._renderSetpoint().includes(target));
     assert.doesNotMatch(rendered, /NaN W|undefined W/);
   });
 }

@@ -49,7 +49,7 @@ const FEED_IN_META = {
   reduced: { icon: 'mdi:transmission-tower-off',      label: 'Reduced' },
 };
 
-const isSliderValue = value => typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value));
+const isNumericState = value => typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value));
 const gxAge = seconds => Number.isFinite(seconds) ? `${Math.max(0, Math.floor(seconds))} s` : null;
 function gxFirstModeBlocked(status) {
   return !!(status.requires_manual_activation || status.resume_mode) && status.required_unavailable?.length > 0;
@@ -81,8 +81,7 @@ const HELP_TEXT = {
       'Use Settings to adjust powers, battery limits, price thresholds and schedules.',
     ] },
     { heading: 'Grid setpoint calculation', items: [
-      'The signed values show the mode setting, PV charging battery share, solar surplus, grid consumer offset and battery feedback reported by the controller.',
-      'Grid setpoint is the computed target after limits. When it is capped, the uncapped calculation appears in parentheses. Unavailable calculation data is not treated as zero.',
+      'Grid Setpoint shows the current target after limits. Select the underlined title to see how the controller calculated it.',
     ] },
   ],
   settings: [
@@ -191,6 +190,10 @@ const HELP_TEXT = {
 // Settings help uses UI entity keys, with separate topics for the two Auto modes.
 // Numeric limits are read from the same live entity attributes as the sliders.
 const SETTINGS_HELP = {
+  target_setpoint: [
+    'Positive values request grid import and negative values request export. Actual grid power can differ.',
+    'If a limit changes the target, the original value appears in parentheses.',
+  ],
   price_formulas: [
     'Import and Export price formulas set the effective prices in ct/kWh for planning and History. Feed-in control uses the effective export price.',
     'Use price for the market price. For example, (price + 10) * 1.21 adds a fee and tax. Use +, -, *, / and parentheses.',
@@ -1516,7 +1519,7 @@ class VictronChargeControllerCard extends LitElement {
   _renderSlider(label, key, unit = '') {
     const obj = this._state('number', key);
     if (!obj) return nothing;
-    const available = isSliderValue(obj.state);
+    const available = isNumericState(obj.state);
     const { min, max, step } = this._sliderLimits(key);
     const edit = this._sliderEdit?.key === key ? this._sliderEdit : null;
     const value = edit?.value ?? (available ? String(Number(obj.state)) : String(min));
@@ -1560,7 +1563,7 @@ class VictronChargeControllerCard extends LitElement {
   _startSlider(input, key, pointerId) {
     this._finishSlider();
     const initial = this._val('number', key);
-    if (input.disabled || !isSliderValue(initial)) return;
+    if (input.disabled || !isNumericState(initial)) return;
     const keyboard = pointerId == null;
     const edit = this._sliderEdit = {
       key, id: this._eid('number', key), input, pointerId, keyboard, unlocked: keyboard,
@@ -1880,12 +1883,19 @@ class VictronChargeControllerCard extends LitElement {
 
   // ── Controls view ───────────────────────────────────────
 
-  _renderSetpointCalculation() {
+  _renderSetpoint({ details = false } = {}) {
     const state = this._state('sensor', 'target_setpoint');
+    const target = isNumericState(state?.state) ? Number(state.state) : null;
+    const direction = value => value > 0 ? 'charge' : value < 0 ? 'discharge' : 'idle';
+    const watts = value => `${value < 0 ? '−' : ''}${Math.abs(value).toLocaleString(undefined, { maximumFractionDigits: 1 })} W`;
+    const result = (uncapped = null) => html`
+      <div class="setpoint-result" data-direction=${direction(target)}>
+        <strong>${target === null ? '—' : watts(target)}${uncapped === null ? '' : ` (${watts(uncapped)})`}</strong>
+      </div>`;
+    if (!details) return result();
+
     const rawCalculation = state?.attributes?.calculation;
     const calculation = rawCalculation && { battery_feedback_w: 0, site_load_w: 0, meter_fallback_w: 0, ...rawCalculation };
-    const available = typeof state?.state === 'string' && state.state.trim() !== ''
-      && Number.isFinite(Number(state.state));
     const terms = [
       ['setting_w', 'Setting', 'Mode power'],
       ['site_load_w', 'Site load', 'Estimated net of battery'],
@@ -1895,28 +1905,24 @@ class VictronChargeControllerCard extends LitElement {
       ['surplus_w', 'Surplus', '15-minute mean'],
       ['grid_consumer_w', 'Grid consumer', 'After solar surplus'],
     ];
-    const valid = available && calculation && [...terms.map(([key]) => key), 'limits_w']
+    const valid = target !== null && calculation && [...terms.map(([key]) => key), 'limits_w']
       .every(key => typeof calculation[key] === 'number' && Number.isFinite(calculation[key]));
-    const uncapped = valid ? terms.reduce((sum, [key]) => sum + calculation[key], 0) : 0;
+    const uncapped = valid && calculation.limits_w !== 0 ? terms.reduce((sum, [key]) => sum + calculation[key], 0) : null;
     const gridConsumer = this._state('switch', 'grid_consumer');
     const visibleTerms = terms.filter(([key]) => (!['battery_feedback_w', 'site_load_w', 'meter_fallback_w'].includes(key) || calculation?.[key] !== 0)
       && (key !== 'grid_consumer_w'
         || (gridConsumer?.state === 'on' && this._powerSource('grid_consumer').configured)));
-    const watts = value => `${Math.abs(value).toLocaleString(undefined, { maximumFractionDigits: 1 })} W`;
-    const direction = value => value > 0 ? 'charge' : value < 0 ? 'discharge' : 'idle';
 
     return html`
       <div class="setpoint-calculation" role="group" aria-label="Grid setpoint calculation">
-        <div class="setpoint-result" data-direction=${direction(available ? Number(state.state) : 0)}>
-          <strong>${available ? `${Number(state.state) < 0 ? '−' : ''}${watts(Number(state.state))}` : '—'}${valid && calculation.limits_w !== 0 ? ` (${uncapped < 0 ? '−' : ''}${watts(uncapped)})` : ''}</strong>
-        </div>
+        ${result(uncapped)}
         ${valid ? html`
           <dl class="calculation-terms">
             ${visibleTerms.map(([key, label, detail]) => html`
               <div class="calculation-term" data-direction=${direction(calculation[key])}>
                 <dt>${label}</dt>
-                <dd>${calculation[key] < 0 ? '−' : calculation[key] > 0 ? '+' : ''}${watts(calculation[key])}</dd>
-                <span>${detail}</span>
+                <dd>${calculation[key] > 0 ? '+' : ''}${watts(calculation[key])}</dd>
+                <dd class="calculation-detail">${detail}</dd>
               </div>`)}
           </dl>
         ` : html`<div class="calculation-unavailable">Calculation unavailable</div>`}
@@ -2118,7 +2124,13 @@ class VictronChargeControllerCard extends LitElement {
   _renderOverviewView() {
     return html`
       ${this._renderModeSection(true)}
-      ${this._renderSection('Grid Setpoint', 'mdi:transmission-tower', this._renderSetpointCalculation())}
+      <div class="section">
+        <div class="section-header setpoint-header">
+          <ha-icon icon="mdi:transmission-tower"></ha-icon>
+          ${this._renderHelpLabel('Grid Setpoint', 'target_setpoint', 'section-title')}
+          ${this._renderSetpoint()}
+        </div>
+      </div>
       ${this._renderSection('Settings', 'mdi:cog', html`
         ${this._renderTogglePair([
           { label: 'Charge Allowed', key: 'charge_allowed' },
@@ -3906,7 +3918,7 @@ class VictronChargeControllerCard extends LitElement {
 
     return html`
       <ha-card>
-        <div class="vcc-header">
+        <div class="vcc-header" data-view=${view}>
           <div class="header-main">
             <div class="header-title">
               <ha-icon .icon=${viewIcon}></ha-icon>
@@ -3998,6 +4010,7 @@ class VictronChargeControllerCard extends LitElement {
             </button>
           </div>
           <div class="vcc-help-body">
+            ${topic?.key === 'target_setpoint' ? this._renderSetpoint({ details: true }) : nothing}
             ${topic?.source ? html`<section class="vcc-help-section">
               <h4 class="vcc-help-heading">Power sensor</h4>
               <code>${topic.source}</code>
@@ -4076,6 +4089,8 @@ class VictronChargeControllerCard extends LitElement {
         display: flex; align-items: center; gap: 4px; flex: 1 1 max-content; min-width: 0;
         flex-wrap: wrap; justify-content: center;
       }
+      /* Reserve the same row for short and long action labels. */
+      :where(.vcc-header[data-view="overview"]) .header-badges { flex-basis: 185px; min-height: 18px; }
       .header-badges:not(:has(.header-badge)) { display: none; }
       .header-badge {
         display: flex; align-items: center; gap: 3px;
@@ -4110,6 +4125,10 @@ class VictronChargeControllerCard extends LitElement {
       .help-btn:hover { color: var(--vcc-accent); background: rgba(0,0,0,0.06); }
       .help-btn ha-icon { --mdc-icon-size: 20px; }
 
+      @container (max-width: 325px) {
+        .vcc-header[data-view="overview"] .header-main { display: contents; }
+        .vcc-header[data-view="overview"] .header-badges { order: 1; flex-basis: 100%; justify-content: flex-start; }
+      }
       @container (max-width: 250px) {
         .header-main { display: contents; }
         .header-title { font-size: .9em; }
@@ -4288,6 +4307,9 @@ class VictronChargeControllerCard extends LitElement {
         border-bottom: 1px solid var(--vcc-border); margin-bottom: 8px;
       }
       .section-header ha-icon { --mdc-icon-size: 16px; }
+      .section-title.setting-help-label {
+        font: inherit; letter-spacing: inherit; text-transform: inherit; color: inherit;
+      }
       .section-content { display: flex; flex-direction: column; gap: 0px; }
 
       .fold { border-top: 1px solid var(--vcc-border); }
@@ -4512,25 +4534,32 @@ class VictronChargeControllerCard extends LitElement {
       .toggle-tooltip { display: inline-flex; }
       .toggle-tooltip[title] ha-switch { pointer-events: none; }
 
-      .setpoint-calculation {
-        color: var(--vcc-text); font-variant-numeric: tabular-nums;
-      }
-      .calculation-terms {
-        display: grid; grid-template-columns: repeat(auto-fit, minmax(86px, 1fr));
-        gap: 10px; margin: 10px 0 0;
-      }
-      .calculation-term dt { font-size: 0.7em; color: var(--vcc-text2); }
-      .calculation-term dd { margin: 4px 0; font-size: 0.85em; font-weight: 600; }
-      .calculation-term span { font-size: 0.65em; color: var(--vcc-text2); }
-      .setpoint-result {
-        margin: 0; padding-bottom: 12px; font-size: 1em;
-        border-bottom: 1px solid var(--vcc-border);
-      }
+      .setpoint-result, .calculation-terms { font-variant-numeric: tabular-nums; }
       .setpoint-result strong { font-weight: 600; }
-      .setpoint-calculation [data-direction="idle"] :is(dd, strong) { color: var(--vcc-text2); }
-      .setpoint-calculation [data-direction="charge"] :is(dd, strong) { color: var(--vcc-success); }
-      .setpoint-calculation [data-direction="discharge"] :is(dd, strong) { color: var(--vcc-error); }
-      .calculation-unavailable { padding: 12px 0; font-size: 0.8em; color: var(--vcc-text2); }
+      .setpoint-header .setpoint-result {
+        margin-inline-start: auto; font-size: 1.25em; letter-spacing: normal; white-space: nowrap;
+      }
+      @container (max-width: 17em) {
+        .setpoint-header { font-size: min(0.8em, 5.8cqi); letter-spacing: normal; }
+        .setpoint-header ha-icon { display: none !important; }
+        .setpoint-header .setpoint-result { font-size: 1em; }
+      }
+      .setpoint-calculation .setpoint-result {
+        padding-bottom: 10px; font-size: 1.15em; border-bottom: 1px solid var(--vcc-border);
+      }
+      .calculation-terms { display: grid; gap: 10px; margin: 10px 0 0; }
+      .calculation-term {
+        display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px;
+        align-items: center; overflow-wrap: anywhere;
+      }
+      .calculation-term dd { margin: 0; }
+      .calculation-term dd:first-of-type { grid-column: 2; grid-row: 1 / 3; font-weight: 600; }
+      .calculation-detail { font-size: 0.85em; color: var(--vcc-text2); }
+      :is(.setpoint-result, .calculation-term)[data-direction="idle"] { color: var(--vcc-text2); }
+      :is(.setpoint-result, .calculation-term)[data-direction="charge"] { color: var(--vcc-success); }
+      :is(.setpoint-result, .calculation-term)[data-direction="discharge"] { color: var(--vcc-error); }
+      .calculation-term dt { color: var(--vcc-text); }
+      .calculation-unavailable { padding-top: 10px; color: var(--vcc-text2); }
 
       /* ── Price formulas ──────────────────────────── */
       .price-formula-field {
