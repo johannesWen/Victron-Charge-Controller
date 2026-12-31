@@ -35,7 +35,7 @@
       },
       "review": {
         "title": "2 of 5 · Review GX capabilities",
-        "description": "Check **{model}** · **{installation_id}** · Venus OS **{firmware}** at **{host}:{port}**. Setup only reads the GX.\n\n**GX services** · {services}\n\n**Setup blockers** · {blockers}\n\n**ESS checks** · {guards}\n\n'<details><summary>'Technical details and GX readings'</summary>'\n\nPositive grid power means import. Positive battery power means charging. Missing or invalid optional readings disable their respective features.\n\n{capabilities}\n\n'</details>'",
+        "description": "Check **{model}** · **{installation_id}** · Venus OS **{firmware}** at **{host}:{port}**. Setup only reads the GX.\n\n**GX services** · {services}\n\n**Setup blockers** · {blockers}\n\n**ESS checks** · {guards}\n\n{details_start}Technical details and GX readings{details_body}\n\nPositive grid power means import. Positive battery power means charging. Missing or invalid optional readings disable their respective features.\n\n{capabilities}\n\n{details_end}",
         "data": {
           "settings": "Settings service instance",
           "hub4": "RAM override service instance",
@@ -57,7 +57,7 @@
       },
       "prices": {
         "title": "3 of 5 · EPEX Spot and tariffs",
-        "description": "Select an import sensor even for fixed rates. Leave a formula blank to use the sensor price.\n\n'<details><summary>'Formula examples'</summary>'\n\nEnter a fixed rate such as `25` for import or `8` for export, or use a formula such as `(price + 12) * 1.21`. All rates are in ct/kWh.\n\n'</details>'",
+        "description": "Select an import sensor even for fixed rates. Leave a formula blank to use the sensor price.\n\n{details_start}Formula examples{details_body}\n\nEnter a fixed rate such as `25` for import or `8` for export, or use a formula such as `(price + 12) * 1.21`. All rates are in ct/kWh.\n\n{details_end}",
         "data": {
           "epex_spot_entity": "EPEX import price sensor (ct/kWh or EUR/kWh)",
           "epex_export_entity": "EPEX export price sensor (optional)",
@@ -71,7 +71,7 @@
       },
       "inputs": {
         "title": "4 of 5 · External inputs and power ranges",
-        "description": "Keep independent Home Assistant counters. Leave either counter blank to use the selected GX meter for that direction, if available. A new counter starts a new baseline and keeps your history.\n\n**Lower limits can clamp saved values.**\n\n'<details><summary>'Power ranges and optional inputs'</summary>'\n\nThe power range covers charge and discharge power, grid setpoints and feed-in limits. Idle has its own range. These ranges limit selectable values. Saving reloads the integration.\n\nGrid Consumer can use solar surplus and draw the remaining power from the grid. The solar surplus sensor also supports solar charging and discharge control. Solcast only displays forecasts.\n\n'</details>'",
+        "description": "Keep independent Home Assistant counters. Leave either counter blank to use the selected GX meter for that direction, if available. A new counter starts a new baseline and keeps your history.\n\n**Lower limits can clamp saved values.**\n\n{details_start}Power ranges and optional inputs{details_body}\n\nThe power range covers charge and discharge power, grid setpoints and feed-in limits. Idle has its own range. These ranges limit selectable values. Saving reloads the integration.\n\nGrid Consumer can use solar surplus and draw the remaining power from the grid. The solar surplus sensor also supports solar charging and discharge control. Solcast only displays forecasts.\n\n{details_end}",
         "data": {
           "grid_power_entity": "External grid power (W or kW)",
           "grid_consumption_entity": "External import counter (kWh)",

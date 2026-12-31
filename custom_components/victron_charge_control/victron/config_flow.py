@@ -29,6 +29,13 @@ CONNECTION_FIELDS = {
     "https_port", "pairing_id", "installation_id",
 }
 
+# Keep the markup out of translation strings so ICU only processes the text.
+DETAILS_PLACEHOLDERS = {
+    "details_start": "<details><summary>",
+    "details_body": "</summary>",
+    "details_end": "</details>",
+}
+
 
 class GXConfigFlow(ConfigFlow):
     """Offer the same GX connection choices after discovery or manual setup."""
@@ -432,6 +439,7 @@ class GXConfigFlow(ConfigFlow):
             data_schema=schema,
             errors=errors,
             description_placeholders={
+                **DETAILS_PLACEHOLDERS,
                 "services": self._service_summary(fixed) or "See technical details",
                 "capabilities": self._summary(selected, status.grid_power),
                 "blockers": ", ".join(blockers) or "None",

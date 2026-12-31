@@ -12,6 +12,7 @@ from homeassistant.core import Context
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.helpers.storage import Store
+from homeassistant.helpers.translation import async_get_translations
 from homeassistant.setup import async_setup_component
 
 from custom_components.victron_charge_control.const import DOMAIN, STORAGE_KEY_PREFIX
@@ -138,6 +139,16 @@ async def test_migration_shows_choices_and_keeps_fixed_targets(controller_hass, 
     inputs = await manager.async_configure(flow_id, {"epex_spot_entity": "sensor.epex_spot"})
     assert inputs["step_id"] == "inputs"
     assert not offsets.keys() & inputs["data_schema"].schema.keys()
+    translations = await async_get_translations(hass, "en", "config", [DOMAIN])
+    for form, detail in ((review, "Slot 0 day"), (prices, "ct/kWh"), (inputs, "Grid Consumer")):
+        template = translations[f"component.{DOMAIN}.config.step.{form['step_id']}.description"]
+        assert "<" not in template
+        description = template.format_map(form["description_placeholders"])
+        visible, details = description.split("<details><summary>")
+        assert detail not in visible and detail in details.split("</summary>")[1]
+        assert details.endswith("</details>")
+        if form is review:
+            assert "Setup blockers" in visible and "ESS checks" in visible
     confirm = await manager.async_configure(flow_id, {})
     assert confirm["step_id"] == "confirm"
     summary = confirm["description_placeholders"]

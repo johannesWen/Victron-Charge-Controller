@@ -44,7 +44,7 @@ from .const import (
 from .epex import normalize_price_intervals
 from .tariffs import validated_formula
 from .victron import is_gx_entry
-from .victron.config_flow import GXConfigFlow
+from .victron.config_flow import DETAILS_PLACEHOLDERS, GXConfigFlow
 from .victron.runtime import control_target, prepare_replacement
 
 FORMULA_KEYS = tuple(TARIFF_FORMULAS.values())
@@ -182,6 +182,7 @@ class _ControllerSettings:
         })
         return self.async_show_form(
             step_id="prices", errors=errors,
+            description_placeholders=DETAILS_PLACEHOLDERS.copy(),
             data_schema=self.add_suggested_values_to_schema(
                 schema, self._prices if retry else self._saved if user_input is None else user_input,
             ),
@@ -230,6 +231,7 @@ class _ControllerSettings:
         fields[vol.Required(CONF_USE_SOLCAST_FORECAST, default=current.get(CONF_USE_SOLCAST_FORECAST, True))] = bool
         return self.async_show_form(
             step_id="inputs", errors=errors,
+            description_placeholders=DETAILS_PLACEHOLDERS.copy(),
             data_schema=self.add_suggested_values_to_schema(vol.Schema(fields), current),
         )
 
