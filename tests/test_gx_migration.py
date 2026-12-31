@@ -101,7 +101,7 @@ async def test_repair_hands_off_to_entry_wizard_without_closing_issue(controller
     assert not any(path.startswith("W/") for _, path in traffic(gx))
 
 
-async def bind(hass, gx, entry, *, failure=False, choices=None):
+async def migration_review(hass, gx, entry):
     manager = repairs_flow_manager(hass)
     form = await manager.async_init(DOMAIN, context={"issue_id": f"gx_migration_{entry.entry_id}"})
     result = await manager.async_configure(form["flow_id"], {})
@@ -109,9 +109,72 @@ async def bind(hass, gx, entry, *, failure=False, choices=None):
     assert kind == "config_flow"
     review = await connect_gx(hass, gx, flow_id)
     assert review["step_id"] == "review"
-    result = await finish_review(hass, flow_id, choices)
+    return review
+
+
+async def bind(hass, gx, entry, *, failure=False, choices=None):
+    review = await migration_review(hass, gx, entry)
+    result = await finish_review(hass, review["flow_id"], choices)
     assert (result["reason"] == "migration_failed") is failure
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_migration_shows_choices_and_keeps_fixed_targets(controller_hass, gx, writes):
+    hass = controller_hass
+    entry = await upgrade(hass, gx, mode="off")
+    offsets = {"soc_recovery_offset": 4, "soc_recovery_target_offset": 0}
+    hass.config_entries.async_update_entry(entry, data={**entry.data, **offsets})
+    review = await migration_review(hass, gx, entry)
+    fields = review["data_schema"].schema
+    assert not {"settings", "hub4", "recovery"}.intersection(fields)
+    assert "meter" in fields
+    assert "Settings 0" in review["description_placeholders"]["services"]
+    assert "RAM override 0" in review["description_placeholders"]["services"]
+    manager = hass.config_entries.flow
+    flow_id = review["flow_id"]
+    prices = await manager.async_configure(flow_id, {"meter": "none"})
+    assert prices["step_id"] == "prices"
+    inputs = await manager.async_configure(flow_id, {"epex_spot_entity": "sensor.epex_spot"})
+    assert inputs["step_id"] == "inputs"
+    assert not offsets.keys() & inputs["data_schema"].schema.keys()
+    confirm = await manager.async_configure(flow_id, {})
+    assert confirm["step_id"] == "confirm"
+    summary = confirm["description_placeholders"]
+    assert "RAM override 0" in summary["services"]
+    assert "Slot 0 day" not in str(summary)
+    assert (await manager.async_configure(flow_id, {}))["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    assert entry.data["binding"] == {
+        "settings": "0", "hub4": "0", "meter": "none", "grid_source": "phases",
+        "phase_count": "3", "recovery": False,
+    }
+    assert {key: entry.data[key] for key in offsets} == offsets
+    assert hass.states.is_state(MODE, "off")
+    assert writes == []
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_migration_meter_retry_keeps_recovery_unchecked(controller_hass, gx):
+    hass = controller_hass
+    entry = await upgrade(hass, gx, mode="off")
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "gx_minimum_soc_entity": "number.minimum"}
+    )
+    review = await migration_review(hass, gx, entry)
+    assert review["data_schema"]({})["recovery"] is True
+    manager = hass.config_entries.flow
+    flow_id = review["flow_id"]
+    retry = await manager.async_configure(flow_id, {
+        "grid_source": "meter", "meter": "none", "recovery": False,
+    })
+    assert retry["errors"] == {"meter": "gx_meter_missing"}
+    assert retry["data_schema"]({})["recovery"] is False
+    assert (await manager.async_configure(flow_id, {"meter": "30"}))["step_id"] == "prices"
+    manager.async_abort(flow_id)
+    assert entry.data["migration_pending"]
+    assert hass.states.is_state(MODE, "off")
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
 
 
 @pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)

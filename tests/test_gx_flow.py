@@ -546,6 +546,7 @@ async def gx_review(hass, gx):
 async def test_review_pins_unique_instances_and_explains_optional_capabilities(flow_hass, gx):
     hass, _ = flow_hass
     form = await gx_review(hass, gx)
+    assert set(form["data_schema"].schema) == {"meter", "grid_source", "phase_count"}
     summary = form["description_placeholders"]["capabilities"]
     assert "Battery SOC 65 %" in summary
     assert "Permanent AC power 50 W" in summary
@@ -585,6 +586,45 @@ async def test_review_rechecks_blockers_before_saving(flow_hass, gx):
     assert not any(path.startswith("W/") for _, path in traffic(gx))
 
 
+@pytest.mark.parametrize("gx", [{"omit": [
+    "grid/30/Ac/Power", "hub4/0/Overrides/Setpoint", "hub4/0/Overrides/MaxDischargePower",
+]}], indirect=True)
+async def test_missing_services_do_not_offer_none_as_only_choice(flow_hass, gx):
+    hass, _ = flow_hass
+    form = await gx_review(hass, gx)
+    fields = form["data_schema"].schema
+    assert set(fields) == {"grid_source", "phase_count"}
+    assert "meter" not in fields["grid_source"].config["options"]
+    assert "RAM AC grid missing" in form["description_placeholders"]["blockers"]
+    retry = await hass.config_entries.flow.async_configure(form["flow_id"], {})
+    assert retry["errors"] == {"base": "gx_missing"}
+    assert not hass.config_entries.async_entries(DOMAIN)
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
+
+
+async def test_review_rechecks_automatic_targets_and_recovery(flow_hass):
+    hass, _ = flow_hass
+    if not which("mosquitto") or not which("mosquitto_passwd"):
+        pytest.skip("GX simulator requires Mosquitto")
+    reports = [("settings/0/Settings/CGwacs/BatteryLife/MinimumSocLimit", 15)]
+    async with simulator(sync_reports=reports) as gx:
+        form = await gx_review(hass, gx)
+        assert "recovery" in form["data_schema"].schema
+        assert "hub4" not in form["data_schema"].schema
+        manager = hass.config_entries.flow
+        reports.clear()
+        retry = await manager.async_configure(form["flow_id"], {"recovery": True})
+        assert retry["errors"] == {"recovery": "gx_minimum_missing"}
+        assert retry["data_schema"]({})["recovery"] is True
+        reports.append(("hub4/3/Overrides/Setpoint", None))
+        retry = await manager.async_configure(form["flow_id"], {"recovery": False})
+        assert retry["errors"] == {"base": "gx_changed"}
+        assert "hub4" in retry["data_schema"].schema
+        with pytest.raises(InvalidData):
+            await manager.async_configure(form["flow_id"], {})
+        assert not any(path.startswith("W/") for _, path in traffic(gx))
+
+
 @pytest.mark.parametrize("gx", [{
     "reports": {
         "settings/7/Settings/CGwacs/BatteryLife/MinimumSocLimit": 15,
@@ -606,6 +646,8 @@ async def test_multiple_candidates_require_independent_selection(flow_hass, gx):
     manager = hass.config_entries.flow
     choices = {"settings": "7", "hub4": "3", "meter": "7", "grid_source": "meter", "recovery": True}
     for key in ("settings", "hub4", "meter"):
+        field = next(field for field in form["data_schema"].schema if field == key)
+        assert field.description == {"suggested_value": ""}
         with pytest.raises(InvalidData):
             await manager.async_configure(form["flow_id"], {k: v for k, v in choices.items() if k != key})
     entry = (await finish_review(hass, form["flow_id"], choices))["result"]
@@ -662,13 +704,16 @@ async def test_reauth_and_reload_cannot_change_lost_meter_or_topology(flow_hass,
         )
         flow_id = form["flow_id"]
         form = await manager.async_configure(flow_id, {})
-        assert form["data_schema"]({}) == binding
+        assert form["data_schema"]({}) == {
+            "settings": "7", "meter": "7", "grid_source": "meter", "phase_count": "1",
+        }
         assert "Selected grid power · meter 7 · missing" in form["description_placeholders"]["capabilities"]
         result = await finish_review(hass, flow_id, {"settings": "0", "meter": "30", "phase_count": "3"})
         assert result["reason"] == "reconfigure_successful"
         await hass.async_block_till_done()
         assert entry.runtime_data.status.grid_power.value == 300
-        assert entry.data["binding"]["phase_count"] == "3"
+        # A hidden phase count cannot change the confirmed topology.
+        assert entry.data["binding"] == {**binding, "settings": "0", "meter": "30"}
     finally:
         assert await hass.config_entries.async_unload(entry.entry_id)
 
@@ -701,10 +746,8 @@ async def test_conflicts_and_missing_optional_features_allow_monitoring(flow_has
     assert "Discharge hold missing" in preview["capabilities"]
     assert "Grid export invalid" in preview["capabilities"]
     assert preview["blockers"] == "None"
-    manager = hass.config_entries.flow
-    retry = await manager.async_configure(form["flow_id"], {"recovery": True})
-    assert retry["errors"] == {"recovery": "gx_minimum_missing"}
-    entry = (await finish_review(hass, form["flow_id"], {"recovery": False}))["result"]
+    assert "recovery" not in form["data_schema"].schema
+    entry = (await finish_review(hass, form["flow_id"]))["result"]
     try:
         assert entry.runtime_data.status.grid_power.value == -39
         assert not entry.runtime_data.status.guards.clear
@@ -791,19 +834,24 @@ async def test_review_redisplays_incomplete_grid_selection_until_corrected(
     assert retry["data_schema"]({}) == choices
     entry = (await finish_review(hass, form["flow_id"], {field: correction}))["result"]
     try:
-        assert entry.data["binding"] == {**choices, field: correction}
+        assert entry.data["binding"] == {
+            **choices, field: correction, "settings": "0", "hub4": "0", "recovery": False,
+        }
         assert entry.runtime_data.status.grid_power.value == 300
         assert not any(path.startswith("W/") for _, path in traffic(gx))
     finally:
         assert await hass.config_entries.async_unload(entry.entry_id)
 
 
+@pytest.mark.parametrize("gx", [{"reports": {
+    "settings/0/Settings/CGwacs/BatteryLife/MinimumSocLimit": 15,
+}}], indirect=True)
 async def test_prices_and_external_inputs_require_valid_units_and_directions(controller_hass, gx):
     hass = controller_hass
     manager = hass.config_entries.flow
     review = await gx_review(hass, gx)
     flow_id = review["flow_id"]
-    prices = await manager.async_configure(flow_id, {"grid_source": "external"})
+    prices = await manager.async_configure(flow_id, {"grid_source": "external", "recovery": True})
     assert prices["step_id"] == "prices"
     for entity, unit in (("buy", "ct/kWh"), ("sell", "EUR/kWh"), ("site", "kW"),
                          ("solar", "W"), ("load", "W"), ("energy", "kWh")):
@@ -844,7 +892,7 @@ async def test_prices_and_external_inputs_require_valid_units_and_directions(con
     assert "External grid power · sensor.site" in summary["inputs"]
     assert "Import · sensor.buy · price * 1.21" in summary["prices"]
     assert "Export · sensor.sell · 8" in summary["prices"]
-    assert "external HA sensor · missing" not in summary["capabilities"]
+    assert "external HA sensor" in summary["grid"]
     result = await manager.async_configure(flow_id, {})
     entry = result["result"]
     assert entry.data["binding"]["grid_source"] == "external"
@@ -859,7 +907,7 @@ async def test_prices_and_external_inputs_require_valid_units_and_directions(con
 async def test_options_preserve_concurrent_tariffs_and_validate_limits(flow_hass, gx):
     hass, _ = flow_hass
     entry = gx_entry(
-        gx, binding={"settings": "0", "hub4": "0"}, epex_spot_entity="sensor.epex_spot",
+        gx, binding={"settings": "0", "hub4": "0", "recovery": True}, epex_spot_entity="sensor.epex_spot",
         import_price_formula=" 25 ", export_price_formula="8",
     )
     await hass.config_entries.async_add(entry)
@@ -939,6 +987,8 @@ async def test_legacy_reconfigure_requires_meter_review_and_keeps_recovery(contr
         flow_id = form["flow_id"]
         review = await connect_gx(hass, gx, flow_id)
         assert review["description_placeholders"]["model"] == "GX simulator"
+        source = next(field for field in review["data_schema"].schema if field == "grid_source")
+        assert source.description == {"suggested_value": ""}
         with pytest.raises(InvalidData):
             await manager.async_configure(flow_id, {})
         assert review["data_schema"]({"grid_source": "external"})["recovery"] is True

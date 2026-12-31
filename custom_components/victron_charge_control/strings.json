@@ -35,20 +35,20 @@
       },
       "review": {
         "title": "2 of 5 · Review GX capabilities",
-        "description": "Confirm **{model}** · **{installation_id}** running Venus OS **{firmware}** at **{host}** on port **{port}**. Setup reads the GX without writing ESS settings.\n\n**Setup blockers** · {blockers}\n\n**ESS checks**\n\n{guards}\n\nConflicts prevent control but allow monitoring. Missing or invalid optional readings disable their respective features. Positive grid power means import. Positive battery power means charging.\n\n{capabilities}",
+        "description": "Check **{model}** · **{installation_id}** · Venus OS **{firmware}** at **{host}:{port}**. Setup only reads the GX.\n\n**GX services** · {services}\n\n**Setup blockers** · {blockers}\n\n**ESS checks** · {guards}\n\n'<details><summary>'Technical details and GX readings'</summary>'\n\nPositive grid power means import. Positive battery power means charging. Missing or invalid optional readings disable their respective features.\n\n{capabilities}\n\n'</details>'",
         "data": {
           "settings": "Settings service instance",
           "hub4": "RAM override service instance",
-          "meter": "Grid meter instance for total power and energy",
+          "meter": "GX grid meter",
           "phase_count": "Confirmed grid phases",
           "grid_source": "Grid power source",
           "recovery": "Use configured ESS minimum for SOC recovery"
         },
         "data_description": {
-          "meter": "Choose one meter for both cumulative kWh counters. Select none to skip GX meter readings.",
-          "phase_count": "Confirm the installation topology. A missing phase or a changed count disables the phase total.",
-          "grid_source": "Keep an independent Home Assistant meter by selecting External. Replace a mirror from the previous Victron integration with GX measurements. The selected source stays fixed during outages.",
-          "recovery": "Recovery needs a valid configured minimum. The active BatteryLife limit is diagnostic only."
+          "meter": "Select a meter for energy counters and optional grid power.",
+          "phase_count": "Confirm the number of phases. A missing phase disables the total.",
+          "grid_source": "Choose External for an independent Home Assistant sensor or use GX readings to replace an old Victron mirror. The source stays fixed during outages.",
+          "recovery": "Requires a valid configured ESS minimum. The active BatteryLife limit is diagnostic only."
         }
       },
       "reauth_confirm": {
@@ -57,7 +57,7 @@
       },
       "prices": {
         "title": "3 of 5 · EPEX Spot and tariffs",
-        "description": "Select an import source even with a fixed rate. Export uses the same market source unless you select another one.",
+        "description": "Select an import sensor even for fixed rates. Leave a formula blank to use the sensor price.\n\n'<details><summary>'Formula examples'</summary>'\n\nEnter a fixed rate such as `25` for import or `8` for export, or use a formula such as `(price + 12) * 1.21`. All rates are in ct/kWh.\n\n'</details>'",
         "data": {
           "epex_spot_entity": "EPEX import price sensor (ct/kWh or EUR/kWh)",
           "epex_export_entity": "EPEX export price sensor (optional)",
@@ -65,15 +65,13 @@
           "export_price_formula": "Export price formula (ct/kWh)"
         },
         "data_description": {
-          "epex_spot_entity": "Select the EPEX Spot market price sensor in ct/kWh or EUR/kWh, for example EPEX Spot Data - Market Price. It must also provide the forecast price data in its attributes for automatic scheduling.",
-          "epex_export_entity": "Select the sell-back sensor with its forecast. Leave empty to use the import sensor as the market input for both directions.",
-          "import_price_formula": "Price used for charging and import cost, in ct/kWh. Enter a fixed rate such as 25, use a formula such as (price + 12) * 1.21, or leave empty for the sensor price.",
-          "export_price_formula": "Price used for discharging, feed-in control and export revenue, in ct/kWh. Enter a fixed rate such as 8, use a formula such as price - 2, or leave empty for the sensor price."
+          "epex_spot_entity": "Automatic scheduling needs a sensor with forecast intervals.",
+          "epex_export_entity": "Leave empty to use the import sensor."
         }
       },
       "inputs": {
         "title": "4 of 5 · External inputs and power ranges",
-        "description": "Select independent Home Assistant inputs. Leave each energy field empty to use that direction from the selected GX meter, if available. A changed meter starts a new baseline and keeps your history.",
+        "description": "Keep independent Home Assistant counters. Leave either counter blank to use the selected GX meter for that direction, if available. A new counter starts a new baseline and keeps your history.\n\n**Lower limits can clamp saved values.**\n\n'<details><summary>'Power ranges and optional inputs'</summary>'\n\nThe power range covers charge and discharge power, grid setpoints and feed-in limits. Idle has its own range. These ranges limit selectable values. Saving reloads the integration.\n\nGrid Consumer can use solar surplus and draw the remaining power from the grid. The solar surplus sensor also supports solar charging and discharge control. Solcast only displays forecasts.\n\n'</details>'",
         "data": {
           "grid_power_entity": "External grid power (W or kW)",
           "grid_consumption_entity": "External import counter (kWh)",
@@ -88,22 +86,17 @@
           "confirm_meters": "I checked which counters to keep"
         },
         "data_description": {
-          "grid_power_entity": "Select a meter of net active power across all controlled phases, in W or kW, positive for import and negative for export. Measured Grid Import Limit uses this meter during every grid charge, with optional battery feedback. Battery Power Control also uses the meter in Force Charge and full Force Discharge when the import limit is off.",
-          "grid_consumption_entity": "Total energy bought from the grid.",
-          "grid_feed_in_energy_entity": "Total energy sent to the grid.",
-          "grid_consumer_entity": "Select the power sensor for a load to supply from solar surplus and the grid. When Grid Consumer is enabled, only the shortfall after subtracting the current solar surplus is added to the active control target after a five-second batching delay, before feed-in and grid setpoint limits. Missing or invalid solar readings use the full consumer power. Invalid consumer readings immediately remove the offset. Leave empty to disable this feature.",
-          "solar_surplus_entity": "Select a power sensor measuring available solar surplus in watts (W). Its current reading offsets Grid Consumer power, and its 15-minute average supports surplus-aware discharge and PV charging. Leave empty if you do not use these features.",
-          "use_solcast_forecast": "Automatically discover Solcast and read its cached combined forecast for today and tomorrow. Enabled by default, including existing installations. Forecast diagnostics do not change charging or schedules.",
-          "soc_recovery_offset": "Start recovery at Charging Power when SOC is this many percentage points or more below the live GX minimum (1–4, default 2).",
-          "soc_recovery_target_offset": "Finish recovery this many percentage points above the live GX minimum (0–4, default 1). Choose 0 to finish at the minimum. Max SOC limits the buffer. If the GX minimum exceeds Max SOC, charging pauses at Max SOC.",
-          "power_limit": "Whole watts, at least 1 (default 15000). Sets the selectable ranges for charge power, discharge power, minimum and maximum grid setpoints, and both grid feed-in limits. Saving reloads the integration and clamps existing settings to the new ranges before control starts. This does not set an operating target or change device limits.",
-          "idle_setpoint_limit": "Whole watts, at least 0 (default 500). Sets the independent Idle Setpoint range from minus this value to plus this value. Set to 0 to allow only 0 W. Saving reloads the integration and clamps the saved idle setpoint to this range.",
-          "confirm_meters": "Keep independent counters. Clear mirrors of the previous Victron integration to use the GX meter."
+          "grid_power_entity": "Use net power across all controlled phases. Positive means import and negative means export.",
+          "soc_recovery_offset": "Start this far below the GX minimum (1–4 points).",
+          "soc_recovery_target_offset": "Finish this far above the GX minimum (0–4 points), capped at Max SOC. Use 0 to target the minimum.",
+          "power_limit": "Whole watts, at least 1.",
+          "idle_setpoint_limit": "Whole watts. Use 0 to allow only 0 W.",
+          "confirm_meters": "Clear mirrors from the previous Victron integration to use GX counters."
         }
       },
       "confirm": {
         "title": "5 of 5 · Confirm the controller settings",
-        "description": "**GX {installation_id}** · {security}\n\nPrevious GX · {old_target}\n\nNew, upgraded and replacement controllers start **Off**. Previous mode · {previous}. After an upgrade, check Repairs to review any old discharge override and resume deliberately.\n\n**Power range** · {power} W · Idle ±{idle} W\n\n**SOC recovery** · {recovery}\n\n**Prices**\n\n{prices}\n\n**External inputs**\n\n{inputs}\n\n**ESS checks** · {guards}\n\nResolve conflicts on the GX before activating control. Use Reconfigure to change device or meter selections.\n\n{capabilities}",
+        "description": "**GX {installation_id}** · {security}\n\n{old_target}\n\n{services}\n\n{grid}\n\n**ESS checks** · {guards}\n\n**Power range** · {power} W · Idle ±{idle} W\n\n**SOC recovery** · {recovery}\n\n**Prices**\n\n{prices}\n\n**External inputs**\n\n{inputs}\n\nNew, migrated and replacement controllers start **Off**. Previous mode · {previous}. Resolve ESS conflicts before activation. After an upgrade, check Repairs for any previous discharge override or mode to review.",
         "data": {
           "resolved": "I verified the old GX and resolved its outstanding overrides"
         },

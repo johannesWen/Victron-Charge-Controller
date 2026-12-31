@@ -192,6 +192,7 @@ class _ControllerSettings:
         errors = retry or {}
         external = self._binding.get("grid_source") == "external"
         keys = EXTERNAL_SENSORS if external else EXTERNAL_SENSORS[1:]
+        offsets = RECOVERY_OFFSETS if self._binding.get("recovery") else ()
         review_meters = self._entry and not is_gx_entry(self._entry) and any(
             self._saved.get(key) for key in ENERGY_SENSORS
         )
@@ -201,7 +202,7 @@ class _ControllerSettings:
                 errors["confirm_meters"] = "review_meters"
             if (source := user_input.get(ENERGY_SENSORS[0])) and source == user_input.get(ENERGY_SENSORS[1]):
                 errors[ENERGY_SENSORS[1]] = "distinct_meters"
-            for key, _, minimum in (*RECOVERY_OFFSETS, *LIMITS):
+            for key, _, minimum in (*offsets, *LIMITS):
                 value = user_input[key]
                 if not math.isfinite(value) or not value.is_integer() or value < minimum:
                     errors[key] = f"invalid_{key}"
@@ -216,7 +217,7 @@ class _ControllerSettings:
         fields = _sensor_fields(keys, CONF_GRID_POWER_ENTITY)
         if review_meters:
             fields[vol.Required("confirm_meters", default=False)] = bool
-        for key, default, minimum in RECOVERY_OFFSETS:
+        for key, default, minimum in offsets:
             fields[vol.Required(key, default=current.get(key, default))] = _NumberSelector(
                 selector.NumberSelectorConfig(min=minimum, max=MAX_RECOVERY_OFFSET, step=1)
             )
@@ -330,7 +331,7 @@ class VictronChargeControlConfigFlow(_ControllerSettings, GXConfigFlow, domain=D
             data_schema=vol.Schema({vol.Required("resolved", default=False): bool} if self._new_target else {}),
             description_placeholders={
                 "installation_id": self._gx["installation_id"],
-                "old_target": self._saved.get("installation_id", "—"),
+                "old_target": f"Previous GX · {self._saved['installation_id']}" if self._new_target else "",
                 "security": self._gx["security"],
                 "power": str(self._inputs[CONF_POWER_LIMIT]),
                 "idle": str(self._inputs[CONF_IDLE_SETPOINT_LIMIT]),
@@ -338,7 +339,8 @@ class VictronChargeControlConfigFlow(_ControllerSettings, GXConfigFlow, domain=D
                 "prices": prices,
                 "inputs": "\n\n".join(external) or "None",
                 "recovery": "Enabled" if self._binding["recovery"] else "Disabled",
-                "capabilities": self._summary(self._binding, status.grid_power),
+                "services": self._service_summary(self._binding),
+                "grid": self._grid_summary(self._binding, status.grid_power),
                 "guards": ", ".join(status.guards.conflicts) or status.guards.mode,
             },
         )

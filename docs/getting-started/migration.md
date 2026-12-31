@@ -14,7 +14,7 @@
 
 1. [Install the candidate](installation.md#install-the-candidate) in place of the old component files, keeping the HA configuration and stored data. **Do not remove and re-add the entry.**
 2. Open **Settings → System → Repairs → Connect this controller to your local GX**. Review the saved mode and old override, then complete the [five setup steps](setup.md). Migration holds control Off and blocks ESS writes, including attempts from automations.
-3. Check every prefilled input. Keep independent HA meters. Replace old Victron grid mirrors with the corresponding GX source and clear mirrored energy fields to use the selected GX meter. Confirm **I checked which counters to keep** when prompted.
+3. Check the service IDs in step 2. A single Settings or RAM override instance such as `0` needs no selection. Open **Technical details and GX readings** to compare alternatives. Check every prefilled input. Keep independent HA meters. Replace old Victron grid mirrors with the corresponding GX source and clear mirrored energy fields to use the selected GX meter. Confirm **I checked which counters to keep** when prompted.
 4. If interrupted, reopen Repairs after restart. Finish any open setup wizard first. Unsaved fields may need re-entry. If a saved plan or control record cannot be read, stay Off, check storage and reload the integration. Preserve the backup and avoid editing or deleting HA storage.
 
 ### Review a previous discharge override
