@@ -16,9 +16,9 @@ Check the discovered address or enter a bare hostname or IP address without a sc
 
 ## 2. Review GX capabilities
 
-Match the model, installation ID and Venus OS version to your GX. Resolve ambiguous **Settings service instance** and **RAM override service instance** selections against the intended installation. Check the [required readings and ESS mode](installation.md#check-compatibility). If an instance changes during setup, review it again.
+Match the model, installation ID and Venus OS version to your GX. The wizard shows a single Settings or RAM override service automatically. `0` is a valid service ID. If several instances appear, choose the correct one for each service. Open **Technical details and GX readings** to compare them. Check the [required readings and ESS mode](installation.md#check-compatibility). If the available instances change during setup, review them again.
 
-Choose a grid meter for its cumulative import and export counters, or `none` to skip them. Choose grid power separately.
+If a GX grid meter is available, choose it for cumulative import and export counters or select **No GX meter**. Choose grid power separately.
 
 | Grid power source | What to check |
 | --- | --- |
@@ -27,7 +27,7 @@ Choose a grid meter for its cumulative import and export counters, or `none` to 
 | External Home Assistant grid power sensor | Select an independent net grid power sensor in step 4. |
 | No GX grid power | Skip grid power feedback and measured import limiting. Energy tracking is independent. |
 
-The selected source stays fixed through outages. For optional SOC recovery, select **Use configured ESS minimum for SOC recovery** only if a valid minimum is shown. The changing BatteryLife active limit is diagnostic. Both readings are read-only.
+The selected source stays fixed through outages. Confirm the phase count when using the phase sum. The wizard offers **Use configured ESS minimum for SOC recovery** when a configured minimum is available. Verify the minimum for your chosen Settings instance before enabling it. If recovery was already enabled and the minimum is missing, restore the reading or explicitly disable recovery. The changing BatteryLife active limit is diagnostic. Both readings are read-only.
 
 ## 3. EPEX Spot and tariffs
 
@@ -37,7 +37,7 @@ Select an import sensor in ct/kWh or EUR/kWh with forecast intervals. Export use
 
 - For external grid power use net W or kW across all controlled phases, positive for import and negative for export. For energy choose distinct cumulative kWh counters. Leave either counter blank to use that direction from the selected GX meter, if available.
 - Optionally select [Grid Consumer](../operating-guides/grid-consumer.md) load in W or kW, [solar surplus](../operating-guides/battery-and-solar-control.md) in W and cached [Solcast forecasts](../operating-guides/solcast-forecasts.md).
-- With recovery enabled, Auto and Manual can charge when Charge Allowed is on. Recovery starts 1–4 percentage points below the configured GX minimum (default 2) and targets 0–4 points above it (default 1), subject to Max SOC.
+- With recovery enabled, Auto and Manual can charge when Charge Allowed is on. Recovery starts 1–4 percentage points below the configured GX minimum (default 2) and targets 0–4 points above it (default 1), subject to Max SOC. Disabling recovery hides both offsets and keeps their saved values.
 - Check [power ranges](../reference/defaults.md). Lowering a range can clamp saved values.
 
 ## 5. Confirm the controller settings

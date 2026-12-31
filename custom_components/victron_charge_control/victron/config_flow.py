@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 import voluptuous as vol
+from homeassistant import data_entry_flow
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import selector
@@ -26,6 +27,13 @@ from .trust import AuthenticationError, TrustError, pair, probe
 CONNECTION_FIELDS = {
     "host", "port", "security", "username", "password", "mqtt_pin", "https_pin",
     "https_port", "pairing_id", "installation_id",
+}
+
+# Keep the markup out of translation strings so ICU only processes the text.
+DETAILS_PLACEHOLDERS = {
+    "details_start": "<details><summary>",
+    "details_body": "</summary>",
+    "details_end": "</details>",
 }
 
 
@@ -280,6 +288,7 @@ class GXConfigFlow(ConfigFlow):
         return await self._review(binding, final=final)
 
     def _review_fields(self, binding) -> tuple[vol.Schema, dict]:
+        """Return the editable choices and the complete selection for this snapshot."""
         saved = self._transport.get("binding", {})
         if self.source == "reauth":
             return vol.Schema({}), saved
@@ -287,33 +296,59 @@ class GXConfigFlow(ConfigFlow):
         defaults = {}
         attempted = binding or {}
 
-        def add(key, options, default):
+        def add(key, options, default, *, visible=None):
             if key in saved and saved[key] not in options:
                 options.append(saved[key])
             default = attempted.get(key, saved.get(key, default))
             if default is not vol.UNDEFINED:
                 defaults[key] = default
-            config = selector.SelectSelectorConfig(options=options)
+            if len(options) < 2:
+                return
+            config = selector.SelectSelectorConfig(
+                options=options, mode=selector.SelectSelectorMode.DROPDOWN,
+            )
             if key in ("grid_source", "phase_count"):
                 config["translation_key"] = key
-            fields[vol.Required(key, default=default)] = selector.SelectSelector(config)
+            elif key == "meter":
+                config["options"] = [
+                    {"value": value, "label": "No GX meter" if value == "none" else f"Grid meter {value}"}
+                    for value in options
+                ]
+            # HA otherwise fills a required select with its first option, even
+            # when the schema deliberately has no default for an ambiguous GX.
+            marker = data_entry_flow.Required(
+                key, default=default, visible=visible,
+                description={"suggested_value": ""} if default is vol.UNDEFINED else None,
+            )
+            fields[marker] = selector.SelectSelector(config)
 
         for service, key in SERVICES.items():
             instances = self._reports.instances(service)
             default = instances[0] if len(instances) == 1 else vol.UNDEFINED
-            choices = instances + ["none"] if key == "meter" or not instances else instances
+            choices = instances + ["none"] if key == "meter" else instances
             add(key, choices, default if instances else "none")
         phases = self._reports.read("phases").value
-        add("phase_count", ["1", "3", "none"], str(int(phases)) if phases in (1, 3) else "none")
         default_source = "phases" if phases in (1, 3) else "none"
         if self._saved.get(CONF_GRID_POWER_ENTITY):
             default_source = vol.UNDEFINED
-        add("grid_source", ["phases", "meter", "external", "none"], default_source)
+        sources = ["phases", "meter", "external", "none"]
+        if "meter" not in fields:
+            sources.remove("meter")
+        add("grid_source", sources, default_source)
+        add(
+            "phase_count", ["1", "3", "none"], str(int(phases)) if phases in (1, 3) else "none",
+            visible={"field": "grid_source", "value": "phases"},
+        )
         opted_in = bool(
             self._saved.get("binding", {}).get("recovery") or self._saved.get(CONF_GX_MINIMUM_SOC_ENTITY)
         )
         recovery = attempted.get("recovery", saved.get("recovery", opted_in))
-        fields[vol.Required("recovery", default=recovery)] = bool
+        defaults["recovery"] = recovery
+        if opted_in or recovery or any(
+            self._reports.read("minimum_soc", instance).value is not None
+            for instance in self._reports.instances("settings")
+        ):
+            fields[vol.Required("recovery", default=recovery)] = bool
         return vol.Schema(fields), defaults
 
     def _review_instances(self, service: str, selected: dict):
@@ -328,18 +363,30 @@ class GXConfigFlow(ConfigFlow):
             if instance != pinned:
                 yield instance, instance
 
-    def _summary(self, selected: dict, power: Reading) -> str:
+    @staticmethod
+    def _grid_summary(selected: dict, power: Reading) -> str:
         source = selected.get("grid_source")
         if source == "meter":
             label = f"meter {selected.get('meter', 'unselected')}"
         elif source == "phases":
             label = {"1": "1 phase", "3": "3 phases"}.get(selected.get("phase_count"), "unconfirmed phases")
+        elif source == "external":
+            return "Selected grid power · external HA sensor"
         else:
-            label = None
+            return "No grid power selected"
         display = f"{power.value:g} W" if power.value is not None else power.state
-        lines = [f"Selected grid power · {label} · {display}" if label else "No grid power selected"]
-        if source == "external":
-            lines = ["Selected grid power · external HA sensor"]
+        return f"Selected grid power · {label} · {display}"
+
+    @staticmethod
+    def _service_summary(selected: dict) -> str:
+        return " · ".join(
+            f"{label} {selected[key]}" for key, label in (
+                ("settings", "Settings"), ("hub4", "RAM override"), ("meter", "Grid meter"),
+            ) if key in selected
+        )
+
+    def _summary(self, selected: dict, power: Reading) -> str:
+        lines = [self._grid_summary(selected, power)]
         for service in ("system", *SERVICES):
             for instance, title in self._review_instances(service, selected):
                 values = []
@@ -361,12 +408,15 @@ class GXConfigFlow(ConfigFlow):
         if binding is not None:
             if self.source == "reauth":
                 return self.async_update_reload_and_abort(self._entry, data=self._connection_data(selected))
-            errors.update(status.binding_errors(binding))
+            # _validate has checked that the candidates still match the reviewed GX.
+            # Include the single-instance services that had no editable form field.
+            errors.update(status.binding_errors(selected))
             if not errors:
-                return await self._reviewed(binding, final=final)
+                return await self._reviewed(selected, final=final)
 
         blockers = [
-            f"Choose a {key} instance" for key in SERVICES.values() if key not in selected
+            f"Choose a {'RAM override' if key == 'hub4' else key} instance"
+            for key in SERVICES.values() if key not in selected
         ]
         for key in status.blockers:
             service = ROLES[key].service
@@ -375,13 +425,22 @@ class GXConfigFlow(ConfigFlow):
         guards = []
         for instance, title in self._review_instances("settings", selected):
             evidence = self._reports.status({"settings": instance}).guards
-            conflicts = ", ".join(evidence.conflicts) or "No conflicts detected"
-            guards.append(f"Settings {title} · {evidence.mode} · {conflicts}")
+            result = "No conflicts detected"
+            if not evidence.clear:
+                result = "Monitoring only · " + ", ".join(evidence.conflicts)
+            prefix = f"Settings {title} · " if "settings" in schema.schema or self.source == "reauth" else ""
+            guards.append(f"{prefix}{evidence.mode} · {result}")
+        fixed = {
+            key: value for key, value in selected.items()
+            if key not in schema.schema and value != "none"
+        }
         return self.async_show_form(
             step_id="review",
             data_schema=schema,
             errors=errors,
             description_placeholders={
+                **DETAILS_PLACEHOLDERS,
+                "services": self._service_summary(fixed) or "See technical details",
                 "capabilities": self._summary(selected, status.grid_power),
                 "blockers": ", ".join(blockers) or "None",
                 "guards": "\n\n".join(guards),
