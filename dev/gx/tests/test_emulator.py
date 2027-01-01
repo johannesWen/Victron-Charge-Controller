@@ -10,7 +10,12 @@ async def test_controls_validate_a_batch_before_applying_it():
     async with simulator() as lab:
         state = await lab.control(soc=0, grid=-300, pv=1000, battery=700, dess=True)
         assert state["soc"] == 0
-        for changes in ({"soc": 101}, {"grid": True}, {"dess": 1}, {"write_mode": "bad"}):
+        # Topology is a protocol fault. The dashboard only accepts its own form fields.
+        assert await lab.control(phase_count=1) == state
+        for changes in (
+            {"soc": 101}, {"grid": True}, {"dess": 1}, {"write_mode": "bad"},
+            {"phase_count": True}, {"phase_count": 2},
+        ):
             with pytest.raises(aiohttp.ClientResponseError) as error:
                 await lab.control(online=False, **changes)
             assert error.value.status == 400
