@@ -13,7 +13,7 @@ Use the [safety checklist](../safety/change-checklist.md) for fault cases.
 | Changed behavior | Focused checks | Also verify |
 | --- | --- | --- |
 | Mode, permissions and timing | `TestDetermineAction`, `TestActionDebounce`, [next tick](../../tests/test_next_tick.py) | [Pending edits](../../tests/test_next_tick_boundaries.py) during a write or before usable SOC |
-| SOC protection | `TestSOCHysteresis`, [discharge stages](../../tests/test_discharge_stages.py) | [Recovery](../../tests/test_soc_recovery.py) after restart and [replay](../../tests/test_gx_replay.py) at exact thresholds |
+| SOC protection | `TestSOCHysteresis`, [discharge stages](../../tests/test_discharge_stages.py) | [Recovery](../../tests/test_soc_recovery.py) after restart, [Min SOC replay](../../tests/test_gx_replay.py) and [Max SOC and recovery replay](../../tests/test_gx_soc_replay.py) during reconnect and restore |
 | Signed target and caps | `TestComputeSetpoint`, [calculation](../../tests/test_setpoint_calculation.py), [number ranges](../../tests/test_power_limits.py) | [Device caps](../../tests/test_gx_policy.py) preserve requested power |
 | Feedback and measured import | [Battery](../../tests/test_battery_feedback.py), [paired reports](../../tests/test_grid_power_feedback.py), [import ceiling](../../tests/test_grid_import_limit.py), [charge stability](../../tests/test_charge_stability.py) | Repeated values, stale readings, missing phase and recovery |
 | Solar and export | `TestSolarSurplus`, `TestPVCharging`, `TestGridFeedInControl`, [Grid Consumer](../../tests/test_grid_consumer.py) | [Price outage](../../tests/test_gx_replay.py) preserves confirmed restrictions |

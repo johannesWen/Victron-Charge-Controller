@@ -10,7 +10,7 @@ import asyncio
 import logging
 import math
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -137,7 +137,7 @@ from .decision import (
 )
 from .victron import is_direct_operator
 from .victron.control import Targets
-from .victron.metrics import MISSING, ROLES, Reading
+from .victron.metrics import MISSING, REQUIRED_MAX_AGE, ROLES, Reading, Reports
 
 from .planning import calculate_auto_schedule as planning_calculate_auto_schedule
 from .forecast import SolcastForecastCoordinator
@@ -517,8 +517,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._soc_recovery_checkpoint = _RecoveryCheckpoint()
         self._soc_recovery_dirty = False
         self._soc_observations = _SocObservations()
-        self._startup_soc: float | None = None
-        self._startup_minimum: float | None = None
+        self._restore_soc_at: float | None = None
 
         self._set_price_sources(entry.data)
         self._planned_tariffs: dict[str, list[str]] | None = None
@@ -3011,27 +3010,50 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._reset_site_estimate()
             self.hass.async_create_task(self.async_request_refresh())
 
+    def _restore_soc_report(self, reading: Reading) -> None:
+        stamp = reading.received_at
+        if stamp is not None and self._restore_soc_at is not None:
+            if stamp < self._restore_soc_at:
+                return  # The synchronized history already covered this report.
+            # A long plan read can hide expiry even with both channels up.
+            if stamp - self._restore_soc_at > REQUIRED_MAX_AGE:
+                self._observe_soc(None, None)
+        self._restore_soc_at = stamp
+        if reading.value is not None:
+            self._update_soc_hysteresis(reading.value)
+
+    def gx_replay_soc(self, reports: Iterable[tuple[str, Reading]]) -> None:
+        """Observe validated history without using old evidence to authorize a write."""
+        if self._shutdown_requested:
+            return
+        # A charging request must stay eligible throughout restart confirmation.
+        self._observe_soc(None, None)
+        self._restore_soc_at = None
+        settings = self._binding.get("settings")
+        # A cutoff still counts after synchronization. A recovery decision needs
+        # both readings to have been fresh together when the second one arrived.
+        history = Reports(lambda: stamp)
+        for path, reading in reports:
+            stamp = reading.received_at
+            history.readings[path] = reading
+            if path == ROLES["soc"].path:
+                self._restore_soc_report(reading)
+            minimum = history.read("minimum_soc", settings).value if self._recovery_enabled else None
+            self._observe_soc(history.read("soc").value, minimum)
+
     def gx_report(self, path: str, reading: Reading) -> None:
         """Apply each ordered transition before the guard can refresh an older decision."""
         if self._shutdown_requested:
             return
         if path in (ROLES["soc"].path, ROLES["minimum_soc"].path.format(self._binding.get("settings"))):
             # Off and unreadable plans suppress dispatch, never SOC protection.
-            if path == ROLES["soc"].path and reading.value is not None and (
-                not self._controls_ready or self._store_load_failed or self.control_mode == MODE_OFF
-            ):
-                self._update_soc_hysteresis(reading.value)
-            if not self._controls_ready:
-                # The synchronized snapshot can already contain later readings.
+            if not self._controls_ready or self._store_load_failed:
                 if path == ROLES["soc"].path:
-                    self._startup_soc = reading.value
-                elif self._recovery_enabled:
-                    self._startup_minimum = reading.value
-                self._observe_soc(self._startup_soc, self._startup_minimum)
-                return
-            if self._store_load_failed:
+                    self._restore_soc_report(reading)
                 self._observe_soc(*self._soc_readings())
                 return
+            if self.control_mode == MODE_OFF and path == ROLES["soc"].path and reading.value is not None:
+                self._update_soc_hysteresis(reading.value)
             self.gx_tick()
         elif path == ROLES["battery_power"].path or path.startswith("system/0/Ac/Grid/") or (
             path == ROLES["meter_power"].path.format(self._binding.get("meter"))

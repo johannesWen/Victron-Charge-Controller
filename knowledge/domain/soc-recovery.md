@@ -21,7 +21,13 @@ Between these boundaries, `None` from `_recovery_intent` means retain the prior 
 
 While the plan is unread, `_SocObservations` tracks candidate charging intervals for both possible saved intents. `_restore_recovery` merges observations in order. A slot first supplied by the restored plan cannot borrow elapsed confirmation from an unrelated request. Preserve the special case for Off while awaiting a migration choice.
 
+`gx_replay_soc` checks the age of both readings at each receipt. Use only a minimum and SOC that were fresh together in the same session. For example, a 16-second-old SOC of 18% cannot start recovery when the 20% minimum first arrives. See `test_restore_cannot_start_recovery_from_soc_expired_before_the_minimum` in [HA replay](../../tests/test_gx_soc_replay.py).
+
+In `test_reconnect_can_complete_recovery_at_an_intermediate_minimum`, a temporary minimum of 18% makes 19% the target. Reaching it completes recovery even if the minimum then returns to 20%. At 19%, recovery cannot start again until the deficit reaches two points with the default settings.
+
 ## Verification
+
+- `test_recovery_reconnect_during_plan_restore` in [HA replay](../../tests/test_gx_soc_replay.py) replaces a session during a plan read. It checks recovery start, completion, Max SOC and a release that still needs confirmation. Pairing the old SOC of 19% with a new minimum of 21% would create a spurious request.
 
 Use [test_soc_recovery.py](../../tests/test_soc_recovery.py) to exercise transitions across updates.
 

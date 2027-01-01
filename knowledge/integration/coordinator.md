@@ -4,7 +4,7 @@ Read this before changing when settings take effect, how reports trigger a decis
 
 ## Startup and scheduling
 
-[async_setup_entry](../../custom_components/victron_charge_control/__init__.py) starts [GXRuntime](../../custom_components/victron_charge_control/victron/runtime.py), forwards platforms, attaches the coordinator and then runs its `async_setup`. This order gives `attach` restored Idle and grid bounds. It replays buffered SOC and configured minimum reports only for the current session. A peak followed by a lower reading can still block charging.
+[async_setup_entry](../../custom_components/victron_charge_control/__init__.py) starts [GXRuntime](../../custom_components/victron_charge_control/victron/runtime.py), forwards platforms, attaches the coordinator and then runs its `async_setup`. This order gives `attach` restored Idle and grid bounds. It passes only the current session’s buffered SOC and configured minimum reports to `gx_replay_soc`. A reconnect during the plan read replays a new session with no inherited raw readings. Interrupting SOC availability restarts any pending Max SOC confirmation. A peak followed by a lower reading can still block charging.
 
 `_async_load_schedule` checks the plan and any legacy release evidence before calling `Control.finish_restore`. A failed plan read suppresses dispatch and leaves the next full refresh to retry after at least five seconds. Keep saves suspended during platform restoration so defaults cannot replace a [stored schedule](../architecture/state-and-persistence.md).
 

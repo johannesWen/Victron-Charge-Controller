@@ -11,6 +11,8 @@ Read this when changing connection setup, MQTT subscriptions, binding or how a m
 3. Both Hub's first refresh and the observer's `full_publish_completed` must arrive. Firmware checks require Venus OS 3.50 or higher and 3.80 or higher for pairing. Only then are queued reports forwarded in order. [Setup](../../docs/getting-started/setup.md) also requires reviewing capabilities and service instances.
 4. Either channel dropping invalidates the session. A gap of at least one second between `_Session.ready` checks also invalidates it because Hub could have reconnected while HA was busy. `_supervise` opens a new generation with fresh observations. Connection retries back off from one to sixty seconds. Authentication or trust failures during reconnect trigger reauthentication.
 
+Before forwarding individual reports, `_Session._connect` passes the validated queue to `GXRuntime._replay`. An attached [coordinator](coordinator.md) processes the SOC and selected minimum in receipt order before any callback can dispatch from the final snapshot. Historical observations update protection. Dispatch still requires fresh evidence from the current session. [HA replay](../../tests/test_gx_soc_replay.py) covers the resulting decisions and MQTT writes.
+
 ## Reading a report
 
 [ROLES and Reports](../../custom_components/victron_charge_control/victron/metrics.py) map exact paths to the selected settings, Hub4 or meter instance, or fixed system paths. `Reports.record` advances monotonic `received_at` on identical samples while retaining `changed_at`. An empty payload means removed, malformed JSON means malformed, and a null override means inactive only for RAM and hold. An inactive override cannot confirm a numeric write.

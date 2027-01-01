@@ -7,7 +7,7 @@ with verified TLS and a second observation-only connection for raw reports.
 """
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 import json
@@ -24,6 +24,8 @@ from victron_mqtt import CannotConnectError, Hub, WritableMetric
 
 from .metrics import ROLES, RUNTIME_GUARD_PATHS, SERVICES, Reading, Reports, Status
 from .trust import AuthenticationError, TrustError, mqtt_context
+
+type _Replay = Callable[[Sequence[tuple[str, Reading]]], None]
 
 _WRITABLE = {
     "permanent": "system_ac_power_set_point",
@@ -79,12 +81,14 @@ class GXClient:
         *,
         clock: Callable[[], float] = monotonic,
         on_report: Callable[[str, Reading], None] | None = None,
+        on_replay: _Replay | None = None,
         on_auth_failed: Callable[[], None] | None = None,
     ) -> None:
         self._data = data
         self._clock = clock
         self._known_guards = set(data.get("runtime_guards", ()))
         self._on_report = on_report
+        self._on_replay = on_replay
         self._on_auth_failed = on_auth_failed
         self._expected = data.get("installation_id")
         self._session: _Session | None = None
@@ -161,7 +165,7 @@ class GXClient:
 
     async def _open(self) -> GXIdentity:
         self._session = _Session(
-            self._data, self._expected, self._clock, self._known_guards.copy(), self._on_report
+            self._data, self._expected, self._clock, self._known_guards.copy(), self._on_report, self._on_replay,
         )
         identity = await self._session.start()
         self.identity = identity
@@ -225,6 +229,7 @@ class _Session:
         self, data: Mapping[str, Any], expected: str | None,
         clock=monotonic, known_guards: set[str] | None = None,
         on_report: Callable[[str, Reading], None] | None = None,
+        on_replay: _Replay | None = None,
     ) -> None:
         self._clock = clock
         self._data = data
@@ -243,6 +248,7 @@ class _Session:
         self._full = asyncio.Event()
         self.reports = Reports(clock, known_guards)
         self._on_report = on_report
+        self._on_replay = on_replay
         self._pending: list[tuple[str, Reading]] | None = []
         self.values: dict[str, Any] = {}
         self.hub: Hub | None = None
@@ -390,6 +396,9 @@ class _Session:
         self._ready = True
         if not self.ready:
             raise ConnectionError
+        # Reconcile history before any report callback can act on the final snapshot.
+        if self._on_replay and self._pending is not None:
+            self._on_replay(self._pending)
         # Forward transitions in wire order only after validating this generation.
         if self._on_report and self._pending:
             for path, reading in self._pending:
@@ -468,10 +477,10 @@ class _Session:
         if not error:
             self.values[path] = value
         reading = self.reports.record(path, value, received_at, error)
-        if reading and self._on_report:
-            if self._pending is not None:
+        if reading:
+            if self._pending is not None and (self._on_report or self._on_replay):
                 self._pending.append((path, reading))
-            elif self.ready:
+            elif self._on_report and self.ready:
                 self._on_report(path, reading)
 
     async def stop(self) -> None:

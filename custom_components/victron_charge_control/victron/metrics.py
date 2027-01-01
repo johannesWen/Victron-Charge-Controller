@@ -22,6 +22,7 @@ class Role:
         return self.path.partition("/")[0]
 
 
+REQUIRED_MAX_AGE = 15
 CGWACS = "settings/{}/Settings/CGwacs"
 GRID = "system/0/Ac/Grid"
 GUARD_ROLES = {
@@ -165,7 +166,7 @@ class Reports:
         if reading.state == "missing" and ROLES[role].path in self.known_guards:
             return replace(reading, state="unavailable")
         if reading.received_at is not None and reading.state in ("valid", "inactive"):
-            max_age = 15 if ROLES[role].required or role in GUARD_ROLES else 120
+            max_age = REQUIRED_MAX_AGE if ROLES[role].required or role in GUARD_ROLES else 120
             if not 0 <= self._clock() - reading.received_at <= max_age:
                 return replace(reading, state="stale", value=None)
         return reading
