@@ -58,10 +58,11 @@ window.messageResults = (async () => {
     const close = dialog.querySelector('button');
     assert(root.activeElement === close, 'close button receives focus');
 
-    status = { ...online, mode: 'off', latched: true, reason: 'GX connection lost', conflict: true, cleanup: ['ram'] };
+    status = { ...online, mode: 'off', latched: true, reason: 'GX connection lost', conflict: true, cleanup: ['permanent', 'ram'] };
     await refresh();
     assert(dialog.open && !dialog.textContent.includes('GX setting unavailable'), 'old warning clears while open');
-    assert(dialog.textContent.includes('Safety stop') && dialog.textContent.includes('Pending cleanup'), 'new messages arrive');
+    assert(dialog.textContent.includes('Safety stop') && dialog.textContent.includes('Pending cleanup')
+      && dialog.textContent.includes('Permanent AC power, RAM grid setpoint'), 'the stop and both cleanup targets arrive');
     assert(dialog.scrollWidth <= dialog.clientWidth, 'message dialog fits the viewport');
     assert(dialog.querySelector('a').getAttribute('href') === '/config/repairs', 'Repairs is reachable');
     assert(root.querySelector('.gx-connection').dataset.connected === 'true', 'a stop is distinct from a disconnect');

@@ -8,6 +8,20 @@ Read this when a displayed value, write or permission changes. Start with the [c
 
 Standard controls use HA entity services. See [services and entities](../integration/services-and-entities.md) for the corresponding platforms. Treat zero as data and an unavailable state as a reason to check whether the action is still safe. With a valid mode entity, Off remains selectable even when GX status is missing. Active modes require fresh readiness checks. Releasing a stop sends its current identifier and leaves the controller Off. Resuming a previously forced mode needs confirmation. `_runModeAction` invalidates cached status after the attempt.
 
+[TargetSetpointSensor](../../custom_components/victron_charge_control/sensor.py)
+publishes native watts. Home Assistant can change the state and its
+`unit_of_measurement` together. In `_renderSetpoint`, convert that state once
+for the heading and dialog. Leave the signed `calculation` attributes in W.
+For example, the [Overview tests](../../frontend/test/overview-card.test.mjs)
+expect 5 kW to display as 5,000 W with a pre-limit sum of 6,000 W.
+Read `feedback_source` from the Battery Power Control switch.
+`grid_and_battery` uses measured grid power. For `battery_only`, use the
+baseline at the time of [feedback sampling](../domain/grid-setpoints.md#trace-the-calculation).
+A later RAM send can change the next baseline without changing that sample.
+See `test_reports_consumed_once_settle_from_write_and_equal_values_are_new`
+in [battery tests](../../tests/test_battery_feedback.py). Both methods subtract
+measured battery power. A missing source should never imply either method.
+
 For Battery Power Control, Grid Consumer and Measured Grid Import Limit, `_powerSource` reads [switch attributes](../../custom_components/victron_charge_control/switch.py). Check `source_available` for battery and consumer power and `grid_source_available` for the import limit. Native GX inputs need no HA sensor mirror. Recheck before enabling, accept zero watts and allow an enabled switch to be turned off during a reading outage. The [card tests](../../frontend/test/overview-card.test.mjs) cover an outage between render and click.
 
 `ha-switch` changes its own checked property before dispatching `change`. Read the requested state, restore the HA value and ignore duplicate requests for the current state. An arrow key can request the state already shown. Verify rejected calls and unavailable readings in the [browser fixture](../../frontend/test/dashboard-controls.browser.html).

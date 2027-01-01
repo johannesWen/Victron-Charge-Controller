@@ -49,6 +49,7 @@ const FEED_IN_META = {
   reduced: { icon: 'mdi:transmission-tower-off',      label: 'Reduced' },
 };
 
+const WATTS_PER_UNIT = { mW: 0.001, W: 1, kW: 1000, MW: 1e6, GW: 1e9, TW: 1e12 };
 const isNumericState = value => typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value));
 const gxAge = seconds => Number.isFinite(seconds) ? `${Math.max(0, Math.floor(seconds))} s` : null;
 function gxFirstModeBlocked(status) {
@@ -92,7 +93,7 @@ const HELP_TEXT = {
     { heading: 'Change a setting', items: [
       'Press and hold a slider knob to unlock it, then move it and release to save. With the keyboard, use the arrows to preview, Enter to save or Escape to cancel. Its help dialog shows the smallest value, largest value and step size.',
       'Example: Charge Duration moves in 0.25-hour steps. A value of 1.5 h means 1 hour and 30 minutes.',
-      'Set Buy price for grid imports and Sell price for grid exports in ct/kWh. Press Enter or leave the field to save. Clear either field to use the EPEX spot price with that direction�s formula.',
+      'Use Import price formula and Export price formula to set tariffs in ct/kWh. Clear a field to use that direction’s sensor price. Press Enter or leave the field to save.',
       'Choose a mode to decide when the controller runs. Auto chooses times by price and Manual follows your choices in the Plan card. Both use the permission switches for scheduled Charge and Discharge. Battery level limits apply in every active mode.',
     ] },
     { heading: 'Understand the numbers', items: [
@@ -178,7 +179,7 @@ const HELP_TEXT = {
     { heading: 'What it shows',
       items: [
         'Aggregated cost and energy statistics for the selected period.',
-        'Import cost uses Buy price and export revenue uses Sell price when set. A blank rate uses the EPEX spot price with that direction�s formula. Rate changes apply going forward.',
+        'Import cost uses the Import price formula and export revenue uses the Export price formula. A blank formula uses that direction’s sensor price. Rate changes apply going forward.',
       ] },
     { heading: 'Navigation',
       items: [
@@ -642,6 +643,7 @@ class VictronChargeControllerCard extends LitElement {
     this._forecastPoller.stop();
     this._gxPoller.stop();
     this.renderRoot?.querySelector?.('.message-dialog')?.close();
+    this.renderRoot?.querySelector?.('.plan-legend-dialog')?.close();
     clearTimeout(this._serviceErrorTimer);
     this._serviceErrorTimer = null;
     this._diagnostics?.stop();
@@ -662,7 +664,7 @@ class VictronChargeControllerCard extends LitElement {
       this._barHoldTimer = null;
     }
     window.removeEventListener('keydown', this._onPickerKeyDownBound);
-    window.removeEventListener('keydown', this._onHelpKeyDownBound);
+    this._closeHelp(false);
   }
 
   // ── Lovelace lifecycle ──────────────────────────────────
@@ -1889,7 +1891,10 @@ class VictronChargeControllerCard extends LitElement {
 
   _renderSetpoint({ details = false } = {}) {
     const state = this._state('sensor', 'target_setpoint');
-    const target = isNumericState(state?.state) ? Number(state.state) : null;
+    // HA can change the sensor unit. Calculation attributes always use watts.
+    const scale = WATTS_PER_UNIT[state?.attributes?.unit_of_measurement ?? 'W'];
+    const value = isNumericState(state?.state) ? Number(state.state) * scale : null;
+    const target = Number.isFinite(value) ? value : null;
     const direction = value => value > 0 ? 'charge' : value < 0 ? 'discharge' : 'idle';
     const watts = value => `${value < 0 ? '−' : ''}${Math.abs(value).toLocaleString(undefined, { maximumFractionDigits: 1 })} W`;
     const result = (uncapped = null) => html`
@@ -1900,11 +1905,14 @@ class VictronChargeControllerCard extends LitElement {
 
     const rawCalculation = state?.attributes?.calculation;
     const calculation = rawCalculation && { battery_feedback_w: 0, site_load_w: 0, meter_fallback_w: 0, ...rawCalculation };
+    const feedbackSource = this._state('switch', 'battery_power_control')?.attributes?.feedback_source;
+    const feedbackDetail = feedbackSource === 'grid_and_battery' ? 'Measured grid − battery'
+      : feedbackSource === 'battery_only' ? 'Applied grid baseline − battery' : 'Grid source unavailable';
     const terms = [
       ['setting_w', 'Setting', 'Mode power'],
       ['site_load_w', 'Site load', 'Estimated net of battery'],
       ['meter_fallback_w', 'Meter fallback', 'Adjustment while site load is uncertain'],
-      ['battery_feedback_w', 'Battery feedback', 'Applied grid − battery'],
+      ['battery_feedback_w', 'Battery feedback', feedbackDetail],
       ['pv_charge_w', 'PV charge', 'Battery share'],
       ['surplus_w', 'Surplus', '15-minute mean'],
       ['grid_consumer_w', 'Grid consumer', 'After solar surplus'],
@@ -2852,7 +2860,7 @@ class VictronChargeControllerCard extends LitElement {
     });
   }
 
-  _closeHelp() {
+  _closeHelp(restoreFocus = true) {
     if (!this._helpOpen) return;
     this._helpOpen = false;
     this._helpTopic = null;
@@ -2860,7 +2868,7 @@ class VictronChargeControllerCard extends LitElement {
     this._helpTrigger = null;
     window.removeEventListener('keydown', this._onHelpKeyDownBound);
     this.requestUpdate();
-    this.updateComplete.then(() => {
+    if (restoreFocus) this.updateComplete.then(() => {
       if (this._helpOpen) return;
       const helpBtn = trigger?.isConnected ? trigger : this.renderRoot?.querySelector?.('.help-btn');
       if (helpBtn) helpBtn.focus();

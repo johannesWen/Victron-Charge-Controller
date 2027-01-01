@@ -22,14 +22,18 @@ topics. Update the count only after checking that the new topic opens.
 Overview uses `_renderHelpLabel` for the Grid Setpoint title. Right-align the current
 target on the same line. The shared help dialog renders `_renderSetpoint`
 with `details: true` from the latest sensor state so changing terms, limits
-and missing data do not resize the card. Reserve space in the Overview header
-for longer action labels at narrow widths.
+and missing data do not resize the card. Convert only the sensor state to
+watts. The [calculation terms and feedback source](backend-interfaces.md#entity-reads-and-writes)
+come from separate entities. Reserve space in the Overview header for longer
+action labels at narrow widths.
 
 Overview and Diagnostics use native `details` for GX status, Recent history and Saved recordings. Leave them closed by default. `willUpdate` captures the open state of each named section before a failed poll removes its contents. Restore only the selection when fresh evidence arrives. The [message](../../frontend/test/controller-messages.browser.html) and [chart](../../frontend/test/recording-chart.browser.html) fixtures check recovery.
 
 The [controls fixture](../../frontend/test/dashboard-controls.browser.html) exercises the built card at narrow widths. It checks Overview height across action changes, live calculation updates and focus on close. A Settings slider unlocks for one pointer gesture. Release without movement, cancellation, focus loss and changes to the underlying value or limits must discard the edit. Keyboard changes are previews until Enter. A failed price formula save retains the draft and an inline error, even after the header alert expires.
 
-On the automatic Plan page, Price and PV forecast place one `_renderPlanLegendButton` in the Today row for both days. `_renderPlanLegendDialog` combines shared action markers with the current chart's threshold lines or PV estimates. Keep History's inline legend separate. The [controls fixture](../../frontend/test/dashboard-controls.browser.html) checks placement, card height and focus. The [PV tests](../../frontend/test/solar-card.test.mjs) check the forecast legend without prices.
+On the automatic Plan page, Price and PV forecast place one `_renderPlanLegendButton` in the Today row for both days. `_renderPlanLegendDialog` combines shared action markers with the current chart's threshold lines or PV estimates. Keep History's inline legend separate. The [Plan tests](../../frontend/test/solar-card.test.mjs) cover
+`the Today row keeps the legend available when only tomorrow has prices`
+and `PV view renders accessible forecasts on both days without prices or editable actions`.
 
 ## Controller messages
 
@@ -38,6 +42,16 @@ On the automatic Plan page, Price and PV forecast place one `_renderPlanLegendBu
 ## Rendering and lifetime
 
 The `hass` setter always keeps the latest object. Plan avoids redrawing large charts for unrelated entity updates by comparing matching entity identities and HA context. New dependencies outside this snapshot need explicit invalidation. Retain the minute refresh for current period boundaries and the independent pending-edit expiry so neither depends on another state push.
+
+Home Assistant can remove and reinsert the same card. Close the native
+Plan legend and controller messages on disconnect. A removed open legend
+can otherwise return as a nonmodal dialog and reject `showModal()`.
+Use `_closeHelp(false)` to clear the help topic, trigger and key listener
+without moving focus. The [controls fixture](../../frontend/test/dashboard-controls.browser.html)
+uses `reconnect` while Grid Setpoint help or either Plan legend is open.
+Check that the reopened dialog receives focus and that dismissing it
+returns focus to the current button. A disconnected Plan resets to Price. When prices are missing,
+reselect PV forecast to see the legend again.
 
 Pair work started by `connectedCallback`, `updated` and visibility changes with cleanup in `disconnectedCallback`. [WebSocketPoller](../../frontend/src/websocket-poller.mjs) invalidates earlier requests by generation on refresh or cancellation. Hidden cards must drop stale control evidence. Forecast polling belongs to the automatic Plan page, while GX status spans all views. See [backend interfaces](backend-interfaces.md) for what each request can prove.
 

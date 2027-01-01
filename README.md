@@ -32,15 +32,19 @@ You can also set a schedule or control your Victron ESS from a dashboard or auto
 
 ## Lovelace card views
 
-These screenshots predate v3. See the [dashboard guide](docs/dashboard-card.md) for GX connection status, command readbacks and safety stops.
+These v3 screenshots use synthetic Home Assistant data. The [dashboard guide](docs/dashboard-card.md) explains the five views and how to read GX settings and measurements.
 
-| Overview | History |
+| [Overview](docs/dashboard-card.md#overview) | [Grid Setpoint](docs/dashboard-card.md#grid-setpoint) and [controller messages](docs/dashboard-card.md#controller-messages) |
 | :---: | :---: |
-| <img src="docs/assets/screenshots/overview_card.png" width="400" alt="Force Charge mode and the grid setpoint breakdown"> | <img src="docs/assets/screenshots/costs_card.png" width="370" alt="Daily electricity costs, revenue and net balance"> |
+| <img src="docs/assets/screenshots/overview_card.png" width="400" alt="Force Charge with a 5,000 W RAM setting, 4,200 W measured grid import and 1,200 W measured battery charging"> | <img src="docs/assets/screenshots/grid_setpoint.png" width="300" alt="Grid Setpoint showing 5,000 W after limits and 6,000 W before limits, including measured grid minus battery feedback"><br><br><img src="docs/assets/screenshots/controller_messages.png" width="320" alt="A connected GX with a Dynamic ESS safety stop and pending cleanup of permanent AC power and the RAM grid setpoint"> |
 
-| Plan | Settings |
+| [Plan](docs/dashboard-card.md#plan) with Price and PV forecast | [Settings](docs/dashboard-card.md#settings) |
 | :---: | :---: |
-| <img src="docs/assets/screenshots/plan_card.png" width="376" alt="Electricity prices and scheduled charging and discharging for today and tomorrow"><br><br><img src="docs/assets/screenshots/forecast_card.png" width="376" alt="PV forecast overlaid on electricity prices for both days"> | <img src="docs/assets/screenshots/settings_card.png" width="390" alt="Battery limits, grid settings, price formulas and blocked hours"> |
+| <img src="docs/assets/screenshots/plan_card.png" width="400" alt="Hourly prices and charge and discharge thresholds for both days with Legend beside Today"><br><br><img src="docs/assets/screenshots/forecast_card.png" width="400" alt="Main and lower PV estimates over the price bars for today and tomorrow"> | <img src="docs/assets/screenshots/settings_card.png" width="376" alt="Power and SOC limits, price formulas, feed-in controls, blocked hours and an 18:00 recalculation"> |
+
+| [History](docs/dashboard-card.md#costs-and-energy) | [Diagnostics](docs/dashboard-card.md#diagnostics) |
+| :---: | :---: |
+| <img src="docs/assets/screenshots/costs_card.png" width="390" alt="Hourly cost and revenue with a daily net gain of 0.36 EUR"> | <img src="docs/assets/screenshots/diagnostics_card.png" width="400" alt="A one-hour High Detail recording ready to start, one saved recording and automatic recording off"> |
 
 ## Candidate prerequisites
 

@@ -624,6 +624,35 @@ test('Grid Setpoint title opens the live calculation in the help dialog without 
   assert.deepEqual(calls, []);
 });
 
+test('Overview and the open Grid Setpoint dialog read signed HA targets in watts without scaling calculation terms', () => {
+  const { card, states, prefix } = setupSetpointDetails();
+  const cap = (5000).toLocaleString();
+  const request = (6000).toLocaleString();
+  for (const [unit, positive, negative] of [
+    ['W', '5000', '-5000'], ['kW', '5', '-5'], ['mW', '5000000', '-5000000'],
+    ['MW', '0.005', '-0.005'], ['GW', '0.000005', '-0.000005'], ['TW', '5e-9', '-5e-9'],
+  ]) {
+    for (const [state, setting, limit, expected, before] of [
+      [positive, 6000, -1000, `${cap} W`, `${request} W`],
+      [negative, -6000, 1000, `−${cap} W`, `−${request} W`],
+      ['0', 0, 0, '0 W'],
+      ['unavailable', 0, 0, '—'],
+    ]) {
+      card.hass = { ...card.hass, states: {
+        ...states, [`sensor.${prefix}_target_setpoint`]: { state, attributes: {
+          unit_of_measurement: unit, calculation: {
+            setting_w: setting, pv_charge_w: 0, surplus_w: 0, grid_consumer_w: 0, limits_w: limit,
+          },
+        } },
+      } };
+      const rendered = card.render();
+      const targets = [...rendered.matchAll(/class="setpoint-result"[^>]*>\s*<strong>([^<]+)<\/strong>/g)].map(match => match[1]);
+      assert.deepEqual(targets, [expected, before ? `${expected} (${before})` : expected], `${state} ${unit}`);
+      assert.equal(rendered.includes('Calculation unavailable'), state === 'unavailable');
+    }
+  }
+});
+
 test('Overview displays a capped target and preserves zero and unavailable calculation states', () => {
   const { card, states, prefix } = setupSetpointDetails();
   const sensor = states[`sensor.${prefix}_target_setpoint`];
@@ -669,6 +698,21 @@ test('Overview help works and editor selection emits the existing config-changed
   assert.equal(editor.lastEvent.type, 'config-changed');
   assert.equal(editor.lastEvent.detail.config.view, 'overview');
   assert.equal(editor.lastEvent.detail.config.entity_prefix, 'garage');
+});
+
+test('Settings and History help refer to the current import and export formulas', () => {
+  for (const view of ['settings', 'history']) {
+    const { card, templates, browser } = setup();
+    card.setConfig({ ...card.config, view });
+    browser.addEventListener = () => {};
+    card.updateComplete = Promise.resolve();
+    card.render();
+    const help = templates.find(node => node.rendered.includes('aria-label="Show help"'));
+    binding(help, '@click')({ currentTarget: {} });
+    const text = card.render();
+    assert.doesNotMatch(text, /Buy price|Sell price|\uFFFD/);
+    assert.match(text, /Import price formula.*Export price formula.*sensor price/);
+  }
 });
 
 test('Settings retains mode, permissions and tuning without Overview status; other views keep their routing', () => {
@@ -832,6 +876,22 @@ for (const sign of [1, -1]) test(`Overview includes signed battery feedback and 
   assert.match(rendered, /<dt>Battery feedback<\/dt>/);
   assert.ok(rendered.includes(`${sign > 0 ? '+' : '−'}${(1000).toLocaleString()} W`));
   assert.ok(rendered.includes(`<strong>${sign > 0 ? '' : '−'}${(3500).toLocaleString()} W (${sign > 0 ? '' : '−'}${(4000).toLocaleString()} W)</strong>`));
+});
+
+test('Grid Setpoint identifies the grid input for each battery feedback source', () => {
+  const { card, states, prefix } = setupSetpointDetails();
+  states[`sensor.${prefix}_target_setpoint`] = { state: '5000', attributes: { calculation: {
+    setting_w: 3000, battery_feedback_w: 3000, pv_charge_w: 0, surplus_w: 0, grid_consumer_w: 0, limits_w: -1000,
+  } } };
+  for (const [source, detail] of [
+    ['grid_and_battery', 'Measured grid − battery'],
+    ['battery_only', 'Applied grid baseline − battery'],
+    [null, 'Grid source unavailable'],
+  ]) {
+    states[`switch.${prefix}_battery_power_control`] = { state: 'on', attributes: { feedback_source: source } };
+    const feedback = card.render().match(/<dt>Battery feedback<\/dt>\s*<dd>[^<]+<\/dd>\s*<dd class="calculation-detail">([^<]+)/);
+    assert.equal(feedback?.[1], detail, source);
+  }
 });
 
 test('Overview hides zero or absent battery feedback and preserves consumer terms', () => {

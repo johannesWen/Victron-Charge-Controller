@@ -46,7 +46,19 @@ window.controlResults = (async () => {
       if (domain === 'switch') throw new Error('Rejected');
     },
     async callWS({ type }) {
-      if (type.endsWith('/gx_control_status')) return { connected: false, mode: 'off', cleanup: ['ram'] };
+      if (type.endsWith('/gx_control_status')) return { connected: false, mode: 'off', cleanup: ['permanent', 'ram'] };
+      if (type.endsWith('/solar_forecast')) {
+        const dates = ['2035-01-01', '2035-01-02', '2035-01-03'];
+        return {
+          usable: true, time_zone: 'UTC',
+          days: dates.slice(0, 2).map((date, i) => ({
+            date, start: `${date}T00:00:00Z`, end: `${dates[i + 1]}T00:00:00Z`,
+          })),
+          intervals: dates.slice(0, 2).map(date => ({
+            start: `${date}T12:00:00Z`, end: `${date}T12:30:00Z`, pv_estimate: 2, pv_estimate10: 1,
+          })),
+        };
+      }
       throw new Error('Unavailable');
     },
   };
@@ -96,12 +108,14 @@ window.controlResults = (async () => {
     assert(calls.length === 2 && calls[1].data.value === 4200, 'a held drag commits once');
 
     visible('overview');
-    const setTarget = async (action, state, terms) => {
+    const setTarget = async (action, state, terms, unit = 'W', feedbackSource = null) => {
       const calculation = terms && { pv_charge_w: 0, surplus_w: 0, grid_consumer_w: 0, limits_w: 0, ...terms };
       card.hass = { ...card.hass, states: {
         ...card.hass.states,
         'sensor.garage_desired_action': { state: action },
-        'sensor.garage_target_setpoint': { state, attributes: { calculation } },
+        'sensor.garage_target_setpoint': { state, attributes: { calculation, unit_of_measurement: unit } },
+        'switch.garage_battery_power_control': { state: feedbackSource ? 'on' : 'off',
+          attributes: { ...battery.attributes, feedback_source: feedbackSource } },
       } };
       await card.updateComplete;
     };
@@ -126,12 +140,27 @@ window.controlResults = (async () => {
     await card.updateComplete;
     const details = find('.vcc-help-dialog[aria-label="Grid Setpoint"]');
     assert(details.textContent.includes('500 W (550 W)') && details.textContent.includes('Site load'), 'title opens the calculation');
-    await setTarget('discharge', '-400', { setting_w: -300, battery_feedback_w: -100 });
-    assert(details.textContent.includes('−400 W') && details.textContent.includes('Battery feedback')
-      && !details.textContent.includes('Site load'), 'open calculation follows the latest reading');
-    assert(height() === idleHeight, 'discharging and the dialog leave the card height unchanged');
-    await setTarget('idle', 'unavailable');
-    assert(details.textContent.includes('Calculation unavailable') && !find('.calculation-terms'), 'stale terms clear');
+    const terms = { setting_w: 3000, battery_feedback_w: 3000, limits_w: -1000 };
+    const cap = (5000).toLocaleString(), request = (6000).toLocaleString();
+    const dialogTarget = () => details.querySelector('.setpoint-result strong').textContent;
+    for (const [unit, state] of [['W', '5000'], ['kW', '5']]) {
+      await setTarget('charge', state, terms, unit, 'grid_and_battery');
+      assert(target.textContent === `${cap} W` && dialogTarget() === `${cap} W (${request} W)`
+        && details.textContent.includes('Measured grid − battery') && !details.textContent.includes('Site load'),
+        `paired feedback shows the capped target and original watts from a ${unit} sensor`);
+      await setTarget('discharge', unit === 'W' ? '-400' : '-0.4',
+        { setting_w: -300, battery_feedback_w: -100 }, unit, 'battery_only');
+      assert(target.textContent === '−400 W' && dialogTarget() === '−400 W'
+        && details.textContent.includes('Applied grid baseline − battery') && !details.textContent.includes('Measured grid'),
+        'open calculation follows export and the current feedback source');
+      assert(details.scrollWidth <= details.clientWidth, 'the feedback source fits the dialog');
+      assert(height() === idleHeight, 'discharging and the dialog leave the card height unchanged');
+      await setTarget('idle', '0', { setting_w: 0 }, unit);
+      assert(target.textContent === '0 W' && dialogTarget() === '0 W', 'zero is a reported value');
+      await setTarget('idle', 'unavailable', null, unit);
+      assert(target.textContent === '—' && dialogTarget() === '—' && details.textContent.includes('Calculation unavailable')
+        && !find('.calculation-terms'), 'missing target clears stale terms');
+    }
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     await card.updateComplete;
     assert(!find('.vcc-help-overlay') && card.shadowRoot.activeElement === titleButton, 'Escape restores focus to the title');
@@ -142,37 +171,111 @@ window.controlResults = (async () => {
     assertRightAlignedTarget();
     assert(height() === narrowHeight, 'a long negative target keeps the narrow card height stable');
     card.style.width = '';
+    const reconnect = async () => {
+      card.remove();
+      document.body.append(card);
+      await card.updateComplete;
+    };
+    titleButton.click();
+    await card.updateComplete;
+    assert(find('.vcc-help-overlay'), 'Grid Setpoint is open before moving the card');
+    await reconnect();
+    assert(!find('.vcc-help-overlay'), 'moving the card closes Grid Setpoint');
+    titleButton.click();
+    await card.updateComplete;
+    assert(find('[role="dialog"][aria-modal="true"][aria-label="Grid Setpoint"]')
+      && card.shadowRoot.activeElement === find('.vcc-help-overlay .vcc-help-close'),
+      'reopened Grid Setpoint focuses the modal close button');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await card.updateComplete;
+    assert(!find('.vcc-help-overlay') && card.shadowRoot.activeElement === titleButton,
+      'Escape after reconnect closes Grid Setpoint and returns focus');
+    titleButton.click();
+    await card.updateComplete;
+    find('.vcc-help-overlay').click();
+    await card.updateComplete;
+    assert(!find('.vcc-help-overlay') && card.shadowRoot.activeElement === titleButton,
+      'backdrop after reconnect closes Grid Setpoint and returns focus');
     assert(calls.length === 2, 'reading the calculation does not write');
 
     visible('plan');
-    card.hass = { ...card.hass, states: {
-      ...card.hass.states,
-      'sensor.garage_charge_plan': { state: 'ready', attributes: { plan: [
-        { date: '2035-01-01', hour: 12, price: 4, action: 'charge' },
-        { date: '2035-01-02', hour: 12, price: 8, action: 'idle' },
-      ] } },
-      'number.garage_charge_price_threshold': { state: '5' },
-    } };
-    await card.updateComplete;
+    const setPrices = async (today, tomorrow) => {
+      const plan = [
+        { date: '2035-01-01', hour: 12, price: today, action: today == null ? 'idle' : 'charge' },
+        { date: '2035-01-02', hour: 12, price: tomorrow, action: 'idle' },
+      ];
+      card.hass = { ...card.hass, states: {
+        ...card.hass.states,
+        'number.garage_charge_price_threshold': { state: '5' },
+        'sensor.garage_charge_plan': { state: 'ready', attributes: { plan } },
+      } };
+      await card.updateComplete;
+    };
+    await setPrices(4, 8);
     const controls = find('.plan-controls');
     assert(controls.scrollWidth <= controls.clientWidth, 'Plan switches fit a narrow card');
     assert(find('.plan-controls ha-switch[aria-label="Discharge Allowed"]').disabled, 'unavailable switch is disabled');
     const today = find('.plan-chart-label');
     const legendButton = today.querySelector('.plan-legend-btn');
-    const legend = find('.plan-legend-dialog');
     assert(today.textContent.includes('Today') && card.shadowRoot.querySelectorAll('.plan-legend-btn').length === 1,
       'one legend button serves both days');
     assert(Math.abs(today.getBoundingClientRect().right - legendButton.getBoundingClientRect().right) < 1
       && today.scrollWidth <= today.clientWidth, 'Legend fits at the right edge of Today');
     const planHeight = height();
     assert(!find('.plan-legend-item').getClientRects().length, 'the legend starts hidden');
-    legendButton.focus();
-    legendButton.click();
+    const openLegend = () => {
+      const button = find('.plan-legend-btn');
+      button.focus();
+      button.click();
+      const dialog = find('.plan-legend-dialog');
+      assert(dialog.matches(':modal') && card.shadowRoot.activeElement === dialog.querySelector('.vcc-help-close'),
+        'the legend is modal and focuses Close');
+      assert(dialog.scrollWidth <= dialog.clientWidth, 'the legend fits the viewport');
+      return dialog;
+    };
+    const legend = openLegend();
     assert(legend.open && legend.textContent.includes('Blocked Both') && legend.textContent.includes('Charge Threshold'),
       'the price legend shows actions and thresholds');
     assert(height() === planHeight, 'opening the legend keeps the chart in place');
     legend.querySelector('.vcc-help-close').click();
     assert(!legend.open && card.shadowRoot.activeElement === legendButton, 'closing returns focus to Legend');
+
+    openLegend();
+    await reconnect();
+    assert(!find('.plan-legend-dialog').open, 'moving the card closes the Plan legend');
+    const reopened = openLegend();
+    reopened.requestClose();
+    assert(!reopened.open && card.shadowRoot.activeElement === find('.plan-legend-btn'),
+      'a native close request returns focus to Legend after reconnect');
+    openLegend().click();
+    assert(!reopened.open && card.shadowRoot.activeElement === find('.plan-legend-btn'),
+      'the backdrop returns focus to Legend after reconnect');
+
+    await setPrices(null, 8);
+    assert(find('.plan-chart-label').textContent.includes('Today — prices unavailable')
+      && find('.plan-chart-label .plan-legend-btn') && find('.plan-chart'), 'tomorrow-only prices retain Legend in Today');
+    const tomorrowLegend = openLegend();
+    assert(tomorrowLegend.textContent.includes('Charge Threshold'), 'tomorrow still has a Price legend');
+    tomorrowLegend.close();
+    const pv = find('ha-switch[aria-label="PV forecast view"]');
+    assert(!pv.disabled, 'the forecast is available');
+    pv.checked = true;
+    pv.dispatchEvent(new Event('change'));
+    await setPrices(null, null);
+    assert(card.shadowRoot.querySelectorAll('.solar-chart').length === 2
+      && card.shadowRoot.querySelectorAll('.plan-legend-btn').length === 1,
+      'both PV days share one legend without prices');
+    const pvLegend = openLegend();
+    assert(pvLegend.textContent.includes('PV lower estimate (10%)') && !pvLegend.textContent.includes('Charge Threshold'),
+      'PV legend replaces the price thresholds');
+    await reconnect();
+    assert(!pvLegend.open && !find('.plan-legend-dialog[open]'), 'disconnect closes the PV legend');
+    await setPrices(4, 8);
+    const priceLegend = openLegend();
+    assert(priceLegend.textContent.includes('Charge Threshold') && !priceLegend.textContent.includes('PV estimate'),
+      'the reopened legend follows the reset Price view');
+    priceLegend.close();
+
     visible('diagnostics');
     card.style.width = '240px';
     await wait(0);
