@@ -26,8 +26,11 @@ In [the coordinator](../../custom_components/victron_charge_control/coordinator.
 
 [Replan Hours](../../custom_components/victron_charge_control/text.py) appears as **Recalculation Hours** in the [card](../../docs/dashboard-card.md#settings). `_install_replan_listener` uses HA local time, initially 18:00. An empty list removes the listener. At each configured hour `_run_replan` recalculates Auto. Manual clears regular Charge and Discharge, retains unexpired manual PV slots and reapplies the active fixed plan. `clear_schedule` also clears PV and blocked hours before reapplying a fixed plan.
 
+Keep `@callback` on [`_run_replan`](../../custom_components/victron_charge_control/coordinator.py). HA dispatches an unmarked synchronous listener to a worker thread. The listener must run on HA's event loop to queue the schedule save and refresh. Direct calls to the method bypass that dispatch.
+
 ## Verification
 
+- [`test_replan_timer_publishes_and_restores_plan`](../../tests/test_price_intervals.py) sets Replan Hours through HA, dispatches the scheduled job and checks the published Auto and Manual plans before and after restart.
 - [Price interval tests](../../tests/test_price_intervals.py) include `test_independent_forecasts_keep_native_budgets_and_resolve_overlaps`, `test_exact_fallback_occurrences_are_independently_editable`, `test_hour_compatibility_changes_both_fallback_occurrences` and `test_manual_reset_preserves_manual_pv_base_without_fixed_only_pv`.
 - [Fixed plan tests](../../tests/test_fixed_plans.py) cover `test_editing_active_plan_does_not_replan`, `test_deactivate_restores_base`, `test_deactivate_in_auto_mode_recalculates` (without prices) and `test_clear_schedule_reapplies_active_plan`. Compare `test_recalculation_keeps_new_base_under_fixed_overlay` and `test_daily_edits_override_fixed_plan_immediately_in_schedule_and_display` in the interval tests above.
 - [Coordinator tests](../../tests/test_coordinator.py) cover `test_replan_hours_default`, `test_set_replan_hours_empty_disables_listener` and `test_blocked_charging_hour_with_charge_override_returns_charge`.

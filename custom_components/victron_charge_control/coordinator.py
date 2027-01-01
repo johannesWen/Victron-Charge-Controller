@@ -1918,6 +1918,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             hour=tuple(self._replan_hours), minute=0, second=0,
         )
 
+    @callback
     def _run_replan(self, _now: datetime | None = None) -> None:
         """Refresh at a configured local hour and drop expired slots.
 
