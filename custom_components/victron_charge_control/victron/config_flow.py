@@ -8,7 +8,7 @@ to bind one installation, verify separate TLS pins and never downgrade.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import voluptuous as vol
 from homeassistant import data_entry_flow
@@ -23,6 +23,8 @@ from .discovery import discovered_host, valid_host
 from .metrics import ROLES, SERVICES, Reading, Reports
 from .trust import AuthenticationError, TrustError, pair, probe
 
+
+type ReviewStep = Literal["prices", "confirm", "save"]
 
 CONNECTION_FIELDS = {
     "host", "port", "security", "username", "password", "mqtt_pin", "https_pin",
@@ -252,7 +254,7 @@ class GXConfigFlow(ConfigFlow):
             ),
         )
 
-    async def _validate(self, binding=None, *, next_step="prices") -> ConfigFlowResult:
+    async def _validate(self, binding=None, *, next_step: ReviewStep = "prices") -> ConfigFlowResult:
         """Read the identity and release the validation session before review."""
         try:
             identity, reports = await inspect_gx(self._gx)
@@ -420,7 +422,7 @@ class GXConfigFlow(ConfigFlow):
         lines.append("Phase total unavailable" if total is None else f"Phase total {total:g} W")
         return "\n\n".join(lines)
 
-    async def _review(self, binding=None, *, changed=False, next_step="prices") -> ConfigFlowResult:
+    async def _review(self, binding=None, *, changed=False, next_step: ReviewStep = "prices") -> ConfigFlowResult:
         schema, selected = self._review_fields(binding)
         status = self._reports.status(selected)
         errors = {"base": "gx_changed"} if changed else {}

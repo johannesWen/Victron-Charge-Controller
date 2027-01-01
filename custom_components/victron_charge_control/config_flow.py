@@ -49,7 +49,7 @@ from .epex import normalize_price_intervals
 from .migration import async_bind_entry, requires_manual_activation
 from .tariffs import validated_formula
 from .victron import is_gx_entry
-from .victron.config_flow import DETAILS_PLACEHOLDERS, GXConfigFlow
+from .victron.config_flow import DETAILS_PLACEHOLDERS, GXConfigFlow, ReviewStep
 from .victron.runtime import control_target, prepare_replacement
 
 FORMULA_KEYS = tuple(TARIFF_FORMULAS.values())
@@ -273,13 +273,13 @@ class VictronChargeControlConfigFlow(_ControllerSettings, GXConfigFlow, domain=D
     VERSION = 1
     MINOR_VERSION = 3
 
-    async def _reviewed(self, binding: dict, *, next_step: str) -> ConfigFlowResult:
+    async def _reviewed(self, binding: dict, *, next_step: ReviewStep) -> ConfigFlowResult:
         if next_step == "prices":
             self._binding = binding
             return await self.async_step_prices()
         if retry := await self._check_inputs():
             return retry
-        if next_step == "confirm":
+        if next_step != "save":
             return self._show_confirmation()
         if self._reports.status(binding).guards != self._shown_guards or self._review_modes() != self._shown_modes:
             return self._show_confirmation(error="gx_checks_changed")
