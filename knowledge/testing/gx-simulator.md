@@ -62,6 +62,14 @@ refresh. Three −40 W readings and a separate −120 W meter still leave the
 bound sum unavailable. Restore `phase_count=3` with fresh power reports
 and verify the sum and receipt time.
 
+### Resume a held plan read
+
+A full simulator refresh can deliver SOC before the last ESS guard. In
+[HA SOC replay](../../tests/test_gx_soc_replay.py), `wait_for_restore_readings`
+waits for the expected SOC, no guard conflicts and all required readings
+before releasing the plan. Waiting for SOC alone can trip the watchdog when
+the other readings are still stale. The plan itself can still block dispatch.
+
 ## Verification
 
 Subscribe before HA setup using `record_gx` or `writes` from

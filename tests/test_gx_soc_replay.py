@@ -257,6 +257,13 @@ async def test_restore_cannot_start_recovery_from_soc_expired_before_the_minimum
             assert await hass.config_entries.async_unload(entry.entry_id)
 
 
+async def wait_for_restore_readings(hass, soc):
+    """The simulator can republish SOC before the last ESS guards are fresh."""
+    await wait_for_status(
+        hass, lambda s: s["measured"]["soc"] == soc and not s["conflicts"] and not s["required_unavailable"],
+    )
+
+
 @pytest.mark.parametrize("gap", ["reconnect", "expired"])
 async def test_restored_force_charge_must_confirm_after_a_gap(controller_hass, monkeypatch, gap):
     hass = controller_hass
@@ -292,7 +299,7 @@ async def test_restored_force_charge_must_confirm_after_a_gap(controller_hass, m
                     assert stale["connected"] and stale["capabilities"]["soc"] == "stale"
                 now += timedelta(seconds=31)
                 await gx.control(soc=94, restart=gap == "expired")
-                await wait_for_status(hass, lambda s: s["measured"]["soc"] == 94)
+                await wait_for_restore_readings(hass, 94)
                 assert writes == []
 
             await eventually(lambda: bool(writes))
@@ -360,9 +367,7 @@ async def test_restored_recovery_confirms_across_minimum_refresh(
                 now = start + timedelta(seconds=126)
                 stamp = None
                 await gx.control(soc=92, restart=True)
-                await wait_for_status(
-                    hass, lambda s: s["measured"]["soc"] == 92 and not s["conflicts"] and not s["required_unavailable"],
-                )
+                await wait_for_restore_readings(hass, 92)
                 assert writes == []
 
             await eventually(lambda: bool(writes))
