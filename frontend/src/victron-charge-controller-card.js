@@ -188,6 +188,8 @@ const HELP_TEXT = {
   ],
 };
 
+const FEED_IN_OFF_HELP = 'Turning Feed-in Control off stops price-based changes. A reduced limit of 0 W can remain on the GX. In Overview, open GX status and check the Observed value for Maximum feed-in.';
+
 // Settings help uses UI entity keys, with separate topics for the two Auto modes.
 // Numeric limits are read from the same live entity attributes as the sliders.
 const SETTINGS_HELP = {
@@ -342,8 +344,9 @@ const SETTINGS_HELP = {
   grid_feed_in_control: [
     'Changes the GX export limit based on the effective export price. Below Price Threshold it uses Reduced Max Feed-in. At the threshold or above, it uses Default Max Feed-in.',
     'Example: set Price Threshold to 0 ct/kWh, Default Max Feed-in to 5000 W and Reduced Max Feed-in to 0 W. A price of −1 uses the 0 W limit. A price of exactly 0 uses the 5000 W limit.',
-    'During reduced feed-in, this also limits the controller’s Discharge and PV Charge export targets, and export requested by active Battery Power Control. Turning this switch off stops price-based adjustments. Check the observed limit on the GX.',
-    'Price unavailable means the controller keeps the last confirmed export limit. If the safe limit is unknown, the controller withholds affected export requests.',
+    'During reduced feed-in, this also limits the controller’s Discharge and PV Charge export targets, and export requested by active Battery Power Control.',
+    'Price unavailable means the last confirmed restriction and any tighter GX limit still apply, even during cleanup after a restart. Without a verified GX limit the controller withholds export requests.',
+    FEED_IN_OFF_HELP,
   ],
   control_dc_coupled_feed_in: [
     'Controls the GX setting that allows DC-connected solar power to feed into the grid. It turns that switch on at normal prices and off during reduced feed-in.',
@@ -358,7 +361,7 @@ const SETTINGS_HELP = {
   default_max_grid_feed_in: [
     'Sets the normal export limit, in watts, sent to Victron while Feed-in Control is on and the price is at or above Price Threshold.',
     'Example: 5000 W allows up to 5 kW of export through this limit. It does not tell the system to export 5 kW if that power is not available.',
-    'This is also the limit restored when you turn Feed-in Control off after it applied the reduced limit.',
+    FEED_IN_OFF_HELP,
   ],
   reduced_max_grid_feed_in: [
     'Sets the export limit used when Feed-in Control is on and the price is below Price Threshold. A value of 0 W requests no export through this limit.',

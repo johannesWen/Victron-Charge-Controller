@@ -11,7 +11,7 @@ from homeassistant.util import dt as dt_util
 from custom_components.victron_charge_control.const import DOMAIN
 from dev.gx.tests.test_protocol import RAM, connection, eventually, traffic
 
-from .test_gx_actions import OPTIMIZED
+from .test_gx_actions import OPTIMIZED, status as gx_status
 from .test_gx_flow import controller_hass as controller_hass, gx as gx, gx_entry
 
 HOLD = "hub4/0/Overrides/MaxDischargePower"
@@ -277,3 +277,23 @@ async def test_export_price_outage_preserves_confirmed_restrictions(gx, controll
     await wait_for_write(writes, dc_pv, 1)
     await wait_for_write(writes, RAM, -3000)
     await eventually(lambda: hass.states.is_state(status, "default"))
+
+
+async def test_disabling_feed_in_control_leaves_reduced_gx_limit(gx, controller_hass, writes):
+    hass = controller_hass
+    feed = "settings/0/Settings/CGwacs/MaxFeedInPower"
+    indicator = "sensor.victron_charge_control_grid_feed_in_status"
+    await start(hass, gx)
+    hass.states.async_set("sensor.epex_spot", "-1", {"unit_of_measurement": "ct/kWh"})
+    await switch(hass, "grid_feed_in_control", True)
+    await select_mode(hass, "force_discharge")
+    await wait_for_write(writes, RAM, 0)
+    assert (feed, 0) in writes
+    assert hass.states.is_state(indicator, "reduced")
+    await switch(hass, "grid_feed_in_control", False)
+    hass.states.async_set("sensor.epex_spot", "5", {"unit_of_measurement": "ct/kWh"})
+    await eventually(lambda: hass.states.is_state(indicator, "default"))
+    await select_mode(hass, "force_charge")
+    await wait_for_write(writes, RAM, 3000)
+    assert [value for path, value in writes if path == feed] == [0]
+    assert (await gx_status(hass))["observed"]["feed_in"] == 0

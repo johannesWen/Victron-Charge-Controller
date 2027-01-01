@@ -30,7 +30,7 @@ Start with `_step_decide` and `_compute_setpoint` in [coordinator.py](../../cust
 
 `SetpointSettings.is_reduced` compares the [export price](pricing-and-tariffs.md) strictly below the threshold. On price loss trace `price_unavailable` into [GX control](../../custom_components/victron_charge_control/victron/control.py) to check retained restrictions. A false reduced flag alone cannot authorize export.
 
-Check `_dispatch` for deadband bypasses and the distinction between permanent Idle and temporary RAM. Off can display the configured Idle value while cleanup uses bounded limits.
+Check `_dispatch` for deadband bypasses and the distinction between permanent Idle and temporary RAM. Off can display the configured Idle value while [cleanup](../integration/gx-control.md#ownership-and-off) uses bounded limits. Disabling price control stops new price-based adjustments. A `default` policy state can coexist with an observed 0 W limit. See [the operator check](../../docs/reference/grid-setpoints.md#grid-and-feed-in-limits) and `test_disabling_feed_in_control_leaves_reduced_gx_limit` in [HA replay](../../tests/test_gx_replay.py).
 
 ## Verification
 

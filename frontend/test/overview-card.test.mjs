@@ -1189,6 +1189,11 @@ for (const relative of ['off', 'on']) test(`every Settings help dialog has an ex
       assert.match(rendered, /Price unavailable/);
       assert.match(rendered, /last confirmed/);
     }
+    if (key === 'grid_feed_in_control' || key === 'default_max_grid_feed_in') {
+      assert.match(rendered, /turning (?:this switch|Feed-in Control) off.*0 W.*GX/i);
+      assert.match(rendered, /Overview.*GX status.*Observed.*Maximum feed-in/);
+      assert.doesNotMatch(rendered, /limit restored when you turn Feed-in Control off/);
+    }
     if (key === 'control_mode' || key === 'schedule_actions') {
       assert.equal((rendered.match(/Example:/g) || []).length, key === 'control_mode' ? 5 : 2);
     }

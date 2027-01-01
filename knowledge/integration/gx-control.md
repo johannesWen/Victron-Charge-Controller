@@ -30,6 +30,10 @@ For example, `test_permanent_idle_then_bounded_active_ram_and_periodic_refresh` 
 
 `_cleanup` attempts owned hold release and ensures permanent Idle before resetting owed RAM to Idle. RAM cleanup requires confirmation. A restored hold already inactive or unlimited needs no additional release. Keep pending obligations visible until saved. Cleanup does not restore prior feed-in or DC PV settings.
 
+[The coordinator](../../custom_components/victron_charge_control/coordinator.py) passes export price availability to `Control.finish_restore` after loading the plan. That call can dispatch cleanup immediately. While Off, `Control.select` accepts revised price evidence. [Grid Feed-in Control](../../custom_components/victron_charge_control/switch.py) uses `async_refresh_operator_control` so enabling the guard takes effect before HA can defer its refresh. The `reenabled` case in `test_negative_idle_cleanup_during_price_outage` clears Dynamic ESS immediately after that switch edit. Shutdown supplies no new decision and retains the last one.
+
+During a price outage with feed-in control enabled, `_bounded_export` applies both the saved restriction and the current verified limit. In `test_restored_idle_uses_tighter_verified_limit` in the [stop rehearsal](../../tests/test_gx_stop_rehearsal.py), a saved 400 W limit and −500 W Idle yield −400 W against unlimited, −200 W against 200 W, and 0 W against a missing or invalid reading.
+
 [GXRuntime.stop](../../custom_components/victron_charge_control/victron/runtime.py) keeps MQTT available while `Control.shutdown` allows up to two seconds for outstanding cleanup verification and flushes saves. Unfinished work remains scoped to the original installation, settings and Hub4 instances. See [state and persistence](../architecture/state-and-persistence.md).
 
 ## Verification

@@ -2341,7 +2341,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             ):
                 self._store_load_failed = True
             else:
-                self._control.finish_restore()
+                self._control.finish_restore(
+                    price_unavailable=self.grid_feed_in_control_enabled and self._get_current_price_ct() is None,
+                )
         replan = bool(self.config_entry.data.get(CONF_REPLAN_TARIFFS))
         self._prepare_tariff_replan()
         self._controls_ready = True

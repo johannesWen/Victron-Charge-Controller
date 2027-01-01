@@ -213,8 +213,8 @@ class VictronCCSwitch(CoordinatorEntity[VictronChargeControlCoordinator], Switch
     async def _async_set_enabled(self, enabled: bool) -> None:
         key = self.entity_description.key
         self.coordinator.set_control_setting(self.entity_description.coordinator_attr, enabled, self._context)
-        if key in ("charge_allowed", "discharge_allowed"):
-            # Publish the permission even if the refresh has to wait on a device.
+        if key in ("charge_allowed", "discharge_allowed", "grid_feed_in_control_enabled"):
+            # Apply permissions and the export guard before HA can defer the refresh.
             self.async_write_ha_state()
             await self.coordinator.async_refresh_operator_control(
                 cancel_recovery=key == "charge_allowed" and not enabled,

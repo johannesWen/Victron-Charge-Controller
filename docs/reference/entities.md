@@ -63,7 +63,7 @@ actions:
 | Measured Grid Import Limit | Switch | Use the site meter to limit scheduled grid charging and Force Charge. Defaults off and restores after restart. See [Measured grid import limit](grid-setpoints.md#measured-grid-import-limit). |
 | Relative Auto Mode | Switch | Use signed price deltas with Charge and Discharge Duration budgets; defaults off and restores without replanning. See [Relative Auto Mode](../operating-guides/relative-auto-mode.md). |
 | Grid Consumer | Switch | Enable the load adjustment described in [Grid Consumer](../operating-guides/grid-consumer.md). |
-| Grid Feed-in Control | Switch | Enables price-based grid feed-in limiting. |
+| Grid Feed-in Control | Switch | Enables price-based limits. Turning it off can leave the reduced limit on the GX. [Check the observed setting](grid-setpoints.md#grid-and-feed-in-limits). |
 | Control DC Coupled Feed In | Switch | Also control the optional DC PV feed-in setting during price-based limiting. |
 | Min SOC | Number | Minimum battery charge level. |
 | Max SOC | Number | Maximum battery charge level. |
@@ -99,7 +99,7 @@ actions:
 | Charge Plan | Sensor | Plan for today and tomorrow; nullable `price_reference_min` and `price_reference_max` attributes hold current/future price extrema in ct/kWh before block/PV exclusions. |
 | Fixed Plans | Sensor | Number of saved plans. Attributes contain the plans and active plan number. |
 | Last Schedule Update | Sensor | Timestamp of the last schedule calculation. |
-| Grid Feed-in Status | Sensor | Current feed-in status, `default`, `reduced` or `Price unavailable`. |
+| Grid Feed-in Status | Sensor | Price policy state, `default`, `reduced` or `Price unavailable`. The GX can still report 0 W when this shows `default`. |
 | Grid Energy Cost | Sensor | Cumulative grid energy cost in EUR at the applicable buy or sell price. |
 | Grid Energy Revenue | Sensor | Cumulative grid energy revenue in EUR at the applicable buy or sell price. |
 | Grid Energy Import | Sensor | Total tracked grid import in kWh. |
