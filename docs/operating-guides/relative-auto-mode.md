@@ -21,10 +21,9 @@ Prices from Today and Tomorrow set the padded scale for each plot. In the two-pl
 Hold and drag a cutoff line to edit its delta; the delta is limited to the existing number entity's range and step before the displayed cutoff is calculated.
 Changing relative mode, its reference prices, the plot’s price scale, or the threshold being dragged cancels an active drag without saving it.
 
-Reference prices and chart lines can refresh without recalculating the saved schedule: the lines show the current selection cutoffs.
-Recalculate, existing Auto-setting changes and configured Recalculation Hours update the schedule; this adds no new recalculation cadence.
-Changing Relative Auto Mode recalculates only while the control mode is Auto.
-The switch (`switch.<entity_prefix>_relative_auto_mode`), saved duration values and existing schedules survive restart; restoring the switch does not replan.
+Reference prices and cutoff lines can refresh without recalculating the saved schedule.
+In Auto, use **Recalculate** with available prices, change a threshold, duration or Relative Auto Mode, or wait for the next [Replan Hour](fixed-plans.md#replan-hours).
+The switch (`switch.<entity_prefix>_relative_auto_mode`), durations and schedules survive restart. Restoring the switch alone leaves the saved plan in place.
 Cards connected to older installations without this switch show absolute settings and a disabled toggle.
 
 See [EPEX price formulas](epex-price-formulas.md) to set the import and export tariffs Auto uses.

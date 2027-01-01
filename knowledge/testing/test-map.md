@@ -20,6 +20,7 @@ Use the [safety checklist](../safety/change-checklist.md) for fault cases.
 | Restored export restrictions | [Stop rehearsals](../../tests/test_gx_stop_rehearsal.py) cover `test_negative_idle_cleanup_during_price_outage` and `test_restored_idle_uses_tighter_verified_limit` | Check every permanent and RAM write, including before the first active mode. Exercise ownership and price recovery in `test_restored_cleanup_waits_for_ownership_and_rechecks_price`. |
 | RAM, hold and watchdog | [Idle and refresh](../../tests/test_ram_setpoint.py), [disable discharge](../../tests/test_disable_discharge.py), [GX control](../../tests/test_gx_control.py) | [Stop rehearsal](../../tests/test_gx_stop_rehearsal.py) for guarded restart and separate resume |
 | Schedule and replan | [Intervals](../../tests/test_price_intervals.py), [fixed overlays](../../tests/test_fixed_plans.py), `TestReplanHours` | `test_exact_fallback_occurrences_are_independently_editable`, `TestSetupRaceWithTextEntityRestore` |
+| Plan and Mode help | [Rendered help tests](../../frontend/test/overview-card.test.mjs) open Mode, Charge Allowed, Recalculation Hours, Plan and the active template | Verify [fixed plan edits and reapplication](../domain/scheduling.md#verification) and [SOC Recovery boundaries](../domain/soc-recovery.md#verification) against the examples |
 | Prices and accounting | [Formula validation](../../tests/test_price_formula.py), [directional tariffs](../../tests/test_tariffs.py), `TestCostTracking` | [Meter replacement](../../tests/test_gx_history.py) and missing rates across reload |
 
 ## Home Assistant and the card
@@ -44,7 +45,7 @@ Use the [safety checklist](../safety/change-checklist.md) for fault cases.
 | Capture and restart | [Recording](../../tests/test_recording.py), [ring](../../tests/test_recent_history.py), [incidents](../../tests/test_incidents.py) | [Retention and gaps](../../tests/test_recording_storage.py), [opt-in entities](../../tests/test_recording_entities.py) |
 | Inspection and sharing | [Charts](../../tests/test_recording_chart.py), [analysis](../../tests/test_recording_analysis.py) | [Export](../../tests/test_recording_export.py) authorization, privacy and clipped context |
 | Development fixtures | [Bootstrap](../../tests/test_dev_bootstrap.py), [prices](../../tests/test_dev_prices.py), [forecast](../../tests/test_dev_forecast.py) | [Provider install](../../tests/test_dev_solcast_install.py) preserves existing data |
-| Release | [Package](../../tests/test_release_package.py), [workflow](../../tests/test_release_workflow.py) | [CI and release checks](../development/ci-and-release.md) |
+| Release | [Package](../../tests/test_release_package.py), [workflow](../../tests/test_release_workflow.py) | [Candidate and stable notes](../development/ci-and-release.md#preview-the-upgrade-notes) and [backup, interruption and rollback](../../dev/gx/rehearsal.md#backup-interruption-and-rollback) |
 
 ## Verification
 

@@ -71,8 +71,10 @@ cleanly on v2 and verify Off, paused automations, plans and totals. An
 immediate backup after selecting Off can still restore the prior mode.
 Save a full pre-upgrade HA backup including history, keep an off-host copy
 and retain its key separately. To roll back, restore that backup with matching
-v2 dependencies and any external database. Check GX settings, credentials
-and overrides independently before enabling a single writer.
+v2 dependencies and any external database. Isolate GX write access through
+the restored startup. On a real installation, v2 in Off can
+still write Idle and feed-in settings. Check GX settings, credentials and
+overrides independently before enabling a single writer.
 
 The [archive rehearsal](rehearse_upgrade.py) at `0866745` passed in 59.12 s.
 It used a fresh Python process per boot, HA's local backup agent, SecureTar

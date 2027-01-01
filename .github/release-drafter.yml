@@ -28,7 +28,21 @@ version-resolver:
       - 'version-patch'
       - 'dependencies'
   default: patch
+# Keep this v2 upgrade notice through the v3.0.0 release. The candidate
+# workflow copies the full draft body, so both versions use the same text.
 template: |
+  ## Before installing v3
+
+  [Check compatibility](https://github.com/johannesWen/Victron-Charge-Controller/blob/main/docs/getting-started/installation.md). You need Home Assistant 2026.12.0+, one local GX with Venus OS 3.50+, MQTT, compatible ESS controls (SOC, permanent and RAM grid setpoints, maximum feed-in) and an EPEX Spot import sensor with price intervals. Use **one ESS writer**.
+
+  **Moving from v2?** Follow the [upgrade and rollback guide](https://github.com/johannesWen/Victron-Charge-Controller/blob/main/docs/getting-started/migration.md) before replacing any files.
+
+  1. Pause mode automations and stop competing ESS writers. Select **Off**, restart Home Assistant on v2 and verify **Off**, paused automations, plans and totals.
+  2. Make a **full pre-upgrade backup** including Recorder history. Back up external data too. Keep the matching encryption key and v2 dependencies.
+  3. Install in place. Keep the existing entry and open **Settings → System → Repairs**. Return there after an interruption. Check old overrides on the original GX. While Off, verify entity IDs, plans, counters and history before deliberately selecting an active mode.
+
+  **To roll back**, pause automations, select Off, check pending cleanup and isolate GX writes. Restore the matching v2 backup, external data and dependencies. An older ZIP alone cannot undo migration. Verify GX settings, credentials and outstanding overrides independently before reconnecting a single writer. Even in Off, v2 can write Idle and feed-in settings. See the [v2.5.0 guide](https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/docs/index.md).
+
   ## Changes
 
   $CHANGES

@@ -19,6 +19,8 @@ For a Settings control start with `_renderToggle` or `_renderSlider`. Check
 exercise examples with Relative mode both on and off and count reachable
 topics. Update the count only after checking that the new topic opens.
 
+Check the same tests through the visible Mode, Charge Allowed, Recalculation Hours and Plan help buttons. Keep [SOC Recovery](../domain/soc-recovery.md) in both scheduled modes and distinguish [fixed template edits](../domain/scheduling.md#preserve-the-base) from dated edits. The active template hint and Plan help both explain when applied hours change.
+
 Overview uses `_renderHelpLabel` for the Grid Setpoint title. Right-align the current
 target on the same line. The shared help dialog renders `_renderSetpoint`
 with `details: true` from the latest sensor state so changing terms, limits

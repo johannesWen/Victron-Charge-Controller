@@ -491,9 +491,8 @@ class TestFixedPlanActivation:
         assert coordinator.active_fixed_plan is None
 
     def test_deactivate_without_snapshot_keeps_existing_slots(self, coordinator):
-        # Post-restart state: no applied-slot tracking yet (it is
-        # in-memory only), so previously merged hours cannot be
-        # identified and stay until the next replan/recalc cleans them.
+        # Older plans can lack both the base snapshot and applied-slot
+        # tracking. In that case no merged intervals can be identified.
         coordinator._fixed_plans = {1: {"charge_hours": [4], "discharge_hours": [], "pv_charge_hours": []}}
         coordinator._active_fixed_plan = 1
         coordinator._charge_hours = [utc_slot(TODAY, 4)]

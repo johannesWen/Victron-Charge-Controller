@@ -700,16 +700,61 @@ test('Overview help works and editor selection emits the existing config-changed
   assert.equal(editor.lastEvent.detail.config.entity_prefix, 'garage');
 });
 
+function openCardHelp(view, label) {
+  const { card, templates, browser } = setup();
+  card.setConfig({ ...card.config, view });
+  browser.addEventListener = () => {};
+  card.updateComplete = Promise.resolve();
+  card.render();
+  const selector = label ? `aria-label=Help for ${label}` : 'aria-label="Show help"';
+  const button = templates.find(node => node.rendered.includes(selector));
+  assert.ok(button, selector);
+  binding(button, '@click')({ currentTarget: {} });
+  return card.render();
+}
+
+test('Mode, Charge Allowed and Plan help explain when SOC Recovery overrides a slot', () => {
+  for (const [view, label] of [['overview', 'Mode'], ['settings', 'Charge Allowed'], ['plan']]) {
+    const help = openCardHelp(view, label);
+    assert.match(help, /SOC Recovery.*Auto.*Manual.*Charge Allowed.*outside a Charge slot.*Discharge/i);
+    assert.match(help, /GX minimum.*20%.*18%.*21%.*Max SOC/);
+    assert.doesNotMatch(help, /grid charging requires a scheduled Charge period|Outside those times, it uses Idle/);
+  }
+});
+
+test('Replan Hours help identifies the local default, Manual reset and how to disable it', () => {
+  for (const [view, label] of [['settings'], ['settings', 'Recalculation Hours'], ['overview', 'Mode']]) {
+    const help = openCardHelp(view, label);
+    assert.match(help, /Replan Hours.*Recalculation Hours.*18:00.*Home Assistant/);
+    assert.match(help, /Manual.*clear.*Charge and Discharge.*unexpired manual PV Charge.*active fixed plan/);
+    assert.match(help, /remove all hours.*timed/i);
+  }
+});
+
+test('Plan help and the active template distinguish applied hours from per-date edits', () => {
+  const { card, templates, states, prefix } = setup();
+  states[`sensor.${prefix}_fixed_plans`] = {
+    state: '1', attributes: { active: 1, plans: { 1: { charge_hours: [4] } } },
+  };
+  card.setConfig({ ...card.config, view: 'plan' });
+  card.render();
+  binding(templates.find(node => node.rendered.includes('title=Fixed plan 1')), '@click')();
+  const editor = card.render();
+  assert.match(editor, /Deactivate plan/);
+  const help = openCardHelp('plan');
+  for (const text of [editor, help]) {
+    assert.match(text, /applied hours.*until.*reappl/i);
+  }
+  assert.match(help, /one date.*immediate/i);
+  assert.match(help, /Auto.*Recalculate.*available prices/);
+  assert.match(help, /Manual.*deactivate.*reactivate/i);
+  assert.match(help, /deactivat.*Auto.*recalculat/i);
+  assert.match(help, /blocks.*Auto.*explicit.*fixed plan.*Force/i);
+});
+
 test('Settings and History help refer to the current import and export formulas', () => {
   for (const view of ['settings', 'history']) {
-    const { card, templates, browser } = setup();
-    card.setConfig({ ...card.config, view });
-    browser.addEventListener = () => {};
-    card.updateComplete = Promise.resolve();
-    card.render();
-    const help = templates.find(node => node.rendered.includes('aria-label="Show help"'));
-    binding(help, '@click')({ currentTarget: {} });
-    const text = card.render();
+    const text = openCardHelp(view);
     assert.doesNotMatch(text, /Buy price|Sell price|\uFFFD/);
     assert.match(text, /Import price formula.*Export price formula.*sensor price/);
   }
@@ -1916,7 +1961,9 @@ test('A rejected release refreshes the stop, hides private errors and prevents d
 
 test('Resuming previous Auto preserves the edited plan and consumes the offer', async t => {
   const { calls, render, action, update } = await recoveryCard(t, { resume_mode: 'auto' });
-  assert.match(render(), /keeps your saved plan.*Auto recalculates/i);
+  for (const text of [render(), openCardHelp('overview', 'Mode')]) {
+    assert.match(text, /keeps your saved plan.*pending tariff change.*Auto recalculates.*available prices/i);
+  }
   const resume = binding(action('Resume previous Auto'), '@click');
   update({ resume_mode: null, mode: 'auto' });
   await resume();
@@ -2025,13 +2072,7 @@ test('A stalled refresh after release cannot lock out mode selection after a fre
 });
 
 test('Mode help explains Off, separate stop release and one-time Auto resume', () => {
-  const { card, templates, browser } = setup();
-  browser.addEventListener = () => {};
-  card.updateComplete = Promise.resolve();
-  card.render();
-  const help = templates.find(node => node.rendered.includes('aria-label=Help for Mode'));
-  binding(help, '@click')({ currentTarget: {} });
-  const output = card.render();
+  const output = openCardHelp('overview', 'Mode');
   assert.match(output, /stops refreshing/i);
   assert.match(output, /Clear stop to Off/);
   assert.match(output, /Resume previous Auto/);

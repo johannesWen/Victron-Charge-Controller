@@ -630,7 +630,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._discharge_solar_only: bool = True
 
         # --- Schedule state ---
-        # Charge/discharge are date-aware: list of (date_iso, hour) tuples
+        # Individual slots hold UTC start and end instants.
         self._charge_hours: list[ScheduleSlot] = []
         self._discharge_hours: list[ScheduleSlot] = []
         self._pv_charge_hours: list[ScheduleSlot] = []
@@ -642,13 +642,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._replan_unsub: Any = None
 
         # --- Fixed plans ---
-        # Numbered, user-defined recurring hour-of-day patterns that are
-        # merged on top of the auto-planned hours for today + tomorrow
-        # while activated. ``_fixed_plan_applied_slots`` tracks every
-        # UTC interval the active plan wrote (in-memory only) and
-        # ``_fixed_plan_base_snapshot`` keeps the schedule state from
-        # just before the last merge, so deactivating or switching plans
-        # restores the pre-merge plan instead of leaving holes behind.
+        # Persist the template, applied intervals and underlying schedule
+        # together so switching plans after a restart preserves dated edits.
         self._fixed_plans: dict[int, dict[str, Any]] = {}
         self._active_fixed_plan: int | None = None
         self._fixed_plan_applied_slots: list[ScheduleSlot] = []
@@ -1734,19 +1729,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     # ------------------------------------------------------------------
     # Fixed plans
     #
-    # Fixed plans are numbered, recurring hour-of-day patterns
-    # (charge / discharge / pv_charge) the user defines once and can
-    # activate at any time. While a plan is active its hours are merged
-    # into the regular charge/discharge/pv_charge slot lists for
-    # today + tomorrow after every planning step: fixed hours extend the
-    # auto plan and win over it in the same hour (one action per hour).
-    #
-    # Retraction bookkeeping (in-memory only):
-    #   _fixed_plan_applied_slots — every UTC interval the last merge
-    #     wrote, used as a fallback to strip the merge again.
-    #   _fixed_plan_base_snapshot — the three slot lists from just
-    #     before the last merge, restored wholesale when the influence
-    #     of the active plan is undone (deactivate / switch / edit).
+    # Activation overlays recurring local hours on today and tomorrow.
+    # A template edit waits for reapplication. A dated slot edit changes
+    # the current schedule and its underlying snapshot immediately.
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -1765,9 +1750,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         can only hold one action, so setting a new action clears it from
         the other buckets.
 
-        Editing a plan never re-plans on its own: the schedule lists keep
-        the previously merged hours until the next replan hour or
-        Recalculate click re-applies the plan.
+        Editing a template leaves the previously applied hours in place.
         """
         if not (1 <= plan <= MAX_FIXED_PLANS):
             _LOGGER.warning("Fixed plan number out of range: %s", plan)
@@ -1862,10 +1845,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def _retract_fixed_plan(self) -> None:
         """Undo the current fixed plan's influence on the schedule lists.
 
-        Restores the pre-merge snapshot when available (it also brings
-        back auto hours the merge had overwritten in its slots); falls
-        back to stripping the tracked applied slots when no snapshot
-        exists (e.g. right after a restart before the first merge).
+        Restore the underlying schedule, including later dated edits.
+        Without a snapshot, remove only the tracked applied intervals.
         """
         if self._fixed_plan_base_snapshot is not None:
             (
@@ -1885,11 +1866,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def _apply_fixed_plan(self, *, reset_base: bool = False) -> None:
         """Merge the active fixed plan into the schedule lists (today + tomorrow).
 
-        Called after every planning step and whenever the active plan is
-        edited. ``reset_base`` discards the previous merge instead of
-        restoring its base snapshot — used where the surrounding step
-        has already replaced the plan wholesale (manual-mode replan,
-        clear_schedule).
+        Activation uses the underlying schedule. A successful Auto
+        calculation, a Manual reset and clear_schedule pass ``reset_base``
+        because they already supplied a new schedule.
         """
         plan = self._fixed_plans.get(self._active_fixed_plan)
         if plan is None:
@@ -1940,11 +1919,11 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         )
 
     def _run_replan(self, _now: datetime | None = None) -> None:
-        """Run the daily replan: clean expired slots + recalc/reset.
+        """Refresh at a configured local hour and drop expired slots.
 
-        Mirrors the original 00:05 behavior — in auto mode the schedule is
-        recomputed from EPEX prices, in manual mode the user-picked hours are
-        cleared so the next day starts fresh.
+        Auto recalculates from available prices. Manual clears regular
+        Charge and Discharge, keeps unexpired manual PV Charge and
+        reapplies the active fixed plan.
         """
         if self.control_mode == MODE_MANUAL and self._active_fixed_plan is not None:
             # Reset the underlying plan, retaining only its nonexpired manual PV slots.
@@ -1953,9 +1932,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if self.control_mode == MODE_AUTO:
             self.calculate_auto_schedule()
         elif self.control_mode == MODE_MANUAL:
-            # In manual mode the user-picked per-day hours are cleared so
-            # the next day starts fresh; an active fixed plan is re-applied
-            # on top of the cleared base so it keeps recurring daily.
             self._charge_hours = []
             self._discharge_hours = []
             if self._active_fixed_plan is not None:

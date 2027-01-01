@@ -1,5 +1,7 @@
 # Dashboard card
 
+This guide covers the **v3.0.0 candidate**. For stable v2, see the [v2.5.0 card](https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/docs/dashboard-card.md). [Check compatibility before installing v3](getting-started/installation.md) or [upgrade the existing entry through Repairs](getting-started/migration.md).
+
 The integration loads the dashboard card automatically.
 No manual Lovelace resource entry is needed.
 In the dashboard editor, select Add Card and search for Victron Charge Controller.
@@ -66,7 +68,7 @@ Expand **GX status** at the bottom of Overview to compare each command with its 
 
 A command may be pending, sent, confirmed, blocked or failed. A mismatch means a different numeric value was observed. A timeout means no qualifying match arrived in time. Expand **Unavailable capabilities** for missing inputs. See [migration](getting-started/migration.md#check-what-was-restored) for **Resume previous Auto**.
 
-Charge Allowed and Discharge Allowed apply to scheduled Charge and Discharge in Auto and Manual. You can change them during either Force mode, and the latest settings apply when you return to Auto or Manual.
+Charge Allowed and Discharge Allowed apply to scheduled Charge and Discharge in Auto and Manual. With Charge Allowed on, [SOC Recovery](operating-guides/choose-a-control-mode.md#soc-recovery) can request grid charging even during Discharge. Check the recovery target and any pause message. Changing the switches during a Force mode affects Auto and Manual when you return.
 
 ### Grid Setpoint
 
@@ -148,7 +150,7 @@ Missing prices remain read-only gaps, and past periods cannot be edited. Switch 
 Recurring fixed plans, blocked hours, and recalculation-hour chips remain whole local hours; both occurrences of a repeated hour use those rules.
 If Solcast data becomes unusable, the card returns to Price.
 
-Select a saved plan tab or **+** beside **Auto** to manage [fixed plans](operating-guides/fixed-plans.md).
+Select a saved plan tab or **+** beside **Auto** to manage [fixed plans](operating-guides/fixed-plans.md). Editing an active template leaves the applied hours unchanged until reapplication. To change one date immediately, use the picker on the **Auto** tab, even in Manual mode. Reapplying a template can override the edit.
 
 ## Costs and energy
 
@@ -180,7 +182,9 @@ Hold a slider for one second, drag it and release to save. Each drag needs a new
 
 If Home Assistant rejects a price formula, the field keeps your draft and displays an error. Correct the formula and press Enter or leave the field to retry. Press Escape in the field to discard the draft.
 
-You can select several **Blocked Hours** or **Replan Hours** in succession. The card sends changes to each list in order. Check the selected hours after a failed save.
+Under **Replan Hours**, use **Recalculation Hours** to set [daily refreshes](operating-guides/fixed-plans.md#replan-hours) in Home Assistant local time. The default is 18:00. Deselect every hour to disable timed updates. In Manual, a refresh clears regular Charge and Discharge, keeps unexpired manual PV Charge and reapplies the active template.
+
+[Blocked Hours](operating-guides/choose-a-control-mode.md#blocked-hours) affect Auto’s price choices. Explicit slots, fixed plans and Force modes can still use those hours. The card sends changes to each hour list in order. Check the selected hours after a failed save.
 
 ## Diagnostics
 

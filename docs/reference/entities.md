@@ -56,11 +56,11 @@ actions:
 | Entity | Platform | Description |
 | --- | --- | --- |
 | Control Mode | Select | `off`, `auto`, `manual`, `force_charge`, or `force_discharge`. |
-| Charge Allowed | Switch | Allow scheduled grid charging in Auto and Manual. Force Charge and PV Charge work independently of this switch. |
+| Charge Allowed | Switch | Allows scheduled grid charging and [SOC Recovery](../operating-guides/choose-a-control-mode.md#soc-recovery) in Auto and Manual. Force Charge and PV Charge work independently of this switch. |
 | Discharge Allowed | Switch | Allow scheduled discharge in Auto and Manual, including solar-only export during a Discharge slot. Force Discharge works independently of this switch. |
 | Disable Discharge | Switch | Prevent battery discharge during Charge slots and Force Charge. See [Disable Discharge](../operating-guides/disable-discharge.md). |
 | Battery Power Control | Switch | Target measured battery watts during Charge and full Discharge; defaults off and restores after restart. See [Battery Power Control](../operating-guides/battery-power-control.md). |
-| Measured Grid Import Limit | Switch | Use the site meter to limit scheduled grid charging and Force Charge. Defaults off and restores after restart. See [Measured grid import limit](grid-setpoints.md#measured-grid-import-limit). |
+| Measured Grid Import Limit | Switch | Use the site meter to limit scheduled grid charging, SOC Recovery and Force Charge. Defaults off and restores after restart. See [Measured grid import limit](grid-setpoints.md#measured-grid-import-limit). |
 | Relative Auto Mode | Switch | Use signed price deltas with Charge and Discharge Duration budgets; defaults off and restores without replanning. See [Relative Auto Mode](../operating-guides/relative-auto-mode.md). |
 | Grid Consumer | Switch | Enable the load adjustment described in [Grid Consumer](../operating-guides/grid-consumer.md). |
 | Grid Feed-in Control | Switch | Enables price-based limits. Turning it off can leave the reduced limit on the GX. [Check the observed setting](grid-setpoints.md#grid-and-feed-in-limits). |
@@ -82,12 +82,13 @@ actions:
 | Grid Feed-in Price Threshold | Number | Reduce feed-in when the price falls below this value. |
 | Default Max Grid Feed-in | Number | Normal feed-in limit. |
 | Reduced Max Grid Feed-in | Number | Export limit when prices are low. Also limits PV Charge and Discharge targets. |
-| Blocked Charging Hours | Text | Comma-separated hours excluded from charging. |
-| Blocked Discharging Hours | Text | Comma-separated hours excluded from discharging. |
+| Blocked Charging Hours | Text | Comma-separated local hours excluded from Auto’s price-based Charge selection. |
+| Blocked Discharging Hours | Text | Comma-separated local hours excluded from Auto’s price-based Discharge selection. |
+| Replan Hours | Text | **Recalculation Hours** in Settings. Comma-separated Home Assistant local hours, initially `18` for 18:00. An empty list disables timed refreshes. |
 | Import price formula (Buy Price) | Text | Tariff for buying electricity in ct/kWh, such as `25` or `price + 5`. |
 | Export price formula (Sell Price) | Text | Tariff for selling electricity in ct/kWh, such as `8` or `price - 2`. |
-| Active Fixed Plan | Select | Active plan number, or `off`. |
-| Recalculate Schedule | Button | Rebuilds the schedule from current price data. |
+| Active Fixed Plan | Select | Applies a numbered template to today and tomorrow. Select `off` to remove it. Auto can then recalculate from available prices. |
+| Recalculate Schedule | Button | Rebuilds regular Charge and Discharge in Auto with available prices, then reapplies any active fixed plan. |
 | Desired Action | Sensor | Current computed action: charge, pv_charge, discharge, or idle. |
 | Target Setpoint | Sensor | Current computed grid setpoint in watts. |
 | Current Price | Sensor | Primary EPEX sensor reading with effective `import_price_eur_per_kwh` and `export_price_eur_per_kwh` attributes. |
@@ -107,6 +108,12 @@ actions:
 | Solar Surplus Mean (15 min) | Sensor | Average spare solar power over 15 minutes, in watts. Requires a solar surplus sensor. |
 | Solar Surplus Mode | Sensor | Battery protection stage: `normal`, `solar_only`, or `blocked`. Desired Action shows whether the controller requests discharge. |
 
-The Charge Plan's detailed `plan`, `charge_hours`, `discharge_hours`, and `pv_charge_hours` attributes and the schedule sensors' `slots` attributes remain available live to cards and automations. Future recorder history omits these arrays to stay within Home Assistant's attribute size limit; existing history is not deleted. Saved schedules still restore after restart.
+### Compare the schedule and Desired Action
+
+With SOC Recovery enabled and Charge Allowed on, Auto and Manual can request grid charging outside a Charge slot, even during Discharge. With a configured GX minimum of 20% and default offsets, recovery starts at 18% or below and targets 21%, capped at Max SOC. Check `soc_recovery_target` and `soc_recovery_pause_reason` on **Desired Action**.
+
+The **Fixed Plans** sensor shows the saved templates. Editing an active template leaves applied hours in **Charge Plan** until reapplication. A dated edit takes effect immediately. At [Replan Hours](../operating-guides/fixed-plans.md#replan-hours), Manual clears regular Charge and Discharge, keeps unexpired manual PV Charge and reapplies the active plan. [Recurring blocks](../operating-guides/choose-a-control-mode.md#blocked-hours) still allow explicit slots, fixed plans and Force modes.
+
+The Charge Plan's detailed `plan`, `charge_hours`, `discharge_hours`, and `pv_charge_hours` attributes and the schedule sensors' `slots` attributes remain available live to cards and automations. Future recorder history omits these arrays to stay within Home Assistant's attribute size limit. Existing history is preserved and saved schedules still restore after restart.
 
 See also [Actions](actions.md), [Defaults](defaults.md), and [Grid setpoints](grid-setpoints.md).

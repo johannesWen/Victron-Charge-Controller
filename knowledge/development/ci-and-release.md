@@ -57,6 +57,48 @@ The upload job uses `gh release upload` with `--clobber` on the triggering
 tag. Before a release, verify that the matching release exists and that
 replacing any existing asset is intended.
 
+## Preview the upgrade notes
+
+The [shared template](../../.github/release-drafter.yml) puts the v2 upgrade
+steps before the changelog. Keep them there through publication of v3.0.0.
+The [workflow](../../.github/workflows/release-drafter.yml) regenerates the
+full draft and copies its body to the candidate. A manual addition to
+either draft can disappear on the next update.
+
+1. Preview both tags without publishing. For an offline check use the
+   [Release Drafter API](https://github.com/release-drafter/release-drafter/tree/v8.0.0/packages/release-drafter#programmatic-api)
+   matching the pinned action. Version 8.0.0 requires Node 24.16.0 or later.
+   Load the local configuration, supply a read-only
+   adapter with the last v2 release, latest candidate and representative changes
+   including a `version-major` label. Use `dryRun: true` and `publish: false`.
+2. Check the full tag against the manifest and the candidate against the
+   next RC number. Repeat with existing drafts and another change. In a local
+   rehearsal, replace `gh` with a recording stub for the workflow's version
+   and copy steps. Compare the candidate body to the full body byte for byte.
+3. Check both rendered drafts for the [compatibility and single-writer rules](../../docs/getting-started/installation.md),
+   v2 restart and verified Off before backup, Recorder and external data,
+   [in-place Repairs and deliberate activation](../../docs/getting-started/migration.md),
+   and [rollback isolation](../integration/configuration-and-migration.md#keep-rollback-safe).
+   Open the v3 links against the reviewed checkout and the v2 guide at
+   `v2.5.0`. After the automatic draft update, check the actual draft bodies
+   again before publication.
+
+## Switch the guides at the stable release
+
+During testing keep v2 stable and v3 marked as a candidate. At the v3.0.0
+stable release, use the following wording and retain the tagged v2 links.
+
+| Location | Wording for publication |
+| --- | --- |
+| [README](../../README.md) and [site home](../../docs/index.md) | “v3.0.0 is stable and connects directly to one local GX over MQTT. Upgrading from v2? Back up first and keep the existing entry.” Change “Candidate prerequisites” to “v3 prerequisites”. |
+| [Site title and navigation](../../zensical.toml) | “Victron Charge Controller · v3.0.0” and “v2.5.0 guide”. |
+| [Installation](../../docs/getting-started/installation.md) | “Install v3.0.0 from GitHub Releases.” Replace the RC selector with the published tag. Keep the compatibility table and simulator limits. |
+| [Migration](../../docs/getting-started/migration.md) and [dashboard](../../docs/dashboard-card.md) | “This guide covers v3.0.0. Still running v2? See the v2.5.0 guide.” Keep the backup, rollback and card links. |
+
+Run `zensical build --clean --strict` and check links, headings and images.
+After v3.0.0 is published, retire the transition notice from the template
+before drafting a different release. Keep the upgrade and rollback guide.
+
 ## Verification
 
 Run the following from the root with an empty disposable directory in

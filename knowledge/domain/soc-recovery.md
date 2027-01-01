@@ -8,6 +8,8 @@ Start in [coordinator.py](../../custom_components/victron_charge_control/coordin
 
 Between these boundaries, `None` from `_recovery_intent` means retain the prior intent. Two systems at the same SOC can legitimately differ after restart. [ActionDemand](../../custom_components/victron_charge_control/decision.py) gives recovery priority without editing slots. On completion the slot active **now** becomes relevant again.
 
+The [operator example](../../docs/operating-guides/choose-a-control-mode.md#soc-recovery) uses a configured minimum of 20% and the [default offsets](../../custom_components/victron_charge_control/const.py). Without a prior request, 18.1% stays outside recovery. At 18% it starts even with no Charge slot or an active Discharge slot. With Max SOC above 21%, recovery continues through 20% and completes at 21%.
+
 | Interruption | What to check |
 | --- | --- |
 | Missing GX minimum | With no unfinished recovery, ordinary control remains available. During recovery, suppress PV Charge and Discharge while still allowing an independent regular Charge slot. |
@@ -31,6 +33,7 @@ In `test_reconnect_can_complete_recovery_at_an_intermediate_minimum`, a temporar
 
 Use [test_soc_recovery.py](../../tests/test_soc_recovery.py) to exercise transitions across updates.
 
+- `test_recovery_with_no_saved_offset_charges_one_point_above_the_live_minimum` and `test_recovery_preempts_and_resumes_the_current_slot` exercise the example. `test_buffer_uses_available_room_below_live_max_soc` checks the cap.
 - `test_decimal_gx_minimum_starts_at_the_exact_default_offset` checks equality. `test_offset_boundary_and_live_gx_target_change` moves the target.
 - `test_unavailable_gx_blocks_export_until_live_target_is_reached` and `test_meter_pauses_recovery_without_losing_live_target_or_charge_permission` distinguish pauses.
 - `test_store_read_merges_interleaved_measurements_and_operator_edits` and `test_operator_cancellation_survives_immediate_reenable_and_restart` cover races.

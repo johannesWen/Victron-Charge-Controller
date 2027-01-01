@@ -39,7 +39,7 @@ Select an import sensor in ct/kWh or EUR/kWh with forecast intervals. Export use
 
 - For external grid power use net W or kW across all controlled phases, positive for import and negative for export. For energy choose distinct cumulative kWh counters. Leave either counter blank to use that direction from the selected GX meter, if available.
 - Optionally select [Grid Consumer](../operating-guides/grid-consumer.md) load in W or kW, [solar surplus](../operating-guides/battery-and-solar-control.md) in W and cached [Solcast forecasts](../operating-guides/solcast-forecasts.md).
-- With recovery enabled, Auto and Manual can charge when Charge Allowed is on. Recovery starts 1–4 percentage points below the configured GX minimum (default 2) and targets 0–4 points above it (default 1), subject to Max SOC. Disabling recovery hides both offsets and keeps their saved values.
+- With [SOC Recovery](../operating-guides/choose-a-control-mode.md#soc-recovery) enabled and Charge Allowed on, Auto and Manual can charge outside a Charge slot, even during Discharge. Recovery starts 1–4 percentage points below the configured GX minimum (default 2) and targets 0–4 points above it (default 1), subject to Max SOC. Disabling recovery hides both offsets and keeps their saved values.
 - Check [power ranges](../reference/defaults.md). Lowering a range can clamp saved values.
 
 ## 5. Confirm the controller settings

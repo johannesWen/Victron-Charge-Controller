@@ -33,6 +33,12 @@ Read this before adding a wizard field, changing the entry schema or modifying u
 
 A [GX safety stop](gx-control.md) follows the separate [release action](services-and-entities.md). A migration offer cannot clear a stop.
 
+## Keep rollback safe
+
+Follow the [operator procedure](../../docs/getting-started/migration.md). An immediate v2 backup can restore an earlier active mode. The [archive rehearsal](../../dev/gx/rehearsal.md#backup-interruption-and-rollback) restarts v2 first and checks Off, edited and fixed slots, counters and Recorder before backup. Restoring that backup also removes later HA changes. A ZIP alone leaves migrated storage in place.
+
+The rehearsal uses no-op v2 number entities. In the [v2.5.0 coordinator](https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/custom_components/victron_charge_control/coordinator.py), `_step_apply_setpoint` can correct Idle and `_async_control_update` can apply feed-in settings even in Off. See `test_off_correction_precedes_feed_in_and_survives_its_failure` in [v2 RAM tests](https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/tests/test_ram_setpoint.py). Isolate writes during restore and startup. Check the actual GX settings, credentials and any overrides separately before reconnecting one writer.
+
 ## Verification
 
 Exercise [entry versions and zero rates](../../tests/test_init.py), [binding and trust changes](../../tests/test_gx_flow.py), [tariff migration and persistence](../../tests/test_tariffs.py) and [replacement cleanup](../../tests/test_gx_actions.py). Follow [test_migration_shows_choices_and_keeps_fixed_targets](../../tests/test_gx_migration.py) from Repairs through the final save. For interruption cases see [test_failed_mapping_readback_stays_off_through_websocket_and_shutdown, test_null_hold_cannot_authorize_old_release and test_resume_auto_preserves_intervals_until_replan](../../tests/test_gx_migration.py).
