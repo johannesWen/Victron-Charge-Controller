@@ -17,6 +17,8 @@ from victron_mqtt import Hub
 
 from custom_components.victron_charge_control.const import DOMAIN, STORAGE_KEY_PREFIX
 from custom_components.victron_charge_control.victron.client import GXClient
+from custom_components.victron_charge_control.victron.control import Control
+from dev.gx.emulator import Emulator
 from dev.gx.lab import simulator
 from dev.gx.tests.test_protocol import RAM, SOC, connection, drop, eventually, traffic, writer_id
 
@@ -32,15 +34,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def delayed_full_publish(monkeypatch, gx, first):
+def delayed_full_publish(monkeypatch, gx, first, *, path=SOC, age=16, current=monotonic):
     """Age one observer receipt while the Hub is still connecting."""
     aging, received = Event(), Event()
 
     def clock():
         if aging.is_set():
             received.set()
-            return monotonic() - 16
-        return monotonic()
+            return current() - age
+        return current()
 
     monkeypatch.setattr(
         "custom_components.victron_charge_control.victron.runtime.GXClient", partial(GXClient, clock=clock),
@@ -51,7 +53,7 @@ def delayed_full_publish(monkeypatch, gx, first):
         # The observer is already subscribed before the Hub asks for the full publish.
         async with connection(gx, "early-soc") as source:
             aging.set()
-            source.publish(f"N/aabbccddeeff/{SOC}", json.dumps({"value": first}))
+            source.publish(f"N/aabbccddeeff/{path}", json.dumps({"value": first}))
             await eventually(received.is_set)
             aging.clear()
         await connect(hub)
@@ -302,3 +304,121 @@ async def test_restored_force_charge_must_confirm_after_a_gap(controller_hass, m
             await eventually(lambda: (RAM, 3000) in writes)
             assert hass.states.is_state(ACTION, "charge")
             assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+def control_soc_order(monkeypatch):
+    """Keep automatic reads from inserting another SOC just before a minimum refresh."""
+    receive = Emulator.receive
+
+    def receive_without_soc_read(device, message):
+        if message.topic != f"R/aabbccddeeff/{SOC}":
+            receive(device, message)
+
+    monkeypatch.setattr(Emulator, "receive", receive_without_soc_read)
+
+
+@pytest.mark.parametrize(("age", "soc_first", "watts"), [
+    (120, False, 3000), (121, False, 0), (121, True, 0),
+])
+async def test_restored_recovery_confirms_across_minimum_refresh(
+    controller_hass, monkeypatch, age, soc_first, watts,
+):
+    hass = controller_hass
+    control_soc_order(monkeypatch)
+    start = now = dt_util.now()
+    monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
+    async with simulator(reports={**OPTIMIZED, SOC: 95}, sync_reports=[(MINIMUM, 97)]) as gx:
+        entry = await start_recovery(hass, gx)
+        await wait_for_status(hass, lambda s: s["observed"]["ram"] == 0)
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        origin = stamp = monotonic() - age
+        monkeypatch.setattr(
+            "custom_components.victron_charge_control.victron.runtime.GXClient",
+            partial(GXClient, clock=lambda: stamp or monotonic()),
+        )
+        async with (
+            record_gx(gx, ["W/#"], lambda op, path, value: (path, value)) as writes,
+            connection(gx, "minimum-refresh") as source,
+        ):
+            async with restoring_plan(hass, entry, monkeypatch):
+                # The GX minimum remains valid at release. Keep SOC fresh from then on.
+                for seconds, soc in ((96, 92), (108, 93), (116, 94)):
+                    now = start + timedelta(seconds=seconds)
+                    stamp = origin + seconds
+                    await gx.control(soc=soc)
+                    await wait_for_status(hass, lambda s: s["measured"]["soc"] == soc)
+                now = start + timedelta(seconds=age)
+                stamp = origin + age
+                state = await status(hass)
+                assert state["measured"]["soc"] == 94
+                assert state["capabilities"]["minimum_soc"] == ("valid" if age == 120 else "stale")
+                if soc_first:
+                    await gx.control(soc=93)
+                    await wait_for_status(hass, lambda s: s["measured"]["soc"] == 93)
+                source.publish(f"N/aabbccddeeff/{MINIMUM}", '{"value":96}')
+                await wait_for_status(hass, lambda s: s["observed"]["minimum_soc"] == 96)
+                now = start + timedelta(seconds=126)
+                stamp = None
+                await gx.control(soc=92, restart=True)
+                await wait_for_status(
+                    hass, lambda s: s["measured"]["soc"] == 92 and not s["conflicts"] and not s["required_unavailable"],
+                )
+                assert writes == []
+
+            await eventually(lambda: bool(writes))
+            assert writes == [(RAM, watts)]
+            assert hass.states.is_state(ACTION, "charge" if watts else "idle")
+            assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize("charge_slot", [False, True])
+async def test_live_recovery_requires_continuous_minimum_or_regular_charge(controller_hass, monkeypatch, charge_slot):
+    hass = controller_hass
+    control_soc_order(monkeypatch)
+    now = dt_util.now().replace(minute=10)
+    monkeypatch.setattr(dt_util, "now", lambda time_zone=None: now)
+    jump = 0
+
+    def clock():
+        return monotonic() + jump
+
+    async with (
+        simulator(reports={**OPTIMIZED, SOC: 95}) as gx,
+        record_gx(gx, ["W/#"], lambda op, path, value: (path, value)) as writes,
+        connection(gx, "minimum-refresh") as source,
+    ):
+        # Age only the minimum. The ten-second jump leaves the watchdog inputs fresh.
+        delayed = delayed_full_publish(monkeypatch, gx, 97, path=MINIMUM, age=112, current=clock)
+        monkeypatch.setattr(Hub, "connect", delayed)
+        monkeypatch.setattr(
+            "custom_components.victron_charge_control.victron.runtime.Control", partial(Control, clock=clock),
+        )
+        entry = await start_recovery(hass, gx)
+        await wait_for_status(hass, lambda s: s["commands"].get("ram", {}).get("state") == "confirmed")
+        if charge_slot:
+            await hass.services.async_call(
+                DOMAIN, "set_hour_action", {"hour": now.hour, "action": "charge"}, blocking=True,
+            )
+        await gx.control(soc=92)
+        await wait_for_status(hass, lambda s: s["measured"]["soc"] == 92)
+        assert hass.states.get(ACTION).attributes["soc_recovery_target"] == 95
+
+        now += timedelta(seconds=24)
+        jump = 10
+        state = await status(hass)
+        assert state["measured"]["soc"] == 92 and state["capabilities"]["minimum_soc"] == "stale"
+        source.publish(f"N/aabbccddeeff/{MINIMUM}", '{"value":96}')
+        await wait_for_status(hass, lambda s: s["observed"]["minimum_soc"] == 96)
+        refreshed = now
+        for seconds, soc in ((6, 93), (29, 94), (30, 92)):
+            now = refreshed + timedelta(seconds=seconds)
+            await gx.control(soc=soc)
+            state = await wait_for_status(hass, lambda s: s["measured"]["soc"] == soc)
+            assert state["mode"] == "manual" and not state["latched"]
+            charging = charge_slot or seconds == 30
+            assert hass.states.is_state(ACTION, "charge" if charging else "idle")
+            if charging:
+                await eventually(lambda: (RAM, 3000) in writes)
+            else:
+                assert all(value == 0 for path, value in writes if path == RAM)
+        assert await hass.config_entries.async_unload(entry.entry_id)

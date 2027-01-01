@@ -22,6 +22,8 @@ With [SOC Recovery enabled](../getting-started/setup.md#2-review-gx-capabilities
 
 Suppose the configured GX minimum is **20%** and the offsets have their default values. Recovery starts at **18% or below** (two percentage points below the minimum). It continues through 20% and targets **21%** (one point above), capped by **Max SOC**. Once recovery completes, the controller checks the slot active at that time. SOC protection and grid limits still apply.
 
+After a Max SOC stop, an existing recovery request normally needs 30 seconds of continuous eligibility to restart. If the GX minimum goes more than 120 seconds without a valid update, recovery waits for a fresh reading and starts that interval again. A regular Charge slot can still qualify independently.
+
 Use the **configured GX minimum** for this comparison. The controller’s Min SOC governs discharge, and the BatteryLife active limit is a separate reading. If charging pauses, check the target and messages in [Overview](../dashboard-card.md#overview).
 
 ## Blocked hours

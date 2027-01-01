@@ -137,7 +137,7 @@ from .decision import (
 )
 from .victron import is_direct_operator
 from .victron.control import Targets
-from .victron.metrics import MISSING, REQUIRED_MAX_AGE, ROLES, Reading, Reports
+from .victron.metrics import MISSING, OPTIONAL_MAX_AGE, REQUIRED_MAX_AGE, ROLES, Reading, Reports
 
 from .planning import calculate_auto_schedule as planning_calculate_auto_schedule
 from .forecast import SolcastForecastCoordinator
@@ -518,6 +518,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._soc_recovery_dirty = False
         self._soc_observations = _SocObservations()
         self._restore_soc_at: float | None = None
+        self._minimum_soc_at: float | None = None
 
         self._set_price_sources(entry.data)
         self._planned_tariffs: dict[str, list[str]] | None = None
@@ -3001,6 +3002,19 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if reading.value is not None:
             self._update_soc_hysteresis(reading.value)
 
+    def _observe_minimum_report(self, reading: Reading, soc: float | None) -> None:
+        """Observe expiry even when the next minimum arrives before the next SOC."""
+        stamp = reading.received_at
+        if stamp is None or not self._recovery_enabled:
+            return
+        if self._minimum_soc_at is not None:
+            if stamp < self._minimum_soc_at:
+                return  # The synchronized history already covered this report.
+            if stamp - self._minimum_soc_at > OPTIONAL_MAX_AGE:
+                # A regular Charge slot can still qualify without a GX minimum.
+                self._observe_soc(soc, None)
+        self._minimum_soc_at = stamp
+
     def gx_replay_soc(self, reports: Iterable[tuple[str, Reading]]) -> None:
         """Observe validated history without using old evidence to authorize a write."""
         if self._shutdown_requested:
@@ -3008,6 +3022,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         # A charging request must stay eligible throughout restart confirmation.
         self._observe_soc(None, None)
         self._restore_soc_at = None
+        self._minimum_soc_at = None
         settings = self._binding.get("settings")
         # A cutoff still counts after synchronization. A recovery decision needs
         # both readings to have been fresh together when the second one arrived.
@@ -3015,16 +3030,21 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         for path, reading in reports:
             stamp = reading.received_at
             history.readings[path] = reading
+            soc = history.read("soc").value
             if path == ROLES["soc"].path:
                 self._restore_soc_report(reading)
+            else:
+                self._observe_minimum_report(reading, soc)
             minimum = history.read("minimum_soc", settings).value if self._recovery_enabled else None
-            self._observe_soc(history.read("soc").value, minimum)
+            self._observe_soc(soc, minimum)
 
     def gx_report(self, path: str, reading: Reading) -> None:
         """Apply each ordered transition before the guard can refresh an older decision."""
         if self._shutdown_requested:
             return
         if path in (ROLES["soc"].path, ROLES["minimum_soc"].path.format(self._binding.get("settings"))):
+            if path != ROLES["soc"].path:
+                self._observe_minimum_report(reading, self._get_battery_soc())
             # Off and unreadable plans suppress dispatch, never SOC protection.
             if not self._controls_ready or self._store_load_failed:
                 if path == ROLES["soc"].path:

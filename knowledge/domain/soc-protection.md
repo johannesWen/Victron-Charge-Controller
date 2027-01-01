@@ -41,6 +41,7 @@ For Max SOC 95% and hysteresis 2, a 95% report followed by 94% or 93% keeps Forc
 
 - [HA replay](../../tests/test_gx_soc_replay.py) checks `test_max_soc_crossing_while_off` through live reports, startup, reload and writer reconnect. Check the first RAM request as well as Desired Action. The zero-hysteresis cases stop at 95% and release at 94%.
 - `test_restored_force_charge_must_confirm_after_a_gap` in the same suite checks a held plan read. Losing a session or going more than 15 seconds without a valid SOC interrupts the confirmation interval. The existing Force Charge request still needs 30 seconds of eligibility by default.
+- [HA replay](../../tests/test_gx_soc_replay.py) also checks `test_live_recovery_requires_continuous_minimum_or_regular_charge`. A stale GX minimum can interrupt [recovery confirmation](soc-recovery.md#restore-without-skipping-a-cutoff) even when SOC stays fresh.
 - [Discharge stages](../../tests/test_discharge_stages.py) cover `test_conservative_startup`, `test_zero_hysteresis_cutoff_wins` and `test_solar_only_reduction_bypasses_deadband_and_retries`.
 - [Coordinator tests](../../tests/test_coordinator.py) include `test_invalid_soc_preserves_hysteresis` and `test_invalid_soc_at_refresh_preempts_charge`.
 - [Recovery tests](../../tests/test_soc_recovery.py) exercise `test_max_soc_restart_requires_uninterrupted_demand_across_control_ticks` and `test_off_retains_lower_soc_crossing_until_above_hysteresis`.
