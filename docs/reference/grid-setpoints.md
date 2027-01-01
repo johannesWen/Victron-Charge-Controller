@@ -29,11 +29,15 @@ Do not rely on a fixed return time to the permanent target after a connection lo
 
 Min Grid Setpoint and Max Grid Setpoint bound the normal active target. Their defaults allow up to 5,000 W in either direction. Express feed-in limits as export magnitudes in W. A negative grid setpoint requests export.
 
-When Grid Feed-in Control is enabled, the controller uses Reduced Max Grid Feed-in if the effective current export price falls below Grid Feed-in Price Threshold. This also limits the requested export during PV Charge and Discharge. A price at or above the threshold selects Default Max Grid Feed-in.
+In an active mode with Grid Feed-in Control enabled, the controller uses Reduced Max Grid Feed-in if the effective current export price falls below Grid Feed-in Price Threshold. This also limits the requested export during PV Charge and Discharge. A price at or above the threshold selects Default Max Grid Feed-in.
 
 With **Control DC Coupled Feed In** enabled and the GX capability available, the controller also requests DC solar feed-in off in reduced mode and on in normal mode during active control.
 
-If the effective export price becomes unavailable, **Grid Feed-in Status** reports **Price unavailable**. The controller leaves the numeric feed-in limit and DC PV setting unchanged and continues applying the last confirmed export restriction. If a safe limit is unknown, it withholds affected export. The GX feed-in setting uses `0` for no export and `−1` for unlimited. Check the observed values independently of [measured power](../dashboard-card.md#overview).
+**If the export price becomes unavailable** while Grid Feed-in Control is on, **Grid Feed-in Status** shows **Price unavailable**. The controller leaves the numeric feed-in limit and DC PV setting alone. It applies the last confirmed export restriction and any tighter current GX limit. Without a verified GX limit it withholds export requests.
+
+This protection also applies to pending cleanup after Home Assistant restarts. For example, with Idle Setpoint at −500 W and a last confirmed limit of 0 W, the controller verifies permanent Idle at 0 W before resetting RAM to 0 W, even if the GX now reports a limit of 5,000 W. Your Idle Setpoint stays at −500 W. A safety stop stays latched after cleanup.
+
+**Turning Grid Feed-in Control off** stops price-based adjustments. A reduced limit of 0 W can remain on the GX even when **Grid Feed-in Status** shows **default**. In [Overview](../dashboard-card.md#overview), expand **GX status** and read the **Observed** column for **Maximum feed-in**. A value of 0 W means zero export through this setting. The GX value `−1` appears as **Unlimited**. Check measured grid power separately.
 
 See [Defaults](defaults.md) for settings ranges and default values. If Home Assistant loses contact with Victron, see [Controller switched to Off or stopped updating](../troubleshooting.md#controller-switched-to-off-or-stopped-updating).
 

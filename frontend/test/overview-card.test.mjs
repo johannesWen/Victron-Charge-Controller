@@ -624,6 +624,35 @@ test('Grid Setpoint title opens the live calculation in the help dialog without 
   assert.deepEqual(calls, []);
 });
 
+test('Overview and the open Grid Setpoint dialog read signed HA targets in watts without scaling calculation terms', () => {
+  const { card, states, prefix } = setupSetpointDetails();
+  const cap = (5000).toLocaleString();
+  const request = (6000).toLocaleString();
+  for (const [unit, positive, negative] of [
+    ['W', '5000', '-5000'], ['kW', '5', '-5'], ['mW', '5000000', '-5000000'],
+    ['MW', '0.005', '-0.005'], ['GW', '0.000005', '-0.000005'], ['TW', '5e-9', '-5e-9'],
+  ]) {
+    for (const [state, setting, limit, expected, before] of [
+      [positive, 6000, -1000, `${cap} W`, `${request} W`],
+      [negative, -6000, 1000, `−${cap} W`, `−${request} W`],
+      ['0', 0, 0, '0 W'],
+      ['unavailable', 0, 0, '—'],
+    ]) {
+      card.hass = { ...card.hass, states: {
+        ...states, [`sensor.${prefix}_target_setpoint`]: { state, attributes: {
+          unit_of_measurement: unit, calculation: {
+            setting_w: setting, pv_charge_w: 0, surplus_w: 0, grid_consumer_w: 0, limits_w: limit,
+          },
+        } },
+      } };
+      const rendered = card.render();
+      const targets = [...rendered.matchAll(/class="setpoint-result"[^>]*>\s*<strong>([^<]+)<\/strong>/g)].map(match => match[1]);
+      assert.deepEqual(targets, [expected, before ? `${expected} (${before})` : expected], `${state} ${unit}`);
+      assert.equal(rendered.includes('Calculation unavailable'), state === 'unavailable');
+    }
+  }
+});
+
 test('Overview displays a capped target and preserves zero and unavailable calculation states', () => {
   const { card, states, prefix } = setupSetpointDetails();
   const sensor = states[`sensor.${prefix}_target_setpoint`];
@@ -669,6 +698,66 @@ test('Overview help works and editor selection emits the existing config-changed
   assert.equal(editor.lastEvent.type, 'config-changed');
   assert.equal(editor.lastEvent.detail.config.view, 'overview');
   assert.equal(editor.lastEvent.detail.config.entity_prefix, 'garage');
+});
+
+function openCardHelp(view, label) {
+  const { card, templates, browser } = setup();
+  card.setConfig({ ...card.config, view });
+  browser.addEventListener = () => {};
+  card.updateComplete = Promise.resolve();
+  card.render();
+  const selector = label ? `aria-label=Help for ${label}` : 'aria-label="Show help"';
+  const button = templates.find(node => node.rendered.includes(selector));
+  assert.ok(button, selector);
+  binding(button, '@click')({ currentTarget: {} });
+  return card.render();
+}
+
+test('Mode, Charge Allowed and Plan help explain when SOC Recovery overrides a slot', () => {
+  for (const [view, label] of [['overview', 'Mode'], ['settings', 'Charge Allowed'], ['plan']]) {
+    const help = openCardHelp(view, label);
+    assert.match(help, /SOC Recovery.*Auto.*Manual.*Charge Allowed.*outside a Charge slot.*Discharge/i);
+    assert.match(help, /GX minimum.*20%.*18%.*21%.*Max SOC/);
+    assert.doesNotMatch(help, /grid charging requires a scheduled Charge period|Outside those times, it uses Idle/);
+  }
+});
+
+test('Replan Hours help identifies the local default, Manual reset and how to disable it', () => {
+  for (const [view, label] of [['settings'], ['settings', 'Recalculation Hours'], ['overview', 'Mode']]) {
+    const help = openCardHelp(view, label);
+    assert.match(help, /Replan Hours.*Recalculation Hours.*18:00.*Home Assistant/);
+    assert.match(help, /Manual.*clear.*Charge and Discharge.*unexpired manual PV Charge.*active fixed plan/);
+    assert.match(help, /remove all hours.*timed/i);
+  }
+});
+
+test('Plan help and the active template distinguish applied hours from per-date edits', () => {
+  const { card, templates, states, prefix } = setup();
+  states[`sensor.${prefix}_fixed_plans`] = {
+    state: '1', attributes: { active: 1, plans: { 1: { charge_hours: [4] } } },
+  };
+  card.setConfig({ ...card.config, view: 'plan' });
+  card.render();
+  binding(templates.find(node => node.rendered.includes('title=Fixed plan 1')), '@click')();
+  const editor = card.render();
+  assert.match(editor, /Deactivate plan/);
+  const help = openCardHelp('plan');
+  for (const text of [editor, help]) {
+    assert.match(text, /applied hours.*until.*reappl/i);
+  }
+  assert.match(help, /one date.*immediate/i);
+  assert.match(help, /Auto.*Recalculate.*available prices/);
+  assert.match(help, /Manual.*deactivate.*reactivate/i);
+  assert.match(help, /deactivat.*Auto.*recalculat/i);
+  assert.match(help, /blocks.*Auto.*explicit.*fixed plan.*Force/i);
+});
+
+test('Settings and History help refer to the current import and export formulas', () => {
+  for (const view of ['settings', 'history']) {
+    const text = openCardHelp(view);
+    assert.doesNotMatch(text, /Buy price|Sell price|\uFFFD/);
+    assert.match(text, /Import price formula.*Export price formula.*sensor price/);
+  }
 });
 
 test('Settings retains mode, permissions and tuning without Overview status; other views keep their routing', () => {
@@ -832,6 +921,22 @@ for (const sign of [1, -1]) test(`Overview includes signed battery feedback and 
   assert.match(rendered, /<dt>Battery feedback<\/dt>/);
   assert.ok(rendered.includes(`${sign > 0 ? '+' : '−'}${(1000).toLocaleString()} W`));
   assert.ok(rendered.includes(`<strong>${sign > 0 ? '' : '−'}${(3500).toLocaleString()} W (${sign > 0 ? '' : '−'}${(4000).toLocaleString()} W)</strong>`));
+});
+
+test('Grid Setpoint identifies the grid input for each battery feedback source', () => {
+  const { card, states, prefix } = setupSetpointDetails();
+  states[`sensor.${prefix}_target_setpoint`] = { state: '5000', attributes: { calculation: {
+    setting_w: 3000, battery_feedback_w: 3000, pv_charge_w: 0, surplus_w: 0, grid_consumer_w: 0, limits_w: -1000,
+  } } };
+  for (const [source, detail] of [
+    ['grid_and_battery', 'Measured grid − battery'],
+    ['battery_only', 'Applied grid baseline − battery'],
+    [null, 'Grid source unavailable'],
+  ]) {
+    states[`switch.${prefix}_battery_power_control`] = { state: 'on', attributes: { feedback_source: source } };
+    const feedback = card.render().match(/<dt>Battery feedback<\/dt>\s*<dd>[^<]+<\/dd>\s*<dd class="calculation-detail">([^<]+)/);
+    assert.equal(feedback?.[1], detail, source);
+  }
 });
 
 test('Overview hides zero or absent battery feedback and preserves consumer terms', () => {
@@ -1188,6 +1293,11 @@ for (const relative of ['off', 'on']) test(`every Settings help dialog has an ex
     if (key === 'grid_feed_in_control' || key === 'control_dc_coupled_feed_in') {
       assert.match(rendered, /Price unavailable/);
       assert.match(rendered, /last confirmed/);
+    }
+    if (key === 'grid_feed_in_control' || key === 'default_max_grid_feed_in') {
+      assert.match(rendered, /turning (?:this switch|Feed-in Control) off.*0 W.*GX/i);
+      assert.match(rendered, /Overview.*GX status.*Observed.*Maximum feed-in/);
+      assert.doesNotMatch(rendered, /limit restored when you turn Feed-in Control off/);
     }
     if (key === 'control_mode' || key === 'schedule_actions') {
       assert.equal((rendered.match(/Example:/g) || []).length, key === 'control_mode' ? 5 : 2);
@@ -1851,7 +1961,9 @@ test('A rejected release refreshes the stop, hides private errors and prevents d
 
 test('Resuming previous Auto preserves the edited plan and consumes the offer', async t => {
   const { calls, render, action, update } = await recoveryCard(t, { resume_mode: 'auto' });
-  assert.match(render(), /keeps your saved plan.*Auto recalculates/i);
+  for (const text of [render(), openCardHelp('overview', 'Mode')]) {
+    assert.match(text, /keeps your saved plan.*pending tariff change.*Auto recalculates.*available prices/i);
+  }
   const resume = binding(action('Resume previous Auto'), '@click');
   update({ resume_mode: null, mode: 'auto' });
   await resume();
@@ -1960,13 +2072,7 @@ test('A stalled refresh after release cannot lock out mode selection after a fre
 });
 
 test('Mode help explains Off, separate stop release and one-time Auto resume', () => {
-  const { card, templates, browser } = setup();
-  browser.addEventListener = () => {};
-  card.updateComplete = Promise.resolve();
-  card.render();
-  const help = templates.find(node => node.rendered.includes('aria-label=Help for Mode'));
-  binding(help, '@click')({ currentTarget: {} });
-  const output = card.render();
+  const output = openCardHelp('overview', 'Mode');
   assert.match(output, /stops refreshing/i);
   assert.match(output, /Clear stop to Off/);
   assert.match(output, /Resume previous Auto/);

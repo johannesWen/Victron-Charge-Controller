@@ -10,7 +10,7 @@ import asyncio
 import logging
 import math
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -137,7 +137,7 @@ from .decision import (
 )
 from .victron import is_direct_operator
 from .victron.control import Targets
-from .victron.metrics import MISSING, ROLES, Reading
+from .victron.metrics import MISSING, OPTIONAL_MAX_AGE, REQUIRED_MAX_AGE, ROLES, Reading, Reports
 
 from .planning import calculate_auto_schedule as planning_calculate_auto_schedule
 from .forecast import SolcastForecastCoordinator
@@ -517,8 +517,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._soc_recovery_checkpoint = _RecoveryCheckpoint()
         self._soc_recovery_dirty = False
         self._soc_observations = _SocObservations()
-        self._startup_soc: float | None = None
-        self._startup_minimum: float | None = None
+        self._restore_soc_at: float | None = None
+        self._minimum_soc_at: float | None = None
 
         self._set_price_sources(entry.data)
         self._planned_tariffs: dict[str, list[str]] | None = None
@@ -631,7 +631,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._discharge_solar_only: bool = True
 
         # --- Schedule state ---
-        # Charge/discharge are date-aware: list of (date_iso, hour) tuples
+        # Individual slots hold UTC start and end instants.
         self._charge_hours: list[ScheduleSlot] = []
         self._discharge_hours: list[ScheduleSlot] = []
         self._pv_charge_hours: list[ScheduleSlot] = []
@@ -643,13 +643,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         self._replan_unsub: Any = None
 
         # --- Fixed plans ---
-        # Numbered, user-defined recurring hour-of-day patterns that are
-        # merged on top of the auto-planned hours for today + tomorrow
-        # while activated. ``_fixed_plan_applied_slots`` tracks every
-        # UTC interval the active plan wrote (in-memory only) and
-        # ``_fixed_plan_base_snapshot`` keeps the schedule state from
-        # just before the last merge, so deactivating or switching plans
-        # restores the pre-merge plan instead of leaving holes behind.
+        # Persist the template, applied intervals and underlying schedule
+        # together so switching plans after a restart preserves dated edits.
         self._fixed_plans: dict[int, dict[str, Any]] = {}
         self._active_fixed_plan: int | None = None
         self._fixed_plan_applied_slots: list[ScheduleSlot] = []
@@ -1735,19 +1730,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     # ------------------------------------------------------------------
     # Fixed plans
     #
-    # Fixed plans are numbered, recurring hour-of-day patterns
-    # (charge / discharge / pv_charge) the user defines once and can
-    # activate at any time. While a plan is active its hours are merged
-    # into the regular charge/discharge/pv_charge slot lists for
-    # today + tomorrow after every planning step: fixed hours extend the
-    # auto plan and win over it in the same hour (one action per hour).
-    #
-    # Retraction bookkeeping (in-memory only):
-    #   _fixed_plan_applied_slots — every UTC interval the last merge
-    #     wrote, used as a fallback to strip the merge again.
-    #   _fixed_plan_base_snapshot — the three slot lists from just
-    #     before the last merge, restored wholesale when the influence
-    #     of the active plan is undone (deactivate / switch / edit).
+    # Activation overlays recurring local hours on today and tomorrow.
+    # A template edit waits for reapplication. A dated slot edit changes
+    # the current schedule and its underlying snapshot immediately.
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -1766,9 +1751,7 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         can only hold one action, so setting a new action clears it from
         the other buckets.
 
-        Editing a plan never re-plans on its own: the schedule lists keep
-        the previously merged hours until the next replan hour or
-        Recalculate click re-applies the plan.
+        Editing a template leaves the previously applied hours in place.
         """
         if not (1 <= plan <= MAX_FIXED_PLANS):
             _LOGGER.warning("Fixed plan number out of range: %s", plan)
@@ -1863,10 +1846,8 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def _retract_fixed_plan(self) -> None:
         """Undo the current fixed plan's influence on the schedule lists.
 
-        Restores the pre-merge snapshot when available (it also brings
-        back auto hours the merge had overwritten in its slots); falls
-        back to stripping the tracked applied slots when no snapshot
-        exists (e.g. right after a restart before the first merge).
+        Restore the underlying schedule, including later dated edits.
+        Without a snapshot, remove only the tracked applied intervals.
         """
         if self._fixed_plan_base_snapshot is not None:
             (
@@ -1886,11 +1867,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
     def _apply_fixed_plan(self, *, reset_base: bool = False) -> None:
         """Merge the active fixed plan into the schedule lists (today + tomorrow).
 
-        Called after every planning step and whenever the active plan is
-        edited. ``reset_base`` discards the previous merge instead of
-        restoring its base snapshot — used where the surrounding step
-        has already replaced the plan wholesale (manual-mode replan,
-        clear_schedule).
+        Activation uses the underlying schedule. A successful Auto
+        calculation, a Manual reset and clear_schedule pass ``reset_base``
+        because they already supplied a new schedule.
         """
         plan = self._fixed_plans.get(self._active_fixed_plan)
         if plan is None:
@@ -1940,12 +1919,13 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             hour=tuple(self._replan_hours), minute=0, second=0,
         )
 
+    @callback
     def _run_replan(self, _now: datetime | None = None) -> None:
-        """Run the daily replan: clean expired slots + recalc/reset.
+        """Refresh at a configured local hour and drop expired slots.
 
-        Mirrors the original 00:05 behavior — in auto mode the schedule is
-        recomputed from EPEX prices, in manual mode the user-picked hours are
-        cleared so the next day starts fresh.
+        Auto recalculates from available prices. Manual clears regular
+        Charge and Discharge, keeps unexpired manual PV Charge and
+        reapplies the active fixed plan.
         """
         if self.control_mode == MODE_MANUAL and self._active_fixed_plan is not None:
             # Reset the underlying plan, retaining only its nonexpired manual PV slots.
@@ -1954,9 +1934,6 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
         if self.control_mode == MODE_AUTO:
             self.calculate_auto_schedule()
         elif self.control_mode == MODE_MANUAL:
-            # In manual mode the user-picked per-day hours are cleared so
-            # the next day starts fresh; an active fixed plan is re-applied
-            # on top of the cleared base so it keeps recurring daily.
             self._charge_hours = []
             self._discharge_hours = []
             if self._active_fixed_plan is not None:
@@ -2342,7 +2319,9 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             ):
                 self._store_load_failed = True
             else:
-                self._control.finish_restore()
+                self._control.finish_restore(
+                    price_unavailable=self.grid_feed_in_control_enabled and self._get_current_price_ct() is None,
+                )
         replan = bool(self.config_entry.data.get(CONF_REPLAN_TARIFFS))
         self._prepare_tariff_replan()
         self._controls_ready = True
@@ -3011,27 +2990,69 @@ class VictronChargeControlCoordinator(DataUpdateCoordinator[ChargeControlData]):
             self._reset_site_estimate()
             self.hass.async_create_task(self.async_request_refresh())
 
+    def _restore_soc_report(self, reading: Reading) -> None:
+        stamp = reading.received_at
+        if stamp is not None and self._restore_soc_at is not None:
+            if stamp < self._restore_soc_at:
+                return  # The synchronized history already covered this report.
+            # A long plan read can hide expiry even with both channels up.
+            if stamp - self._restore_soc_at > REQUIRED_MAX_AGE:
+                self._observe_soc(None, None)
+        self._restore_soc_at = stamp
+        if reading.value is not None:
+            self._update_soc_hysteresis(reading.value)
+
+    def _observe_minimum_report(self, reading: Reading, soc: float | None) -> None:
+        """Observe expiry even when the next minimum arrives before the next SOC."""
+        stamp = reading.received_at
+        if stamp is None or not self._recovery_enabled:
+            return
+        if self._minimum_soc_at is not None:
+            if stamp < self._minimum_soc_at:
+                return  # The synchronized history already covered this report.
+            if stamp - self._minimum_soc_at > OPTIONAL_MAX_AGE:
+                # A regular Charge slot can still qualify without a GX minimum.
+                self._observe_soc(soc, None)
+        self._minimum_soc_at = stamp
+
+    def gx_replay_soc(self, reports: Iterable[tuple[str, Reading]]) -> None:
+        """Observe validated history without using old evidence to authorize a write."""
+        if self._shutdown_requested:
+            return
+        # A charging request must stay eligible throughout restart confirmation.
+        self._observe_soc(None, None)
+        self._restore_soc_at = None
+        self._minimum_soc_at = None
+        settings = self._binding.get("settings")
+        # A cutoff still counts after synchronization. A recovery decision needs
+        # both readings to have been fresh together when the second one arrived.
+        history = Reports(lambda: stamp)
+        for path, reading in reports:
+            stamp = reading.received_at
+            history.readings[path] = reading
+            soc = history.read("soc").value
+            if path == ROLES["soc"].path:
+                self._restore_soc_report(reading)
+            else:
+                self._observe_minimum_report(reading, soc)
+            minimum = history.read("minimum_soc", settings).value if self._recovery_enabled else None
+            self._observe_soc(soc, minimum)
+
     def gx_report(self, path: str, reading: Reading) -> None:
         """Apply each ordered transition before the guard can refresh an older decision."""
         if self._shutdown_requested:
             return
         if path in (ROLES["soc"].path, ROLES["minimum_soc"].path.format(self._binding.get("settings"))):
+            if path != ROLES["soc"].path:
+                self._observe_minimum_report(reading, self._get_battery_soc())
             # Off and unreadable plans suppress dispatch, never SOC protection.
-            if path == ROLES["soc"].path and reading.value is not None and (
-                not self._controls_ready or self._store_load_failed or self.control_mode == MODE_OFF
-            ):
-                self._update_soc_hysteresis(reading.value)
-            if not self._controls_ready:
-                # The synchronized snapshot can already contain later readings.
+            if not self._controls_ready or self._store_load_failed:
                 if path == ROLES["soc"].path:
-                    self._startup_soc = reading.value
-                elif self._recovery_enabled:
-                    self._startup_minimum = reading.value
-                self._observe_soc(self._startup_soc, self._startup_minimum)
-                return
-            if self._store_load_failed:
+                    self._restore_soc_report(reading)
                 self._observe_soc(*self._soc_readings())
                 return
+            if self.control_mode == MODE_OFF and path == ROLES["soc"].path and reading.value is not None:
+                self._update_soc_hysteresis(reading.value)
             self.gx_tick()
         elif path == ROLES["battery_power"].path or path.startswith("system/0/Ac/Grid/") or (
             path == ROLES["meter_power"].path.format(self._binding.get("meter"))

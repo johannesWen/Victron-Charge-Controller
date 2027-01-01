@@ -3,15 +3,17 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from itertools import groupby
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.helpers.translation import async_get_translations
 from homeassistant.util import dt as dt_util
 
 from custom_components.victron_charge_control.const import DOMAIN
 from dev.gx.tests.test_protocol import RAM, connection, eventually, traffic
 
-from .test_gx_actions import OPTIMIZED
+from .test_gx_actions import OPTIMIZED, status as gx_status
 from .test_gx_flow import controller_hass as controller_hass, gx as gx, gx_entry
 
 HOLD = "hub4/0/Overrides/MaxDischargePower"
@@ -56,10 +58,14 @@ async def record_gx(gx, topics, frame):
         yield records
 
 
+def record_writes(gx):
+    """Observe every command including identical refreshes and unexpected targets."""
+    return record_gx(gx, ["W/#"], lambda op, path, value: (path, value))
+
+
 @pytest.fixture
 async def writes(gx):
-    """Observe every command including identical refreshes and unexpected targets."""
-    async with record_gx(gx, ["W/#"], lambda op, path, value: (path, value)) as records:
+    async with record_writes(gx) as records:
         yield records
 
 
@@ -90,6 +96,42 @@ async def start(hass, gx, **options):
     await hass.config_entries.async_add(entry)
     assert entry.state is ConfigEntryState.LOADED
     assert hass.states.is_state(MODE, "off")
+
+
+async def test_same_target_review_and_reload_resume_force_charge_at_lower_limit(gx, controller_hass, writes):
+    hass = controller_hass
+    await start(hass, gx)
+    [entry] = hass.config_entries.async_entries(DOMAIN)
+    await select_mode(hass, "force_charge")
+    await wait_for_write(writes, RAM, 3000)
+
+    manager = hass.config_entries.flow
+    form = await manager.async_init(DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id})
+    flow_id = form["flow_id"]
+    assert (await manager.async_configure(flow_id, {}))["step_id"] == "review"
+    await manager.async_configure(flow_id, {})
+    await manager.async_configure(flow_id, {"epex_spot_entity": "sensor.epex_spot"})
+    confirm = await manager.async_configure(flow_id, {"power_limit": 1234})
+    assert confirm["step_id"] == "confirm"
+    translations = await async_get_translations(hass, "en", "config", [DOMAIN])
+    template = translations[f"component.{DOMAIN}.config.step.confirm.description"]
+    description = template.format_map(confirm["description_placeholders"])
+    assert "Force Charge" in description and "can resume" in description
+    assert "1234 W" in description and "Previous mode" not in description
+    assert "Saved v2 mode" not in description
+    assert {value for path, value in writes if path == RAM} == {3000}
+
+    saved = await manager.async_configure(flow_id, {})
+    assert saved["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    await wait_for_write(writes, RAM, 1234)
+    assert hass.states.is_state(MODE, "force_charge")
+    assert hass.states.is_state(ACTION, "charge")
+    assert entry.data["binding"] == BINDING
+    assert entry.options["power_limit"] == 1234
+    # Ignore periodic refreshes at the same value, but no intervening targets.
+    ram = (value for path, value in writes if path == RAM)
+    assert [value for value, _ in groupby(ram)] == [3000, 0, 1234]
 
 
 async def test_force_charge_pauses_at_max_soc_without_releasing_hold(gx, controller_hass, writes):
@@ -277,3 +319,23 @@ async def test_export_price_outage_preserves_confirmed_restrictions(gx, controll
     await wait_for_write(writes, dc_pv, 1)
     await wait_for_write(writes, RAM, -3000)
     await eventually(lambda: hass.states.is_state(status, "default"))
+
+
+async def test_disabling_feed_in_control_leaves_reduced_gx_limit(gx, controller_hass, writes):
+    hass = controller_hass
+    feed = "settings/0/Settings/CGwacs/MaxFeedInPower"
+    indicator = "sensor.victron_charge_control_grid_feed_in_status"
+    await start(hass, gx)
+    hass.states.async_set("sensor.epex_spot", "-1", {"unit_of_measurement": "ct/kWh"})
+    await switch(hass, "grid_feed_in_control", True)
+    await select_mode(hass, "force_discharge")
+    await wait_for_write(writes, RAM, 0)
+    assert (feed, 0) in writes
+    assert hass.states.is_state(indicator, "reduced")
+    await switch(hass, "grid_feed_in_control", False)
+    hass.states.async_set("sensor.epex_spot", "5", {"unit_of_measurement": "ct/kWh"})
+    await eventually(lambda: hass.states.is_state(indicator, "default"))
+    await select_mode(hass, "force_charge")
+    await wait_for_write(writes, RAM, 3000)
+    assert [value for path, value in writes if path == feed] == [0]
+    assert (await gx_status(hass))["observed"]["feed_in"] == 0

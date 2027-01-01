@@ -49,6 +49,7 @@ const FEED_IN_META = {
   reduced: { icon: 'mdi:transmission-tower-off',      label: 'Reduced' },
 };
 
+const WATTS_PER_UNIT = { mW: 0.001, W: 1, kW: 1000, MW: 1e6, GW: 1e9, TW: 1e12 };
 const isNumericState = value => typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value));
 const gxAge = seconds => Number.isFinite(seconds) ? `${Math.max(0, Math.floor(seconds))} s` : null;
 function gxFirstModeBlocked(status) {
@@ -62,6 +63,14 @@ function gxTarget(key, value) {
   if (key === 'hold' && value === -1) return 'Released';
   return `${value} W`;
 }
+
+const SOC_RECOVERY_HELP = 'With SOC Recovery enabled in Auto or Manual and Charge Allowed on, the controller can request grid charging outside a Charge slot, even during Discharge. With a configured GX minimum of 20% and the default offsets, recovery starts at 18% or below and targets 21%, capped by Max SOC.';
+const FIXED_PLAN_HELP = 'Editing this template leaves the applied hours in place until the plan is reapplied. Check the Auto tab for the current schedule.';
+const RESUME_AUTO_HELP = 'Resume previous Auto keeps your saved plan, including edits or an empty schedule. A pending tariff change can trigger a new plan. Selecting Auto recalculates from available prices.';
+const REPLAN_HOURS_HELP = [
+  'Under Replan Hours, the default for Recalculation Hours is 18:00 in the Home Assistant time zone. Remove all hours to disable timed updates.',
+  'At each selected hour, Auto recalculates from available prices. Manual clears regular Charge and Discharge slots, keeps unexpired manual PV Charge slots and reapplies the active fixed plan.',
+];
 
 const HELP_TEXT = {
   diagnostics: [
@@ -78,6 +87,7 @@ const HELP_TEXT = {
     { heading: 'Mode and permissions', items: [
       'Select Off, Auto, Manual, Force Charge or Force Discharge. The question mark beside Mode explains each mode.',
       'Charge Allowed and Discharge Allowed govern scheduled grid charging and discharging in Auto and Manual. You can change either switch during a Force mode, and its latest value applies when you return to Auto or Manual. Click a switch name for details.',
+      SOC_RECOVERY_HELP,
       'Use Settings to adjust powers, battery limits, price thresholds and schedules.',
     ] },
     { heading: 'Grid setpoint calculation', items: [
@@ -92,7 +102,7 @@ const HELP_TEXT = {
     { heading: 'Change a setting', items: [
       'Press and hold a slider knob to unlock it, then move it and release to save. With the keyboard, use the arrows to preview, Enter to save or Escape to cancel. Its help dialog shows the smallest value, largest value and step size.',
       'Example: Charge Duration moves in 0.25-hour steps. A value of 1.5 h means 1 hour and 30 minutes.',
-      'Set Buy price for grid imports and Sell price for grid exports in ct/kWh. Press Enter or leave the field to save. Clear either field to use the EPEX spot price with that direction�s formula.',
+      'Use Import price formula and Export price formula to set tariffs in ct/kWh. Clear a field to use that direction’s sensor price. Press Enter or leave the field to save.',
       'Choose a mode to decide when the controller runs. Auto chooses times by price and Manual follows your choices in the Plan card. Both use the permission switches for scheduled Charge and Discharge. Battery level limits apply in every active mode.',
     ] },
     { heading: 'Understand the numbers', items: [
@@ -102,7 +112,7 @@ const HELP_TEXT = {
     { heading: 'Choose daily hours', items: [
       'Click an hour to select it, or click it again to remove it. These choices repeat each day in the Home Assistant time zone.',
       'Example: selecting 18 under blocked Charging hours stops Auto from choosing grid charging between 18:00 and 19:00. A manual choice, fixed plan or Force Charge can still use that hour.',
-      'Recalculation Hours choose when the plan is refreshed. In Manual mode, those updates clear your Charge and Discharge choices and apply any active fixed plan again.',
+      ...REPLAN_HOURS_HELP,
     ] },
   ],
   plan: [
@@ -116,7 +126,7 @@ const HELP_TEXT = {
     { heading: 'Price cutoffs', items: [
       'With Relative Auto Mode off (the default), lines show the absolute price thresholds. With it on, Charge cutoff = maximum reference price minus Charge Price Delta; Discharge cutoff = minimum reference price plus Discharge Price Delta. Deltas are signed ct/kWh. Charge and Discharge Durations limit the selected periods; charging wins overlaps. Permissions and SOC protection still apply.',
       'Both days use the same current/future reference prices from Charge Plan, including tomorrow or later and prices excluded by blocks or PV Charge. Prices set the padded scale for each plot across both days. A cutoff line appears anywhere within those limits, including at the endpoints. Hold a cutoff line to drag it. In relative mode this edits the corresponding delta.',
-      'Lines reflect current selection cutoffs. Reference prices can refresh without changing the saved schedule; Recalculate and the existing Auto-setting and Recalculation Hours triggers apply the new selection. Switching Relative Auto Mode recalculates only in Auto; restoring it after restart preserves schedules.',
+      'Lines reflect current selection cutoffs. Reference prices can refresh without changing the saved schedule. In Auto, Recalculate, Recalculation Hours and changes to Relative Auto Mode use the available prices. Restoring the switch after restart preserves the schedule.',
     ] },
     { heading: 'PV forecast requirements',
       items: [
@@ -138,8 +148,9 @@ const HELP_TEXT = {
       items: [
         [
           { text: 'Charge', bold: true },
-          { text: ' imports power from the grid at the configured Charge Power to fill the battery; with Battery Power Control active, Charge Power instead targets battery charging watts. In Auto and Manual, grid charging requires a scheduled Charge period and Charge Allowed. Max SOC and SOC Hysteresis apply to both scheduled and forced charging.' },
+          { text: ' requests grid import at Charge Power. With Battery Power Control active, Charge Power targets battery charging watts. In Auto and Manual, scheduled Charge needs Charge Allowed. Max SOC and SOC Hysteresis also apply to forced charging.' },
         ],
+        SOC_RECOVERY_HELP,
         [
           { text: 'Discharge', bold: true },
           { text: ' exports battery power plus the optional 15-minute averaged solar surplus until Min SOC is reached. With Battery Power Control active during full discharge, Discharge Power targets battery watts and feedback replaces solar-surplus and Grid Consumer offsets. At Min SOC it switches to surplus-only export; at Min SOC minus SOC Hysteresis (at least 0%) it stops and applies the Idle Setpoint without the action confirmation delay. Surplus-only resumes at Min SOC, and full discharge resumes strictly above Min SOC plus SOC Hysteresis. Averaged surplus can exceed available solar power and temporarily draw from the battery. After restart, discharge starts stopped below Min SOC, surplus-only through the upper threshold, and full above it. Without a surplus sensor, discharge stops at Min SOC and resumes above the upper threshold. With zero hysteresis, discharge stops at or below Min SOC and runs at full power above it. Stopping does not disable other battery flows managed by Victron.' },
@@ -152,7 +163,7 @@ const HELP_TEXT = {
           { text: 'PV Charging Battery Share', bold: true },
           { text: ' (Settings card) splits the surplus between the battery and grid export during PV charge hours.' },
         ],
-        'Outside planned hours the controller uses Idle Setpoint, normally 0 W; an enabled Grid Consumer adds the consumer shortfall after solar surplus in active control modes.',
+        'In Auto and Manual, when no slot or recovery calls for action, the controller uses Idle Setpoint, normally 0 W. Grid Consumer can add the load left after solar surplus.',
       ] },
     { heading: 'Override price intervals',
       items: [
@@ -161,24 +172,26 @@ const HELP_TEXT = {
           { text: ' in Price or PV forecast to show its information. Press and hold or right-click to open the action picker. Keyboard users can focus an hour and press Enter or Space.' },
         ],
         'All available intervals in that hour start selected. Deselect any quarters, then choose Idle, Charge, Discharge or PV Charge to override only the selection. Past intervals and missing prices are disabled. Hourly feeds retain one whole-hour choice.',
-        'Use the Recalculate button to restore the automatic plan.',
+        'An edit for one date changes the selected intervals immediately, even during a fixed hour. It leaves the template unchanged. Applying the fixed plan again can override your edit.',
       ] },
     { heading: 'Recurring blocks',
       items: [
-        'Edit blocked charging / discharging hours under Settings to apply every day.',
+        'Daily blocks in Settings limit what Auto selects by price. An explicit slot, a fixed plan or a Force mode can still use a blocked hour.',
       ] },
     { heading: 'Fixed plans',
       items: [
-        'Switch to a numbered plan page (or press +) to define a recurring 24-hour pattern of charging, discharging and PV charging hours.',
-        'Activate a plan from its detailed view (check-mark button) — its hours extend the auto plan and win over it for today and tomorrow.',
-        'Only one plan can be active at a time.',
+        'Open a saved tab or press + and choose daily hours. Press Inactive to apply the plan to today and tomorrow. Its hours replace overlapping choices. Only one plan can be active.',
+        FIXED_PLAN_HELP,
+        'In Auto, Recalculate rebuilds the schedule from available prices and reapplies the plan. In Manual, deactivate and reactivate it to apply edits before the next timed update.',
+        'Press Active to deactivate the plan. This reveals the underlying schedule. In Auto, the controller can then recalculate from available prices.',
+        ...REPLAN_HOURS_HELP,
       ] },
   ],
   history: [
     { heading: 'What it shows',
       items: [
         'Aggregated cost and energy statistics for the selected period.',
-        'Import cost uses Buy price and export revenue uses Sell price when set. A blank rate uses the EPEX spot price with that direction�s formula. Rate changes apply going forward.',
+        'Import cost uses the Import price formula and export revenue uses the Export price formula. A blank formula uses that direction’s sensor price. Rate changes apply going forward.',
       ] },
     { heading: 'Navigation',
       items: [
@@ -187,6 +200,8 @@ const HELP_TEXT = {
       ] },
   ],
 };
+
+const FEED_IN_OFF_HELP = 'Turning Feed-in Control off stops price-based changes. A reduced limit of 0 W can remain on the GX. In Overview, open GX status and check the Observed value for Maximum feed-in.';
 
 // Settings help uses UI entity keys, with separate topics for the two Auto modes.
 // Numeric limits are read from the same live entity attributes as the sliders.
@@ -204,10 +219,16 @@ const SETTINGS_HELP = {
     { heading: 'Off', items: [
       'Stops refreshing active GX targets. Monitoring and planning continue. Victron can still use the battery.',
       'Example: after a safety stop, resolve the fault and wait for cleanup. An administrator can then choose Clear stop to Off. Select a mode separately to restart control.',
-      'After migration, an administrator can resume the previous mode once. Resume previous Auto keeps the saved plan, including edits or an empty schedule. Selecting Auto instead rebuilds the plan. Force modes require confirmation to resume.',
+      'After migration, an administrator can resume the previous mode once. Force modes require confirmation to resume.',
+      RESUME_AUTO_HELP,
     ] },
     { heading: 'Auto', items: ['Chooses charging and discharging times from the available electricity prices. Absolute mode uses fixed price limits; Relative mode uses price differences. Both use Charge and Discharge Durations.', 'Example: set Charge Price Threshold to 10 ct/kWh and Charge Duration to 2 h. Auto chooses up to 2 hours of the cheapest available times at 10 ct/kWh or less.', 'Blocked hours are skipped. Your fixed plan or changes in the Plan card can replace the automatic choices. Charge Allowed, Discharge Allowed and battery level limits still apply.'] },
-    { heading: 'Manual', items: ['Uses the times you choose in the Plan card and any active fixed plan. It does not choose times by price. Outside those times, it uses Idle Setpoint.', 'Example: choose Charge from 01:00 to 02:00 in the Plan card. Manual follows that choice if charging is allowed and the battery is below its limit.', 'Recalculation Hours clear your manual Charge and Discharge times and apply the active fixed plan again. Battery level limits and permission switches still apply.'] },
+    { heading: 'Manual', items: [
+      'Follows the saved schedule, including your choices in the Plan card and any active fixed plan.',
+      'Example: choose Charge from 01:00 to 02:00 in the Plan card. Manual follows that choice if charging is allowed and the battery is below its limit.',
+    ] },
+    { heading: 'Daily updates', items: REPLAN_HOURS_HELP },
+    { heading: 'Protective charging', items: [SOC_RECOVERY_HELP] },
     { heading: 'Force Charge', items: ['Requests charging now at Charge Power, even with Charge Allowed off.', 'Example: use this when you want to charge before a trip, even if the current hour is blocked for automatic charging.', 'Max SOC, SOC Hysteresis and grid power limits still apply. Force Charge stays selected until you change the mode or the safety watchdog switches to Off because required battery SOC or grid setpoint data is missing or invalid.'] },
     { heading: 'Force Discharge', items: ['Requests discharging now, even with Discharge Allowed off.', 'Example: use this to request discharge during an hour that Auto did not select.', 'Min SOC, SOC Hysteresis and export limits still apply. At Min SOC, only spare solar power may be exported if a solar surplus sensor is configured. Force Discharge stays selected until you change the mode or the safety watchdog switches to Off because required battery SOC or grid setpoint data is missing or invalid.'] },
   ],
@@ -247,11 +268,13 @@ const SETTINGS_HELP = {
   ],
   charge_allowed: [
     'Allows scheduled grid charging in Auto and Manual. You can change it in any mode, and Force Charge works with it off.',
+    SOC_RECOVERY_HELP,
     'Example: turn Charge Allowed off while Force Charge is running. Forced charging continues as long as battery limits allow it. If you switch back to Manual during a planned 02:00 Charge period, the controller skips that period while Charge Allowed is off.',
     'PV Charge can still use spare solar power, and Grid Consumer can still request grid import during Idle or PV Charge. Max SOC still limits both grid charging and PV Charge.',
   ],
   discharge_allowed: [
     'Allows scheduled discharge in Auto and Manual, including solar-only export near Min SOC during a Discharge period. You can change it in any mode, and Force Discharge works with it off.',
+    'SOC Recovery can take priority over a Discharge slot when Charge Allowed is on. See Mode for the start and target levels.',
     'Example: turn Discharge Allowed off while Force Discharge is running. Forced discharge continues as long as battery limits allow it. If you switch back to Auto during a planned 18:00 Discharge period, the controller skips that period while Discharge Allowed is off.',
     'Export during PV Charge and battery use controlled separately by Victron operate independently of this switch.',
   ],
@@ -342,8 +365,9 @@ const SETTINGS_HELP = {
   grid_feed_in_control: [
     'Changes the GX export limit based on the effective export price. Below Price Threshold it uses Reduced Max Feed-in. At the threshold or above, it uses Default Max Feed-in.',
     'Example: set Price Threshold to 0 ct/kWh, Default Max Feed-in to 5000 W and Reduced Max Feed-in to 0 W. A price of −1 uses the 0 W limit. A price of exactly 0 uses the 5000 W limit.',
-    'During reduced feed-in, this also limits the controller’s Discharge and PV Charge export targets, and export requested by active Battery Power Control. Turning this switch off stops price-based adjustments. Check the observed limit on the GX.',
-    'Price unavailable means the controller keeps the last confirmed export limit. If the safe limit is unknown, the controller withholds affected export requests.',
+    'During reduced feed-in, this also limits the controller’s Discharge and PV Charge export targets, and export requested by active Battery Power Control.',
+    'Price unavailable means the last confirmed restriction and any tighter GX limit still apply, even during cleanup after a restart. Without a verified GX limit the controller withholds export requests.',
+    FEED_IN_OFF_HELP,
   ],
   control_dc_coupled_feed_in: [
     'Controls the GX setting that allows DC-connected solar power to feed into the grid. It turns that switch on at normal prices and off during reduced feed-in.',
@@ -358,7 +382,7 @@ const SETTINGS_HELP = {
   default_max_grid_feed_in: [
     'Sets the normal export limit, in watts, sent to Victron while Feed-in Control is on and the price is at or above Price Threshold.',
     'Example: 5000 W allows up to 5 kW of export through this limit. It does not tell the system to export 5 kW if that power is not available.',
-    'This is also the limit restored when you turn Feed-in Control off after it applied the reduced limit.',
+    FEED_IN_OFF_HELP,
   ],
   reduced_max_grid_feed_in: [
     'Sets the export limit used when Feed-in Control is on and the price is below Price Threshold. A value of 0 W requests no export through this limit.',
@@ -376,10 +400,8 @@ const SETTINGS_HELP = {
     'A time you choose yourself in the Plan card or an active fixed plan can still use those hours. Force Discharge can use blocked hours. Scheduled discharge requires Discharge Allowed, and battery level limits apply in all modes.',
   ],
   replan_hours: [
-    'Choose when the schedule is refreshed each day, using the Home Assistant time zone. The update runs at the start of each selected hour.',
-    'Example: select 00 and 13 to refresh at 00:00 and 13:00. In Auto, the controller builds a new plan from the available prices.',
-    'In Manual, these updates clear your chosen Charge and Discharge times, keep unexpired PV Charge times, and apply the active fixed plan again. Expired periods are removed.',
-    'If no hours are selected, these timed updates are off. You can still use Recalculate in Auto. Changing Auto settings can also rebuild the schedule.',
+    ...REPLAN_HOURS_HELP,
+    'For example, select only 00 and 13 to refresh at 00:00 and 13:00 each day. Even with no hours selected, Recalculate and changes to Auto price thresholds can still rebuild the plan in Auto.',
   ],
   schedule_actions: [
     { heading: 'Recalculate', items: ['Builds a new Auto schedule from the available prices from now onward. Absolute mode uses fixed price limits; Relative mode uses price differences. Both use Charge and Discharge Durations. Auto mode and usable price data are required.', 'Example: tomorrow’s prices have arrived. Press Recalculate to include them in the plan.', 'It replaces your individual Charge and Discharge choices, keeps PV Charge periods, skips recurring blocked hours when choosing automatic times, and applies the active fixed plan again. It does not change the control mode.'] },
@@ -639,6 +661,7 @@ class VictronChargeControllerCard extends LitElement {
     this._forecastPoller.stop();
     this._gxPoller.stop();
     this.renderRoot?.querySelector?.('.message-dialog')?.close();
+    this.renderRoot?.querySelector?.('.plan-legend-dialog')?.close();
     clearTimeout(this._serviceErrorTimer);
     this._serviceErrorTimer = null;
     this._diagnostics?.stop();
@@ -659,7 +682,7 @@ class VictronChargeControllerCard extends LitElement {
       this._barHoldTimer = null;
     }
     window.removeEventListener('keydown', this._onPickerKeyDownBound);
-    window.removeEventListener('keydown', this._onHelpKeyDownBound);
+    this._closeHelp(false);
   }
 
   // ── Lovelace lifecycle ──────────────────────────────────
@@ -1886,7 +1909,10 @@ class VictronChargeControllerCard extends LitElement {
 
   _renderSetpoint({ details = false } = {}) {
     const state = this._state('sensor', 'target_setpoint');
-    const target = isNumericState(state?.state) ? Number(state.state) : null;
+    // HA can change the sensor unit. Calculation attributes always use watts.
+    const scale = WATTS_PER_UNIT[state?.attributes?.unit_of_measurement ?? 'W'];
+    const value = isNumericState(state?.state) ? Number(state.state) * scale : null;
+    const target = Number.isFinite(value) ? value : null;
     const direction = value => value > 0 ? 'charge' : value < 0 ? 'discharge' : 'idle';
     const watts = value => `${value < 0 ? '−' : ''}${Math.abs(value).toLocaleString(undefined, { maximumFractionDigits: 1 })} W`;
     const result = (uncapped = null) => html`
@@ -1897,11 +1923,14 @@ class VictronChargeControllerCard extends LitElement {
 
     const rawCalculation = state?.attributes?.calculation;
     const calculation = rawCalculation && { battery_feedback_w: 0, site_load_w: 0, meter_fallback_w: 0, ...rawCalculation };
+    const feedbackSource = this._state('switch', 'battery_power_control')?.attributes?.feedback_source;
+    const feedbackDetail = feedbackSource === 'grid_and_battery' ? 'Measured grid − battery'
+      : feedbackSource === 'battery_only' ? 'Applied grid baseline − battery' : 'Grid source unavailable';
     const terms = [
       ['setting_w', 'Setting', 'Mode power'],
       ['site_load_w', 'Site load', 'Estimated net of battery'],
       ['meter_fallback_w', 'Meter fallback', 'Adjustment while site load is uncertain'],
-      ['battery_feedback_w', 'Battery feedback', 'Applied grid − battery'],
+      ['battery_feedback_w', 'Battery feedback', feedbackDetail],
       ['pv_charge_w', 'PV charge', 'Battery share'],
       ['surplus_w', 'Surplus', '15-minute mean'],
       ['grid_consumer_w', 'Grid consumer', 'After solar surplus'],
@@ -1965,7 +1994,7 @@ class VictronChargeControllerCard extends LitElement {
         ${this.hass.user?.is_admin
           ? 'Choosing an active mode ends this one-time offer.'
           : 'Ask a Home Assistant administrator to resume.'}
-        ${resume === 'auto' ? 'Resume keeps your saved plan, including edits. Selecting Auto recalculates it.' : nothing}
+        ${resume === 'auto' ? RESUME_AUTO_HELP : nothing}
       </div>`;
   }
 
@@ -2849,7 +2878,7 @@ class VictronChargeControllerCard extends LitElement {
     });
   }
 
-  _closeHelp() {
+  _closeHelp(restoreFocus = true) {
     if (!this._helpOpen) return;
     this._helpOpen = false;
     this._helpTopic = null;
@@ -2857,7 +2886,7 @@ class VictronChargeControllerCard extends LitElement {
     this._helpTrigger = null;
     window.removeEventListener('keydown', this._onHelpKeyDownBound);
     this.requestUpdate();
-    this.updateComplete.then(() => {
+    if (restoreFocus) this.updateComplete.then(() => {
       if (this._helpOpen) return;
       const helpBtn = trigger?.isConnected ? trigger : this.renderRoot?.querySelector?.('.help-btn');
       if (helpBtn) helpBtn.focus();
@@ -3549,8 +3578,7 @@ class VictronChargeControllerCard extends LitElement {
           </div>
         </div>
         <div class="fixed-plan-hint">
-          While active, these hours are added to the auto plan every day
-          (today + tomorrow) and win over it in the same hour.
+          ${isActive ? FIXED_PLAN_HELP : 'Activate to replace matching hours in today’s and tomorrow’s schedule.'}
         </div>
         <div class="blocked-group">
           <span class="blocked-label">Charging</span>

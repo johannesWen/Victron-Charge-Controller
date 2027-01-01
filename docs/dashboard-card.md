@@ -1,5 +1,7 @@
 # Dashboard card
 
+This guide covers the **v3.0.0 candidate**. For stable v2, see the [v2.5.0 card](https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/docs/dashboard-card.md). [Check compatibility before installing v3](getting-started/installation.md) or [upgrade the existing entry through Repairs](getting-started/migration.md).
+
 The integration loads the dashboard card automatically.
 No manual Lovelace resource entry is needed.
 In the dashboard editor, select Add Card and search for Victron Charge Controller.
@@ -25,7 +27,7 @@ Choose a view in the card editor or with the `view` field:
 | `history` | View grid cost, revenue, import, and export by day, week, month, or year. |
 | `diagnostics` | Record measurements and inspect saved readings as a Home Assistant administrator. |
 
-Every view shows the GX connection beside Help. Green means connected, red means disconnected and gray means the status is unavailable. A green icon can appear while control is blocked. The screenshots below predate v3. They omit the GX status displays and show the old inline Grid Setpoint calculation.
+The screenshots show the v3 card with synthetic Home Assistant data. Every view shows the GX connection beside Help. Green means connected, red means disconnected and gray means the status is unavailable. A green icon can appear while control is blocked.
 
 ## Controller messages
 
@@ -33,47 +35,107 @@ A yellow triangle indicates warnings such as paused SOC recovery, pending cleanu
 
 Select either icon to see **Controller messages**. The dialog lists errors first, then warnings. It updates as new readings arrive. Check the stop reason, current blocker, pending cleanup and any **Repairs** link before changing mode. Press Escape, select the close button or tap outside the dialog to return to the card. Closing the dialog leaves the controller and any safety stop unchanged.
 
+<figure markdown="1">
+
+![Controller messages with a green GX connection icon, a Dynamic ESS safety stop and pending cleanup of Permanent AC power and the RAM grid setpoint](assets/screenshots/controller_messages.png)
+
+<figcaption>The GX is online. Dynamic ESS triggered a safety stop. Permanent AC power and the RAM grid setpoint still need cleanup.</figcaption>
+</figure>
+
+A **Safety stop** keeps the controller Off. **Pending cleanup** lists settings the controller still needs to check, restore or release. Here it must verify the permanent Idle setting before resetting the temporary RAM setpoint.
+
+Once the fault is resolved and cleanup is complete, the stop remains latched. An administrator can select [Clear stop to Off](troubleshooting.md#controller-switched-to-off-or-stopped-updating). Select a mode separately to resume control.
+
 ## Overview
 
-![Overview card with mode controls and a grid target breakdown](assets/screenshots/overview_card.png)
+<figure markdown="1">
+
+![Overview with Force Charge and Battery Power Control selected, a 5,000 W Grid Setpoint and GX status expanded](assets/screenshots/overview_card.png)
+
+<figcaption>The GX reports a 5,000 W RAM setting. The meters show 4,200 W of grid import and 1,200 W of battery charging.</figcaption>
+</figure>
 
 Expand **GX status** at the bottom of Overview to compare each command with its latest observation and age. The [message icons](#controller-messages) remain visible for safety stops and pending cleanup when this section is closed.
 
 | Display | How to read it |
 | --- | --- |
-| Requested | Target before the final command limits. Your configured charge power can differ after load and feedback adjustments. |
+| Requested | Target for the latest command, before final device limits. For RAM, the controller may already have applied the grid bounds. |
 | Effective | Bounded command after applicable controller and GX limits and device step. Temporary caps leave saved settings intact. |
 | Observed | Latest reported GX setting. It can differ from an earlier confirmed value. |
-| Grid power and battery power | Measurements in W. Positive values indicate import and charging respectively. Check the ages and **Last communication**. |
+| Measured grid power and Measured battery power | Meter readings in watts. Positive values indicate import and charging respectively. Check the ages and **Last communication**. |
 
-For example, a 6,500 W request may be limited to 5,000 W. A fresh matching 5,000 W observation can confirm the setting while measured import is 4,200 W. **Confirmed** cannot prove who wrote a value, that an override was renewed or that the system achieved the target.
+**Confirmed** means the GX reported a matching setting. It cannot prove who wrote the value, that an override was renewed or that the system delivered the requested power.
 
-A command may be pending, sent, confirmed, blocked or failed. A mismatch means a different numeric value was observed. A timeout means no qualifying match arrived in time. Expand **Unavailable capabilities** for missing inputs. See [safety stop recovery](troubleshooting.md#controller-switched-to-off-or-stopped-updating) for **Clear stop to Off** and [migration](getting-started/migration.md#check-what-was-restored) for **Resume previous Auto**.
+A command may be pending, sent, confirmed, blocked or failed. A mismatch means a different numeric value was observed. A timeout means no qualifying match arrived in time. Expand **Unavailable capabilities** for missing inputs. See [migration](getting-started/migration.md#check-what-was-restored) for **Resume previous Auto**.
 
-Charge Allowed and Discharge Allowed apply to scheduled Charge and Discharge in Auto and Manual. You can change them during either Force mode, and the latest settings apply when you return to Auto or Manual.
+Charge Allowed and Discharge Allowed apply to scheduled Charge and Discharge in Auto and Manual. With Charge Allowed on, [SOC Recovery](operating-guides/choose-a-control-mode.md#soc-recovery) can request grid charging even during Discharge. Check the recovery target and any pause message. Changing the switches during a Force mode affects Auto and Manual when you return.
 
-The value beside **Grid Setpoint** is the current grid target in watts. A dash means the target is unavailable.
-Select the underlined **Grid Setpoint** title to see the calculation. The dialog updates as readings change.
-It shows the contributions from mode power, solar power, Grid Consumer and battery feedback. Zero battery feedback stays hidden.
-When a limit caps the target, the dialog shows the original result in parentheses, such as `5,000 W (6,000 W)`.
-If the calculation is unavailable, you can still see the target whenever the controller reports it.
+### Grid Setpoint
+
+The number beside **Grid Setpoint** is the current net grid target in watts, even if Home Assistant displays the sensor in kW. Positive values request import and negative values request export. **0 W** requests zero net flow. A dash means the target is unavailable.
+
+Select the underlined **Grid Setpoint** title to see the live calculation. If a limit changes the target, the original result appears in parentheses. If the calculation is missing, the card still shows the target when available. Press Escape, select the close button or tap outside to return to the title.
+
+<figure markdown="1">
+
+![Grid Setpoint dialog showing 5,000 W (6,000 W), a +3,000 W setting and +3,000 W of measured grid minus battery feedback](assets/screenshots/grid_setpoint.png)
+
+<figcaption>Max Grid Setpoint caps the 6,000 W calculation at 5,000 W. Home Assistant reports this target as 5 kW.</figcaption>
+</figure>
+
+In this Force Charge example, **Charge Power** requests 3,000 W of battery charging. The paired readings give **4,200 W − 1,200 W = +3,000 W** of feedback. Adding that correction to the setting gives 6,000 W before the limit. The resulting 5,000 W target is the **Requested** value in the RAM row above.
+
+With [battery-only feedback](operating-guides/battery-power-control.md#battery-only-feedback), the dialog shows **Applied grid baseline − battery**. The baseline is the last grid setting successfully sent when the controller accepted the battery reading. **GX status** may already show a newer RAM command. Both methods subtract measured battery power. A zero feedback term stays hidden.
 
 Check [Grid setpoints](reference/grid-setpoints.md) to interpret the target, and [Choose a control mode](operating-guides/choose-a-control-mode.md) for the mode selector.
 
 ## Plan
 
-![Plan card with electricity prices and active schedule slots](assets/screenshots/plan_card.png)
+<figure markdown="1">
 
-Select **Legend** at the right of the **Today** row to see what the colors, patterns and lines mean for both days. The legend follows the selected **Price** or **PV forecast** view.
+![Plan in Price view with hourly prices, charge and discharge thresholds, planned actions and a Legend button beside Today](assets/screenshots/plan_card.png)
+
+<figcaption>The dashed lines mark the 10 ct/kWh charge threshold and the 23 ct/kWh discharge threshold for both days.</figcaption>
+</figure>
+
+Select **Legend** at the right of the **Today** row to see what the colors, patterns and lines mean for both days. The legend follows the selected **Price** or **PV forecast** view. If only tomorrow has prices, **Legend** stays beside **Today**.
 
 With an import or export price formula configured, the Plan card’s **Price** view shows two plots per day. **Import · Charging** shows the import forecast, charging cutoff and selected charging intervals. **Export · Discharging** shows the corresponding export values. For example, a fixed export formula of `100` appears at 100 ct/kWh for every interval with an export price. The highlighted intervals show when discharge is planned. The plots align by time. Each direction uses its own ct/kWh scale across Today and Tomorrow. Hover over or tap an hour to see both prices and the planned action for each interval. Missing prices appear as gaps.
 
 Without a price formula, Price view shows one combined plot per day. If a separate export sensor is selected, discharge bars use its price.
 
-Switch to **PV forecast** to see the main Solcast forecast and a lower estimate alongside electricity price intervals.
+Use the switch between the euro and solar icons to select **PV forecast**. The forecast and its legend remain available without prices. Hours without a price cannot be edited.
+
+<figure markdown="1">
+
+![Plan with PV forecast selected, two yellow Solcast estimates over the price bars and energy totals for both days](assets/screenshots/forecast_card.png)
+
+<figcaption>The right axis shows forecast power in kW. The daily totals above each chart show energy in kWh.</figcaption>
+</figure>
+
+<div class="grid" markdown>
+
+<figure markdown="1">
+
+![Price legend with action colors, blocked-hour patterns, the current interval and dashed threshold lines](assets/screenshots/plan_legend.png)
+
+<figcaption>Price shows charge and discharge thresholds.</figcaption>
+</figure>
+
+<figure markdown="1">
+
+![PV forecast legend with action colors, blocked-hour patterns, the current interval and two yellow estimates](assets/screenshots/forecast_legend.png)
+
+<figcaption>PV forecast shows the main and lower estimates.</figcaption>
+</figure>
+
+</div>
+
+Press Escape, select the close button or tap outside to dismiss the legend. Moving the card closes the legend and returns Plan to **Price**. Select **PV forecast** again if needed, then reopen **Legend**.
+
 Each EPEX Spot input is detected automatically as 15-minute or 60-minute data. The planner ranks each direction’s whole source intervals, including when the two sensors have different resolutions.
 In a detected 15-minute feed, entries without `end_time` use the quarter-hour cadence. True hourly periods mixed into that feed require an explicit `end_time`.
-It uses the Home Assistant time zone even when your browser uses a different zone. Tooltip and picker times include UTC offsets to distinguish repeated times when daylight saving ends. Spring and fall days retain their actual 23 or 25 hours.
+Plan uses the Home Assistant time zone even when your browser uses a different zone. Tooltip and picker times include UTC offsets to distinguish repeated times when daylight saving ends. Spring and fall days retain their actual 23 or 25 hours.
 
 To view or edit an hour:
 
@@ -88,11 +150,16 @@ Missing prices remain read-only gaps, and past periods cannot be edited. Switch 
 Recurring fixed plans, blocked hours, and recalculation-hour chips remain whole local hours; both occurrences of a repeated hour use those rules.
 If Solcast data becomes unusable, the card returns to Price.
 
-Use the second page of the Plan card to edit [fixed plans](operating-guides/fixed-plans.md).
+Select a saved plan tab or **+** beside **Auto** to manage [fixed plans](operating-guides/fixed-plans.md). Editing an active template leaves the applied hours unchanged until reapplication. To change one date immediately, use the picker on the **Auto** tab, even in Manual mode. Reapplying a template can override the edit.
 
 ## Costs and energy
 
-![History card showing costs and revenue](assets/screenshots/costs_card.png)
+<figure markdown="1">
+
+![History with EUR and Day selected, hourly cost and revenue bars and a net balance of +0.36 EUR](assets/screenshots/costs_card.png)
+
+<figcaption>Revenue of 2.34 EUR minus costs of 1.98 EUR gives a net gain of 0.36 EUR for the selected day.</figcaption>
+</figure>
 
 Select **EUR** for cost and revenue or **kWh** for import and export. If one pair of sensors is missing, you can still select the other pair. Choose a day, week, month, or year and use the period arrows to see earlier data. The summary shows the two totals for the period and their difference, labeled **Net**. Tap or click a bar to inspect a single interval.
 
@@ -100,9 +167,14 @@ See [Cost and energy tracking](operating-guides/cost-and-energy-tracking.md) for
 
 ## Settings
 
-![Settings card showing limits and controls](assets/screenshots/settings_card.png)
+<figure markdown="1">
 
-Open the relevant group to adjust SOC limits, charge and discharge power, Auto scheduling thresholds, grid setpoint bounds, feed-in limits, or [price formulas](operating-guides/epex-price-formulas.md). Use [Defaults](reference/defaults.md) to check initial values and the allowed power ranges.
+![Settings showing power and SOC sliders, grid bounds, Auto thresholds, price formulas, feed-in controls, blocked hours and Replan Hours](assets/screenshots/settings_card.png)
+
+<figcaption>Charge Power is 3,000 W, Max Grid Setpoint is 5,000 W and the selected recalculation hour is 18:00.</figcaption>
+</figure>
+
+Scroll to the relevant group to adjust SOC limits, charge and discharge power, Auto scheduling thresholds, grid setpoint bounds, feed-in limits, or [price formulas](operating-guides/epex-price-formulas.md). Use [Defaults](reference/defaults.md) to check initial values and the allowed power ranges.
 
 **Battery Power Control**, **Grid Consumer** and **Measured Grid Import Limit** require an available power reading to switch on from the card. If the reading disappears, you can still switch the function off. Switches show the state reported by Home Assistant. Tap or hover over the setting name to see the entity ID of an external meter or load sensor.
 
@@ -110,11 +182,20 @@ Hold a slider for one second, drag it and release to save. Each drag needs a new
 
 If Home Assistant rejects a price formula, the field keeps your draft and displays an error. Correct the formula and press Enter or leave the field to retry. Press Escape in the field to discard the draft.
 
-You can select several **Blocked Hours** or **Replan Hours** in succession. The card sends changes to each list in order. Check the selected hours after a failed save.
+Under **Replan Hours**, use **Recalculation Hours** to set [daily refreshes](operating-guides/fixed-plans.md#replan-hours) in Home Assistant local time. The default is 18:00. Deselect every hour to disable timed updates. In Manual, a refresh clears regular Charge and Discharge, keeps unexpired manual PV Charge and reapplies the active template.
+
+[Blocked Hours](operating-guides/choose-a-control-mode.md#blocked-hours) affect Auto’s price choices. Explicit slots, fixed plans and Force modes can still use those hours. The card sends changes to each hour list in order. Check the selected hours after a failed save.
 
 ## Diagnostics
 
 If you just noticed unexpected power or a GX stop, [preserve the evidence and investigate](operating-guides/investigate-an-incident.md).
+
+<figure markdown="1">
+
+![Diagnostics with a one-hour High Detail recording ready to start and one saved recording](assets/screenshots/diagnostics_card.png)
+
+<figcaption>Timed recording is idle. High Detail samples once per second after you select Start recording.</figcaption>
+</figure>
 
 Select **Diagnostics** in the editor or set `view: diagnostics`. Recording starts off. **Recent history** and **Saved recordings** start collapsed. Their headings show the available buffer time when enabled, the number of saved recordings and storage used. All cards for the integration share one recorder, and Home Assistant saves your duration and profile for the next recording.
 

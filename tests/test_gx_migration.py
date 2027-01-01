@@ -154,6 +154,9 @@ async def test_migration_shows_choices_and_keeps_fixed_targets(controller_hass, 
     summary = confirm["description_placeholders"]
     assert "RAM override 0" in summary["services"]
     assert "Slot 0 day" not in str(summary)
+    description = translations[f"component.{DOMAIN}.config.step.confirm.description"].format_map(summary)
+    assert "Saved v2 mode" not in description
+    assert "Repairs" in description and "discharge override" in description
     assert (await manager.async_configure(flow_id, {}))["reason"] == "reconfigure_successful"
     await hass.async_block_till_done()
     assert entry.data["binding"] == {
@@ -192,6 +195,22 @@ async def test_migration_meter_retry_keeps_recovery_unchecked(controller_hass, g
 async def test_migration_finishes_off_and_requires_deliberate_force_confirmation(controller_hass, gx):
     hass = controller_hass
     entry = await upgrade(hass, gx, mode="force_charge")
+    flow_id = (await migration_review(hass, gx, entry))["flow_id"]
+    wizard = hass.config_entries.flow
+    await wizard.async_configure(flow_id, {})
+    await wizard.async_configure(flow_id, {"epex_spot_entity": "sensor.epex_spot"})
+    confirm = await wizard.async_configure(flow_id, {})
+    translations = await async_get_translations(hass, "en", "config", [DOMAIN])
+    template = translations[f"component.{DOMAIN}.config.step.confirm.description"]
+    description = template.format_map(confirm["description_placeholders"])
+    assert "Control mode** · **Off" in description
+    assert "Saved v2 mode" in description and "Force Charge" in description
+    assert "Repairs" in description and "extra confirmation" in description
+    wizard.async_abort(flow_id)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert hass.states.is_state(MODE, "off")
+    assert entry.data["previous_mode"] == "force_charge"
+
     await bind(hass, gx, entry)
     assert not entry.data.get("migration_pending")
     assert "grid_setpoint_entity" not in entry.data

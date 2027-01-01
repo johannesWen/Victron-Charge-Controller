@@ -347,38 +347,72 @@ async def test_invalidations_do_not_extend_soc_freshness_or_confirm_ram():
 
 
 async def test_grid_only_uses_all_confirmed_fresh_phases_and_preserves_receipt_age():
-    grid = "system/0/Ac/Grid"
     now = 100.0
     binding = {"phase_count": "3", "grid_source": "phases", "meter": "30",
                "settings": "0", "hub4": "0"}
     async with simulator() as lab, connection(lab, "inject") as gx:
         client = GXClient({**settings(lab), "binding": binding}, clock=lambda: now)
+        keys = ("phases", "L1", "L2", "L3")
+
+        def phase_values():
+            readings = client.status.readings
+            return tuple(readings[key].value for key in keys)
+
         try:
             await client.start()
+            assert phase_values() == (3, 100, 100, 100)
             assert client.status.grid_power.value == 300
-            now += 15
+
+            # Update only L1 and the count before the first scheduled read.
+            now = 101
+            await lab.control(phase_count=3)
+            await eventually(lambda: client.status.readings["phases"].received_at == now)
+            gx.publish("N/aabbccddeeff/system/0/Ac/Grid/L1/Power", '{"value": -400}')
+            await eventually(lambda: phase_values() == (3, -400, 100, 100))
+            assert client.status.grid_power.value == -200
+            now = 115
             assert not client.status.blockers
             now += 0.1
             assert "soc" in client.status.blockers
             assert client.status.readings["soc"].state == "stale"
             assert client.status.readings["soc"].value is None
-            gx.publish(f"N/aabbccddeeff/{grid}/L1/Power", '{"value": -400}')
-            await eventually(lambda: client.status.grid_power.value == -200)
             now = 220
+            assert client.status.grid_power.value == -200
             assert client.status.grid_power.received_at == 100
             now += 0.1
+            assert phase_values() == (3, -400, None, None)
             assert client.status.grid_power.value is None
-            gx.publish(f"N/aabbccddeeff/{grid}/NumberOfPhases", '{"value":3}')
+
             await lab.control(grid=-120, battery=50)
-            await eventually(lambda: client.status.grid_power.value == -120)
+            await eventually(lambda: phase_values() == (3, -40, -40, -40))
+            assert client.status.grid_power.value == -120
             assert client.status.readings["battery_power"].value == 50
             await lab.control(phase_loss=True)
-            await eventually(lambda: client.status.grid_power.value is None)
-            assert client.status.readings["meter_power"].value == -120
-            gx.publish(f"N/aabbccddeeff/{grid}/NumberOfPhases", '{"value":1}')
-            await lab.control(phase_loss=False)
-            await eventually(lambda: client.status.readings["L2"].value == -40)
+            await eventually(lambda: phase_values() == (3, -40, None, -40))
+            assert client.status.readings["L2"].state == "removed"
             assert client.status.grid_power.value is None
+            assert client.status.readings["meter_power"].value == -120
+
+            await lab.control(phase_count=1)
+            await eventually(lambda: phase_values() == (1, -40, None, -40))
+            await lab.control(phase_loss=False)
+            await eventually(lambda: phase_values() == (1, -40, -40, -40))
+            assert client.status.grid_power.value is None
+            # A normal refresh must still report the mismatch after L2 returns.
+            now += 5
+            await eventually(lambda: all(
+                client.status.readings[key].received_at == now for key in keys
+            ))
+            assert phase_values() == (1, -40, -40, -40)
+            assert client.status.grid_power.value is None
+            assert client.status.readings["meter_power"].value == -120
+
+            now += 1
+            await lab.control(phase_count=3, grid=450)
+            await eventually(lambda: phase_values() == (3, 150, 150, 150))
+            assert client.status.grid_power.value == 450
+            assert client.status.grid_power.received_at == now
+            assert not any(path.startswith("W/") for _, path in traffic(lab))
         finally:
             await client.stop()
 

@@ -45,10 +45,38 @@ channels. `restart=True` resets RAM overrides. Exercise delayed, rejected
 and silent writes separately. Both silence of the whole GX and a broker
 outage cancel pending delayed writes, so test a late echo before either fault.
 
+### Reproduce a phase mismatch
+
+In [the session tests](../../dev/gx/tests/test_session.py),
+`test_grid_only_uses_all_confirmed_fresh_phases_and_preserves_receipt_age`
+keeps a three-phase binding. A partial L1 update leaves the sum dated at
+the oldest contributing phase. With the count and L1 still fresh, L2 and
+L3 remain usable at 120 seconds and expire just beyond it.
+
+Use `await lab.control(phase_count=1)` to change the advertised count while
+L2 is missing. A single injected notification can be overwritten by the
+next routine read. The simulator keeps the count independent of its three
+power reports so the mismatch survives that read. After restoring L2,
+wait for the count and all three readings, then check again after a
+refresh. Three −40 W readings and a separate −120 W meter still leave the
+bound sum unavailable. Restore `phase_count=3` with fresh power reports
+and verify the sum and receipt time. The [emulator test](../../dev/gx/tests/test_emulator.py)
+`test_controls_validate_a_batch_before_applying_it` checks that this fault
+leaves the dashboard state unchanged and an invalid count rejects the whole batch.
+
+### Resume a held plan read
+
+A full simulator refresh can deliver SOC before the last ESS guard. In
+[HA SOC replay](../../tests/test_gx_soc_replay.py), `wait_for_restore_readings`
+waits for the expected SOC, no guard conflicts and all required readings
+before releasing the plan. Waiting for SOC alone can trip the watchdog when
+the other readings are still stale. The plan itself can still block dispatch.
+
 ## Verification
 
-Subscribe before HA setup using `record_gx` or `writes` from
-[replay tests](../../tests/test_gx_replay.py). Use `traffic` from
+Subscribe before HA setup using `record_gx` from
+[replay tests](../../tests/test_gx_replay.py). Use `record_writes` or its
+`writes` fixture for commands alone. Use `traffic` from
 [protocol tests](../../dev/gx/tests/test_protocol.py) to count broker ingress
 once. Inspect read requests (`R/`), writes (`W/`) and reports (`N/`)
 separately. Wait for bounded observable conditions and check for extra writes

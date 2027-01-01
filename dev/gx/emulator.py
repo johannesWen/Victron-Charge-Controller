@@ -35,6 +35,8 @@ def is_number(value):
 def valid_control(key, value):
     if key == "firmware":
         return isinstance(value, str)
+    if key == "phase_count":
+        return type(value) is int and value in (1, 3)
     if key in ("soc", "grid", "battery", "pv"):
         return is_number(value) and (key != "soc" or 0 <= value <= 100)
     if key in ("dess", "online", "mqtt_outage", "lost_soc", "phase_loss", "restart"):
@@ -101,8 +103,12 @@ class Emulator:
         restart = changes.pop("restart", False)
         was_online = self.state["online"]
         sample = changes.pop("sample", None)
+        phase_count = changes.pop("phase_count", None)
         self.state.update(changes)
         updates = self.telemetry(changes)
+        if phase_count is not None:
+            # Advertise topology independently of L1–L3, including on later reads.
+            updates["system/0/Ac/Grid/NumberOfPhases"] = phase_count
         for key, path in (("lost_soc", SOC), ("phase_loss", PHASES[1])):
             if self.state[key]:
                 updates.pop(path, None)

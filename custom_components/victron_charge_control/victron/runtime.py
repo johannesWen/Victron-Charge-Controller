@@ -1,6 +1,6 @@
 """Home Assistant lifecycle and actions for a bound GX."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 import logging
 from pathlib import Path
@@ -160,7 +160,8 @@ class GXRuntime:
         self.entry = entry
         self.migration_pending = not is_gx_entry(entry) or bool(entry.data.get("migration_pending"))
         self._client = GXClient(
-            entry.data, on_report=self._report, on_auth_failed=lambda: entry.async_start_reauth(hass)
+            entry.data, on_report=self._report, on_replay=self._replay,
+            on_auth_failed=lambda: entry.async_start_reauth(hass),
         )
         self.last_communication: datetime | None = None
         self.battery_power_configured = False
@@ -237,6 +238,12 @@ class GXRuntime:
     async def adopt_hold(self, target: dict) -> bool:
         """Never transfer a reviewed release to a different GX or actuator."""
         return target == self._target and await self.control.adopt_hold()
+
+    def _replay(self, reports: Sequence[tuple[str, Reading]]) -> None:
+        if self.coordinator:
+            self.coordinator.gx_replay_soc(
+                (path, reading) for path, reading in reports if path in (ROLES["soc"].path, self._minimum_path)
+            )
 
     def _report(self, path: str, reading: Reading) -> None:
         self._reports += 1
@@ -334,9 +341,9 @@ class GXRuntime:
         if self.migration_pending:
             return
         generation = self._client.generation
-        for session, path, reading in self._startup_soc:
-            if session == generation:
-                coordinator.gx_report(path, reading)
+        coordinator.gx_replay_soc(
+            (path, reading) for session, path, reading in self._startup_soc if session == generation
+        )
         self._startup_soc.clear()
         self._ready = True
         self.control.tick()

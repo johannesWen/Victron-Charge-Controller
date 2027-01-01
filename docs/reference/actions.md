@@ -25,11 +25,11 @@ Use the following actions in automations or **Developer Tools → Actions**.
 | `victron_charge_control.set_slot_action` | Set one exact current/future priced interval using aware `start_time` and `action`: `idle`, `charge`, `pv_charge`, or `discharge`. Invalid, unpriced, or past targets are rejected without changing the schedule. |
 | `victron_charge_control.set_blocked_charging_hours` | Replace the list of charging-blocked hours. |
 | `victron_charge_control.set_blocked_discharging_hours` | Replace the list of discharging-blocked hours. |
-| `victron_charge_control.set_fixed_plan_hour` | Set a plan hour to `charge`, `pv_charge`, `discharge`, or `idle`. Creates the plan if needed. |
+| `victron_charge_control.set_fixed_plan_hour` | Set a template hour to `charge`, `pv_charge`, `discharge` or `idle`. Creates the plan if needed. Applied hours stay in place until [reapplication](../operating-guides/fixed-plans.md). |
 | `victron_charge_control.set_fixed_plan_name` | Set a plan name, up to 10 characters. Creates the plan if needed. An empty value clears the name. |
 | `victron_charge_control.add_fixed_plan` | Create a new empty fixed plan. |
 | `victron_charge_control.remove_fixed_plan` | Delete a fixed plan (deactivates it first when active). |
-| `victron_charge_control.calculate_schedule` | Recalculate the automatic schedule from EPEX Spot prices. |
+| `victron_charge_control.calculate_schedule` | Recalculate in Auto with available EPEX Spot prices. Reapplies the active fixed plan on success. |
 | `victron_charge_control.clear_schedule` | Clear scheduled and blocked hours. An active fixed plan still applies. |
 
 ## GX control actions

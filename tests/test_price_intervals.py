@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import event
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -23,6 +24,7 @@ from custom_components.victron_charge_control.sensor import ChargePlanSensor, Sc
 from custom_components.victron_charge_control.services import SCHEMA_SET_SLOT_ACTION, async_setup_services
 from tests.conftest import MockConfigEntry, MockState
 from tests.slots import utc_slot
+from tests.test_tariffs import PLAN, priced_actions, select_mode, start_hass  # noqa: F401
 
 DAY = "2026-05-02"
 START = datetime(2026, 5, 2, 10, tzinfo=timezone.utc)
@@ -913,6 +915,43 @@ def test_full_toggle_cycle_uses_last_daily_edit_with_active_fixed_plan(controlle
     controller.set_active_fixed_plan(None)
     assert controller.discharge_hours == [utc_slot(DAY,10,minute,15) for minute in (0,15,30,45)]
     assert controller.charge_hours == controller.pv_charge_hours == []
+
+
+@pytest.mark.parametrize(("mode", "first"), [(MODE_AUTO, "charge"), (MODE_MANUAL, "idle")])
+async def test_replan_timer_publishes_and_restores_plan(start_hass, monkeypatch, mode, first):
+    """Dispatch the actual HA time listener so HA decides how to execute the replan."""
+    monkeypatch.setattr(dt_util, "DEFAULT_TIME_ZONE", ZoneInfo("Europe/Berlin"))
+    monkeypatch.setattr(dt_util, "now", lambda: dt_util.as_local(START))
+    async with start_hass(0, 0, "5", with_intervals=True) as (hass, coordinator):
+        await select_mode(hass, mode)
+        slots = [item for item in hass.states.get(PLAN).attributes["plan"] if "price" in item]
+        for slot, action in zip(slots, ["discharge", "pv_charge"], strict=True):
+            await hass.services.async_call(DOMAIN, "set_slot_action", {
+                "start_time": slot["start_time"], "action": action,
+            }, blocking=True)
+
+        # Capture the scheduled point, leaving HA's local-time dispatcher intact.
+        with (
+            patch.object(event, "async_track_point_in_utc_time") as schedule,
+            patch.object(dt_util, "utcnow", return_value=START),
+        ):
+            await hass.services.async_call("text", "set_value", {
+                "entity_id": f"text.{DOMAIN}_replan_hours", "value": "7, 18",
+            }, blocking=True)
+            _, job, due = schedule.call_args.args
+            assert dt_util.as_local(due).hour == 18
+            await coordinator.async_refresh()
+            await hass.async_block_till_done()
+            assert priced_actions(hass) == ["discharge", "pv_charge"]
+
+            monkeypatch.setattr(dt_util, "now", lambda: dt_util.as_local(due))
+            with patch.object(event, "time_tracker_utcnow", return_value=dt_util.as_utc(due)):
+                hass.async_run_hass_job(job, due)
+        await hass.async_block_till_done()
+        assert priced_actions(hass) == [first, "pv_charge"]
+
+    async with start_hass(0, 0, "5", with_intervals=True) as (hass, _):
+        assert priced_actions(hass) == [first, "pv_charge"]
 
 
 @pytest.mark.parametrize("reset_before_restart", [False, True])

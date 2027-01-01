@@ -266,8 +266,9 @@ class Control:
         self._saved = record
         return True
 
-    def finish_restore(self) -> None:
-        """Allow normal safety checks only after all persisted evidence is loaded."""
+    def finish_restore(self, *, price_unavailable: bool) -> None:
+        """Apply the price guard before the first tick can clean up restored RAM."""
+        self._targets = Targets(price_unavailable=price_unavailable)
         self._restoring = False
         self.tick()
 
@@ -683,9 +684,12 @@ class Control:
             self._last_notice = notice
             self._notify()
 
-    def select(self, mode: str, targets: Targets = Targets()) -> bool:
+    def select(self, mode: str, targets: Targets | None = None) -> bool:
         """Select an operating mode independently of deliberate latch release."""
         if mode == MODE_OFF:
+            # Off still receives price updates. Shutdown has no new decision.
+            if targets is not None:
+                self._targets = targets
             if self.mode != MODE_OFF:
                 self._stop()
         elif (
@@ -699,7 +703,7 @@ class Control:
                 # A cleanup echo does not confirm the next active request.
                 self.commands.cancel()
             self.mode = mode
-            self._targets = targets
+            self._targets = targets or Targets()
         self.tick()
         return self.mode == mode
 

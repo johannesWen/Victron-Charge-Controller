@@ -1,6 +1,6 @@
 [project]
-site_name = "Victron Charge Control · v3.0.0 candidate"
-site_description = "Install, configure, and operate Victron Charge Control in Home Assistant."
+site_name = "Victron Charge Controller · v3.0.0 candidate"
+site_description = "Install Victron Charge Controller in Home Assistant, upgrade from v2 and operate a local GX."
 site_url = "https://johanneswen.github.io/Victron-Charge-Controller/"
 repo_url = "https://github.com/johannesWen/Victron-Charge-Controller"
 nav = [
@@ -8,18 +8,18 @@ nav = [
   { "Stable v2.5.0 guide" = "https://github.com/johannesWen/Victron-Charge-Controller/blob/v2.5.0/docs/index.md" },
   { "Getting started" = [
     { Installation = "getting-started/installation.md" },
-    { "Upgrade and rollback" = "getting-started/migration.md" },
+    { "Upgrade from v2 and roll back" = "getting-started/migration.md" },
     { "Initial setup" = "getting-started/setup.md" },
     { "Verify your setup" = "getting-started/verify.md" },
   ] },
   { "Operating guides" = [
     { "Choose a control mode" = "operating-guides/choose-a-control-mode.md" },
+    { "Fixed plans" = "operating-guides/fixed-plans.md" },
     { "Relative Auto Mode" = "operating-guides/relative-auto-mode.md" },
     { "Battery Power Control" = "operating-guides/battery-power-control.md" },
     { "Grid Consumer" = "operating-guides/grid-consumer.md" },
     { "Battery and Solar Control" = "operating-guides/battery-and-solar-control.md" },
     { "Disable Discharge" = "operating-guides/disable-discharge.md" },
-    { "Fixed plans" = "operating-guides/fixed-plans.md" },
     { "EPEX price formulas" = "operating-guides/epex-price-formulas.md" },
     { "Solcast forecasts" = "operating-guides/solcast-forecasts.md" },
     { "Cost and energy tracking" = "operating-guides/cost-and-energy-tracking.md" },

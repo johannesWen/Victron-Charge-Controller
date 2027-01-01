@@ -43,5 +43,6 @@ Change these values through the dashboard or Home Assistant entities.
 | Reduced Max Grid Feed-in | 0 W |
 | Blocked Charging Hours | 18-23 |
 | Blocked Discharging Hours | 15-17 |
+| [Replan Hours](../operating-guides/fixed-plans.md#replan-hours) | 18:00 Home Assistant local time |
 
 See [Grid setpoints](grid-setpoints.md) for how these settings affect the power target.

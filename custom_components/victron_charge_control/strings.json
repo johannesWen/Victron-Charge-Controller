@@ -17,7 +17,7 @@
       },
       "pairing": {
         "title": "Pair Victron Charge Control",
-        "description": "Open the MQTT pairing window on the GX at {host}, then continue while the window is open. Pairing creates a token for this controller. If MQTT is disabled, the GX may enable it in paired devices only mode.",
+        "description": "Open the MQTT pairing window on the GX at {host}, then continue while the window is open. Pairing creates a revocable token for this controller. If MQTT is disabled, the GX may enable MQTT access for paired devices only.",
         "data": {
           "https_port": "HTTPS pairing port"
         }
@@ -35,7 +35,7 @@
       },
       "review": {
         "title": "2 of 5 · Review GX capabilities",
-        "description": "Check **{model}** · **{installation_id}** · Venus OS **{firmware}** at **{host}:{port}**. Setup only reads the GX.\n\n**GX services** · {services}\n\n**Setup blockers** · {blockers}\n\n**ESS checks** · {guards}\n\n{details_start}Technical details and GX readings{details_body}\n\nPositive grid power means import. Positive battery power means charging. Missing or invalid optional readings disable their respective features.\n\n{capabilities}\n\n{details_end}",
+        "description": "Check **{model}** · **{installation_id}** · Venus OS **{firmware}** at **{host}:{port}**. This capability check is read-only. It does not change ESS settings.\n\n**GX services** · {services}\n\n**Setup blockers** · {blockers}\n\n**ESS checks** · {guards}\n\n{details_start}Technical details and GX readings{details_body}\n\nPositive grid power means import. Positive battery power means charging. Missing or invalid optional readings disable their respective features.\n\n{capabilities}\n\n{details_end}",
         "data": {
           "settings": "Settings service instance",
           "hub4": "RAM override service instance",
@@ -96,8 +96,9 @@
       },
       "confirm": {
         "title": "5 of 5 · Confirm the controller settings",
-        "description": "**GX {installation_id}** · {security}\n\n{old_target}\n\n{services}\n\n{grid}\n\n**ESS checks** · {guards}\n\n**Power range** · {power} W · Idle ±{idle} W\n\n**SOC recovery** · {recovery}\n\n**Prices**\n\n{prices}\n\n**External inputs**\n\n{inputs}\n\nNew, migrated and replacement controllers start **Off**. Previous mode · {previous}. Resolve ESS conflicts before activation. After an upgrade, check Repairs for any previous discharge override or mode to review.",
+        "description": "**GX {installation_id}** · {security}\n\n{old_target}\n\n{services}\n\n**GX snapshot** · {checked_at} UTC. Saving checks the GX again.\n\n{grid}\n\n**ESS checks** · {guards}\n\n**Power range** · {power} W · Idle ±{idle} W\n\n**SOC recovery** · {recovery}\n\n**Prices**\n\n{prices}\n\n**External inputs**\n\n{inputs}\n\n**Control mode** · **{mode}**{migration}\n\nWith the same GX and control services, an active mode can resume with these limits after reload if cleanup and safety checks pass. New, migrated and replacement controllers stay **Off** until you choose a mode. Resolve ESS conflicts before activation.",
         "data": {
+          "refresh": "Refresh GX readings without saving",
           "resolved": "I verified the old GX and resolved its outstanding overrides"
         },
         "data_description": {
@@ -118,6 +119,7 @@
       "invalid_price_formula": "Use price, finite numbers, +, -, *, / and parentheses (up to 128 characters). Check for division by zero.",
       "tariff_changed": "This rate changed while the form was open. Submit again to apply your edit, or reopen the form to see the saved rate.",
       "invalid_host": "Enter a hostname or IP address without a port, path or credentials.",
+      "gx_checks_changed": "The ESS checks or control mode changed. Review them before saving. Conflicts allow monitoring only.",
       "gx_changed": "Available service instances changed. Review the current choices and confirm again.",
       "gx_missing": "Restore the required readings or select services with valid targets, then try again.",
       "gx_minimum_missing": "Restore the configured ESS minimum or disable recovery.",

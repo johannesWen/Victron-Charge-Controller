@@ -1,4 +1,4 @@
-"""Read-only GX setup.
+"""GX connection, pairing and read-only capability checks.
 
 Adapted from tomer-w/ha-victron-mqtt, custom_components/victron_mqtt/config_flow.py
 at 763a71b3e6260b3c0da63de2c004ea3f50402271. Copyright Tomer (tomer-w) and contributors,
@@ -8,7 +8,7 @@ to bind one installation, verify separate TLS pins and never downgrade.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import voluptuous as vol
 from homeassistant import data_entry_flow
@@ -23,6 +23,8 @@ from .discovery import discovered_host, valid_host
 from .metrics import ROLES, SERVICES, Reading, Reports
 from .trust import AuthenticationError, TrustError, pair, probe
 
+
+type ReviewStep = Literal["prices", "confirm", "save"]
 
 CONNECTION_FIELDS = {
     "host", "port", "security", "username", "password", "mqtt_pin", "https_pin",
@@ -50,6 +52,7 @@ class GXConfigFlow(ConfigFlow):
     _replace = False
     _firmware: str
     _reports: Reports
+    _service_choices: dict[str, str]
 
     async def async_step_ssdp(self, discovery_info: SsdpServiceInfo) -> ConfigFlowResult:
         """Treat SSDP as a hint only. MQTT must establish the actual identity."""
@@ -251,7 +254,7 @@ class GXConfigFlow(ConfigFlow):
             ),
         )
 
-    async def _validate(self, binding=None, *, final=False) -> ConfigFlowResult:
+    async def _validate(self, binding=None, *, next_step: ReviewStep = "prices") -> ConfigFlowResult:
         """Read the identity and release the validation session before review."""
         try:
             identity, reports = await inspect_gx(self._gx)
@@ -275,17 +278,33 @@ class GXConfigFlow(ConfigFlow):
         self._gx["installation_id"] = identity.installation_id
         self._firmware = identity.firmware
         self._model = identity.model
-        changed = binding is not None and self.source != "reauth" and any(
-            reports.instances(service) != self._reports.instances(service)
-            for service in SERVICES
-        )
+        changed = False
+        if binding is None:
+            self._service_choices = {}
+        elif self.source != "reauth":
+            binding = dict(binding)
+            saved = self._transport.get("binding", {})
+            for service, key in SERVICES.items():
+                previous = self._reports.instances(service)
+                current = reports.instances(service)
+                # A saved default or earlier explicit choice can differ from
+                # the sole detected instance. Remember it over repeated reviews.
+                if key in binding and (key in saved or key in self._service_choices or previous != [binding[key]]):
+                    self._service_choices[key] = binding[key]
+                if previous == current:
+                    continue
+                changed = True
+                choice = self._service_choices.get(key)
+                if choice == "none" or choice in current:
+                    binding[key] = choice
+                else:
+                    binding.pop(key, None)
+                    self._service_choices.pop(key, None)
         reports.known_guards.update(self._transport.get("runtime_guards", ()))
         if binding is not None:
             reports.known_guards.update(self._reports.known_guards)
         self._reports = reports
-        if changed:
-            return await self._review(changed=True)
-        return await self._review(binding, final=final)
+        return await self._review(binding, changed=changed, next_step=next_step)
 
     def _review_fields(self, binding) -> tuple[vol.Schema, dict]:
         """Return the editable choices and the complete selection for this snapshot."""
@@ -299,7 +318,9 @@ class GXConfigFlow(ConfigFlow):
         def add(key, options, default, *, visible=None):
             if key in saved and saved[key] not in options:
                 options.append(saved[key])
-            default = attempted.get(key, saved.get(key, default))
+            default = saved.get(key, default)
+            if attempted.get(key) in options:
+                default = attempted[key]
             if default is not vol.UNDEFINED:
                 defaults[key] = default
             if len(options) < 2:
@@ -401,18 +422,18 @@ class GXConfigFlow(ConfigFlow):
         lines.append("Phase total unavailable" if total is None else f"Phase total {total:g} W")
         return "\n\n".join(lines)
 
-    async def _review(self, binding=None, *, changed=False, final=False) -> ConfigFlowResult:
+    async def _review(self, binding=None, *, changed=False, next_step: ReviewStep = "prices") -> ConfigFlowResult:
         schema, selected = self._review_fields(binding)
         status = self._reports.status(selected)
         errors = {"base": "gx_changed"} if changed else {}
-        if binding is not None:
+        if binding is not None and not changed:
             if self.source == "reauth":
                 return self.async_update_reload_and_abort(self._entry, data=self._connection_data(selected))
             # _validate has checked that the candidates still match the reviewed GX.
             # Include the single-instance services that had no editable form field.
             errors.update(status.binding_errors(selected))
             if not errors:
-                return await self._reviewed(selected, final=final)
+                return await self._reviewed(selected, next_step=next_step)
 
         blockers = [
             f"Choose a {'RAM override' if key == 'hub4' else key} instance"
