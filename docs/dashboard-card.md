@@ -29,6 +29,12 @@ Choose a view in the card editor or with the `view` field:
 
 The screenshots show the v3 card with synthetic Home Assistant data. Every view shows the GX connection beside Help. Green means connected, red means disconnected and gray means the status is unavailable. A green icon can appear while control is blocked.
 
+## Controller status
+
+Select the title of any view to show **Desired action** and **Feed-in limit**. Select it again to hide the details. This only changes the display. The compact header hides **Idle** and **Default**. It still shows active requests, including SOC recovery targets, and a reduced feed-in limit. A dash means the value is unavailable or blocked. Open [Controller messages](#controller-messages) for details.
+
+**Idle** means the controller is requesting neither charge nor discharge. Power can still flow. **Off** identifies the control mode. **Default** describes the controller's feed-in status. The GX can still have a [reduced limit](reference/grid-setpoints.md#grid-and-feed-in-limits). To check the device setting, expand **GX status** in Overview and read **Observed** for **Maximum feed-in**.
+
 ## Controller messages
 
 A yellow triangle indicates warnings such as paused SOC recovery, pending cleanup or an unavailable feed-in price. A red exclamation mark indicates errors such as a safety stop, GX disconnection or a failed service call. Both icons can appear together. They pulse gently unless reduced motion is enabled.
@@ -50,7 +56,7 @@ Once the fault is resolved and cleanup is complete, the stop remains latched. An
 
 <figure markdown="1">
 
-![Overview with Force Charge and Battery Power Control selected, a 5,000 W Grid Setpoint and GX status expanded](assets/screenshots/overview_card.png)
+![Overview with the title expanded to show Charging and Default, Force Charge and Battery Power Control selected, a 5,000 W Grid Setpoint and GX status expanded](assets/screenshots/overview_card.png)
 
 <figcaption>The GX reports a 5,000 W RAM setting. The meters show 4,200 W of grid import and 1,200 W of battery charging.</figcaption>
 </figure>
