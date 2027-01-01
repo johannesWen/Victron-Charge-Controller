@@ -50,6 +50,7 @@ class GXConfigFlow(ConfigFlow):
     _replace = False
     _firmware: str
     _reports: Reports
+    _service_choices: dict[str, str]
 
     async def async_step_ssdp(self, discovery_info: SsdpServiceInfo) -> ConfigFlowResult:
         """Treat SSDP as a hint only. MQTT must establish the actual identity."""
@@ -276,18 +277,27 @@ class GXConfigFlow(ConfigFlow):
         self._firmware = identity.firmware
         self._model = identity.model
         changed = False
-        if binding is not None and self.source != "reauth":
+        if binding is None:
+            self._service_choices = {}
+        elif self.source != "reauth":
             binding = dict(binding)
+            saved = self._transport.get("binding", {})
             for service, key in SERVICES.items():
                 previous = self._reports.instances(service)
                 current = reports.instances(service)
+                # A saved default or earlier explicit choice can differ from
+                # the sole detected instance. Remember it over repeated reviews.
+                if key in binding and (key in saved or key in self._service_choices or previous != [binding[key]]):
+                    self._service_choices[key] = binding[key]
                 if previous == current:
                     continue
                 changed = True
-                # A formerly unique instance was automatic. Keep explicit
-                # choices still offered, including opting out of a GX meter.
-                if binding.get(key) != "none" and (len(previous) < 2 or binding.get(key) not in current):
+                choice = self._service_choices.get(key)
+                if choice == "none" or choice in current:
+                    binding[key] = choice
+                else:
                     binding.pop(key, None)
+                    self._service_choices.pop(key, None)
         reports.known_guards.update(self._transport.get("runtime_guards", ()))
         if binding is not None:
             reports.known_guards.update(self._reports.known_guards)

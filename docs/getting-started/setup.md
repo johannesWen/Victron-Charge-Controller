@@ -48,7 +48,7 @@ Review the GX identity, security, sources, prices, limits and **Control mode**. 
 
 When you use the phase sum, a missing phase makes that sum unavailable. An unknown ESS check means the GX did not provide usable evidence. A conflict such as **Dynamic ESS enabled** means another control setting needs attention. Resolve unknown checks and conflicts before activation. You can save for monitoring while control is blocked.
 
-Saving rechecks the GX and HA inputs. Changed service instances return you to step 2. Check any newly offered choices and the values carried forward. If the ESS checks or control mode change, review step 5 again.
+Saving rechecks the GX and HA inputs. Changed service instances return you to step 2. If a second meter appears, confirm your explicit choice or select a meter if the wizard had picked one automatically. Check the other values carried forward. If the ESS checks or control mode change, review step 5 again.
 
 - **Same GX and control services.** An active mode can resume with the new limits after reload if cleanup and safety checks pass. For example, suppose Force Charge requests 3,000 W and you lower the power range to 1,234 W. After resetting the old RAM target, the controller can resume Force Charge and request 1,234 W. Select Off first if you want control to stay Off.
 - **New or replacement target.** Control starts Off. Changing the GX, Settings instance or RAM override instance requires checking the original target for outstanding overrides. Cleanup cannot transfer to the replacement.

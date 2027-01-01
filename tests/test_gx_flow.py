@@ -799,6 +799,69 @@ async def test_new_candidate_before_submit_requires_review(flow_hass, gx):
 
 
 @pytest.mark.parametrize("gx", [{
+    "reports": {"grid/7/Ac/Power": -125}, "omit": ["grid/30/Ac/Power"],
+}], indirect=True)
+@pytest.mark.parametrize("saved_meter", ["none", "30"])
+async def test_reconfigure_keeps_explicit_meter_when_another_appears_at_save(controller_hass, gx, saved_meter):
+    hass = controller_hass
+    hass.states.async_set("sensor.epex_spot", "5", {"unit_of_measurement": "ct/kWh"})
+    binding = {
+        "settings": "0", "hub4": "0", "meter": saved_meter,
+        "grid_source": "phases", "phase_count": "3", "recovery": False,
+    }
+    entry = gx_entry(gx, binding=binding, epex_spot_entity="sensor.epex_spot")
+    await hass.config_entries.async_add(entry)
+    manager = hass.config_entries.flow
+    form = await manager.async_init(DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id})
+    flow_id = form["flow_id"]
+    review = await manager.async_configure(flow_id, {})
+    assert review["data_schema"]({})["meter"] == saved_meter
+    choices = {"meter": "7", "grid_source": "meter"}
+    await manager.async_configure(flow_id, choices)
+    await manager.async_configure(flow_id, {"epex_spot_entity": "sensor.epex_spot"})
+    confirm = await manager.async_configure(flow_id, {})
+    assert "meter 7 · -125 W" in confirm["description_placeholders"]["grid"]
+
+    await gx.control(grid=300)
+    retry = await manager.async_configure(flow_id, {})
+    assert retry["step_id"] == "review" and retry["errors"] == {"base": "gx_changed"}
+    assert retry["data_schema"]({}) == {**choices, "phase_count": "3"}
+    assert entry.data["binding"] == binding
+    assert (await finish_review(hass, flow_id))["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    assert entry.data["binding"] == {**binding, **choices}
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
+
+
+@pytest.mark.skipif(not which("mosquitto") or not which("mosquitto_passwd"), reason="GX simulator requires Mosquitto")
+async def test_explicit_meter_survives_two_candidate_changes(controller_hass):
+    hass = controller_hass
+    hass.states.async_set("sensor.epex_spot", "5", {"unit_of_measurement": "ct/kWh"})
+    manager = hass.config_entries.flow
+    reports = [("grid/30/Ac/Power", 300)]
+    async with simulator(
+        reports={"grid/7/Ac/Power": -125}, omit=["grid/30/Ac/Power"], sync_reports=reports,
+    ) as gx:
+        review = await gx_review(hass, gx)
+        flow_id = review["flow_id"]
+        assert "Choose a meter instance" in review["description_placeholders"]["blockers"]
+        reports.clear()
+        retry = await manager.async_configure(flow_id, {"meter": "7", "grid_source": "meter"})
+        assert retry["errors"] == {"base": "gx_changed"}
+        assert retry["data_schema"]({})["meter"] == "7"
+        await manager.async_configure(flow_id, {})
+        await manager.async_configure(flow_id, {"epex_spot_entity": "sensor.epex_spot"})
+        confirm = await manager.async_configure(flow_id, {})
+        assert "meter 7 · -125 W" in confirm["description_placeholders"]["grid"]
+        await gx.control(grid=300)
+        retry = await manager.async_configure(flow_id, {})
+        assert retry["errors"] == {"base": "gx_changed"}
+        assert retry["data_schema"]({})["meter"] == "7"
+        assert not hass.config_entries.async_entries(DOMAIN)
+        assert not any(path.startswith("W/") for _, path in traffic(gx))
+
+
+@pytest.mark.parametrize("gx", [{
     "reports": {
         "grid/7/Ac/Power": -125,
         "settings/0/Settings/CGwacs/BatteryLife/MinimumSocLimit": 15,
