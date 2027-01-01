@@ -35,6 +35,26 @@ window.messageResults = (async () => {
   };
   try {
     await refresh();
+    const title = root.querySelector('button.header-title');
+    const details = root.querySelector('#status-details');
+    const values = () => [...details.querySelectorAll('dd')].map(dd => dd.innerText).join('/');
+    const updateSensors = async (action, feedIn) => {
+      card.hass = { ...card.hass, states: {
+        ...card.hass.states,
+        'sensor.garage_desired_action': { state: action },
+        'sensor.garage_grid_feed_in_status': { state: feedIn },
+      } };
+      await card.updateComplete;
+    };
+    title.click();
+    await card.updateComplete;
+    await updateSensors('charge', 'Price unavailable');
+    assert(values() === 'Charging/—' && root.querySelector('dialog').textContent.includes('Price unavailable'),
+      'a price outage leaves the valid request visible');
+    await updateSensors('blocked', 'reduced');
+    assert(values() === '—/Reduced' && root.querySelector('dialog').textContent.includes('Action blocked'),
+      'a blocked request leaves the reduced limit visible');
+    await updateSensors('idle', 'default');
     const gx = () => root.querySelector('.fold');
     assert(!gx().open, 'GX status starts collapsed');
     gx().querySelector('summary').click();
@@ -66,6 +86,8 @@ window.messageResults = (async () => {
     assert(dialog.scrollWidth <= dialog.clientWidth, 'message dialog fits the viewport');
     assert(dialog.querySelector('a').getAttribute('href') === '/config/repairs', 'Repairs is reachable');
     assert(root.querySelector('.gx-connection').dataset.connected === 'true', 'a stop is distinct from a disconnect');
+    assert(!details.hidden && values() === 'Idle/Default' && root.querySelectorAll('.message-button ha-icon').length === 2,
+      'status details stay open beside both stop and cleanup indicators');
     status = online;
     await refresh();
     assert(!root.querySelector('.message-button') && dialog.open, 'no remaining alerts');

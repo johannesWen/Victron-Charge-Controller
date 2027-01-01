@@ -26,12 +26,20 @@ target on the same line. The shared help dialog renders `_renderSetpoint`
 with `details: true` from the latest sensor state so changing terms, limits
 and missing data do not resize the card. Convert only the sensor state to
 watts. The [calculation terms and feedback source](backend-interfaces.md#entity-reads-and-writes)
-come from separate entities. Reserve space in the Overview header for longer
-action labels at narrow widths.
+come from separate entities.
+
+All five views use `_renderHeaderStatus` for the [read-only controller status](../../docs/dashboard-card.md#controller-status).
+The title toggles `_folds.header` on this card. Keep Idle and Default in the
+details and show active requests, recovery targets and reduced limits in
+the collapsed header. Preserve Off from `_gxMessages` independently of Idle.
+In the open details, use a dash for a missing or blocked value and keep the
+other value visible.
+On narrow cards, reserve space for long requests below the title when
+needed. Keep the message, GX and Help icons centered on the title row.
 
 Overview and Diagnostics use native `details` for GX status, Recent history and Saved recordings. Leave them closed by default. `willUpdate` captures the open state of each named section before a failed poll removes its contents. Restore only the selection when fresh evidence arrives. The [message](../../frontend/test/controller-messages.browser.html) and [chart](../../frontend/test/recording-chart.browser.html) fixtures check recovery.
 
-The [controls fixture](../../frontend/test/dashboard-controls.browser.html) exercises the built card at narrow widths. It checks Overview height across action changes, live calculation updates and focus on close. A Settings slider unlocks for one pointer gesture. Release without movement, cancellation, focus loss and changes to the underlying value or limits must discard the edit. Keyboard changes are previews until Enter. A failed price formula save retains the draft and an inline error, even after the header alert expires.
+The [controls fixture](../../frontend/test/dashboard-controls.browser.html) checks Overview header alignment across card widths, stable height across action changes, live calculation updates and focus on close. A Settings slider unlocks for one pointer gesture. Release without movement, cancellation, focus loss and changes to the underlying value or limits must discard the edit. Keyboard changes are previews until Enter. A failed price formula save retains the draft and an inline error, even after the header alert expires.
 
 On the automatic Plan page, Price and PV forecast place one `_renderPlanLegendButton` in the Today row for both days. `_renderPlanLegendDialog` combines shared action markers with the current chart's threshold lines or PV estimates. Keep History's inline legend separate. The [Plan tests](../../frontend/test/solar-card.test.mjs) cover
 `the Today row keeps the legend available when only tomorrow has prices`
@@ -39,7 +47,7 @@ and `PV view renders accessible forecasts on both days without prices or editabl
 
 ## Controller messages
 
-`_gxMessages` filters GX evidence through [the shared message and target lists](../../frontend/src/gx-evidence.mjs). `_headerState` adds card errors and sensor warnings. The header button and native dialog use the same current messages. Preserve both indicators for a stop with pending cleanup. A status refresh can remove the last message while the dialog is open. Keep the dialog open and return focus to Help if the trigger is gone on close. See the [message dialog browser test](../../frontend/test/controller-messages.browser.html) and [operator guide](../../docs/dashboard-card.md#controller-messages).
+`_gxMessages` filters GX evidence through [the shared message and target lists](../../frontend/src/gx-evidence.mjs). `_headerState` adds card errors and sensor warnings. The message button and native dialog use the same current messages. Preserve both indicators for a stop with pending cleanup. A status refresh can remove the last message while the dialog is open. Keep the dialog open and return focus to Help if the trigger is gone on close. See the [message dialog browser test](../../frontend/test/controller-messages.browser.html) and [operator guide](../../docs/dashboard-card.md#controller-messages).
 
 ## Rendering and lifetime
 

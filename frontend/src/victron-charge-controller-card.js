@@ -29,7 +29,7 @@ const MODE_META = {
 const ACTION_META = {
   unavailable: { label: 'Action unavailable' },
   blocked:     { label: 'Action blocked' },
-  idle:      { icon: 'mdi:pause-circle-outline', label: 'Idle' },
+  idle:      { label: 'Idle' },
   charge:    { icon: 'mdi:battery-charging',     label: 'Charging' },
   pv_charge: { icon: 'mdi:solar-power-variant',  label: 'PV Charging' },
   discharge: { icon: 'mdi:battery-arrow-down',   label: 'Discharging' },
@@ -45,8 +45,8 @@ const RECOVERY_PAUSE_REASONS = new Map([
 const FEED_IN_META = {
   'Price unavailable': { label: 'Price unavailable' },
   unavailable: { label: 'Feed-in unavailable' },
-  default: { icon: 'mdi:transmission-tower',          label: 'Default' },
-  reduced: { icon: 'mdi:transmission-tower-off',      label: 'Reduced' },
+  default: { label: 'Default' },
+  reduced: { label: 'Reduced' },
 };
 
 const WATTS_PER_UNIT = { mW: 0.001, W: 1, kW: 1000, MW: 1e6, GW: 1e9, TW: 1e12 };
@@ -3903,6 +3903,50 @@ class VictronChargeControllerCard extends LitElement {
     };
   }
 
+  _renderHeaderStatus(view, viewTitle, { action, chargingTarget, feedInStatus, messages }) {
+    const viewIcon = {
+      settings: 'mdi:battery-charging-wireless', overview: 'mdi:view-dashboard',
+      plan: 'mdi:calendar', history: 'mdi:chart-bar', diagnostics: 'mdi:stethoscope',
+    }[view];
+    const open = this._folds.header ?? false;
+    const actionLabel = chargingTarget ? `Recovery ${chargingTarget}` : ACTION_META[action]?.label ?? '—';
+    const actionTitle = chargingTarget ? `SOC recovery charging to ${chargingTarget}` : 'Desired action';
+    return html`
+      <button class="header-title" type="button" aria-expanded=${open} aria-controls="status-details"
+        aria-label=${`${viewTitle} · Controller status`} title="Controller status"
+        @click=${() => {
+          this._folds.header = !this._folds.header;
+          this.requestUpdate();
+        }}>
+        <ha-icon .icon=${viewIcon} aria-hidden="true"></ha-icon>
+        <span>${viewTitle}</span>
+        <ha-icon icon="mdi:chevron-down" aria-hidden="true"></ha-icon>
+      </button>
+      <div class="header-summary" role="status">
+        ${messages.off ? html`<strong title="Control off">Off</strong>` : nothing}
+        ${!open && !messages.off && action && action !== 'idle' ? html`
+          <strong data-action=${action} title=${actionTitle}>
+            <ha-icon .icon=${ACTION_META[action].icon} aria-hidden="true"></ha-icon>
+            <span>${actionLabel}</span>
+          </strong>` : nothing}
+        ${!open && feedInStatus === 'reduced' ? html`
+          <strong data-feed-in="reduced" title="Reduced feed-in limit">
+            <ha-icon icon="mdi:transmission-tower" aria-hidden="true"></ha-icon>
+            <span>Reduced <span class="feed-word">feed-in </span>limit</span>
+          </strong>` : nothing}
+      </div>
+      <dl id="status-details" ?hidden=${!open} aria-live="polite">
+        <div>
+          <dt>Desired action</dt>
+          <dd data-action=${action ?? nothing} title=${chargingTarget ? actionTitle : nothing}>${actionLabel}</dd>
+        </div>
+        <div>
+          <dt>Feed-in limit</dt>
+          <dd data-feed-in=${feedInStatus ?? nothing}>${FEED_IN_META[feedInStatus]?.label ?? '—'}</dd>
+        </div>
+      </dl>`;
+  }
+
   _messageIcon(type) {
     return html`<ha-icon class=${type + '-icon'} icon=${type === 'error' ? 'mdi:exclamation-thick' : 'mdi:alert'}
       aria-hidden="true"></ha-icon>`;
@@ -3970,38 +4014,15 @@ class VictronChargeControllerCard extends LitElement {
 
     const modeEntity = this._state('select', 'control_mode');
     const view = normalizeView(this.config.view);
-    const { action, feedInStatus, chargingTarget, messages } = this._headerState(modeEntity, view);
+    const header = this._headerState(modeEntity, view);
     const viewTitle = view[0].toUpperCase() + view.slice(1);
-    const viewIcon = {
-      settings: 'mdi:battery-charging-wireless', overview: 'mdi:view-dashboard',
-      plan: 'mdi:calendar', history: 'mdi:chart-bar', diagnostics: 'mdi:stethoscope',
-    }[view];
 
     return html`
       <ha-card>
         <div class="vcc-header" data-view=${view}>
-          <div class="header-main">
-            <div class="header-title">
-              <ha-icon .icon=${viewIcon}></ha-icon>
-              <span>${viewTitle}</span>
-            </div>
-            <div class="header-badges">
-              ${messages.off ? html`<div class="header-badge" data-control="off" title="Control off">Off</div>` : nothing}
-              ${feedInStatus ? html`
-                <div class="header-badge" data-feed-in=${feedInStatus}>
-                  <ha-icon .icon=${FEED_IN_META[feedInStatus].icon}></ha-icon>
-                  <span>${FEED_IN_META[feedInStatus].label}</span>
-                </div>` : nothing}
-              ${action ? html`
-                <div class="header-badge" data-action=${action}
-                  title=${chargingTarget ? `SOC recovery charging to ${chargingTarget}` : nothing}>
-                  <ha-icon .icon=${ACTION_META[action].icon}></ha-icon>
-                  <span>${chargingTarget ? `Recovery ${chargingTarget}` : ACTION_META[action].label}</span>
-                </div>` : nothing}
-            </div>
-          </div>
+          ${this._renderHeaderStatus(view, viewTitle, header)}
           <div class="header-help">
-            <span class="message-status" role="status">${this._renderMessageButton(messages)}</span>
+            <span class="message-status" role="status">${this._renderMessageButton(header.messages)}</span>
             ${this._renderGxConnection()}
             <button
               class="help-btn"
@@ -4015,7 +4036,7 @@ class VictronChargeControllerCard extends LitElement {
             </button>
           </div>
         </div>
-        ${this._renderMessageDialog(messages)}
+        ${this._renderMessageDialog(header.messages)}
         <div class="card-content">
           ${!modeEntity && view !== 'diagnostics' ? html`<div class="warning">Entities not found</div>`
             : view === 'diagnostics' ? this._renderDiagnosticsView()
@@ -4130,52 +4151,50 @@ class VictronChargeControllerCard extends LitElement {
 
       /* ── Header ────────────────────────────────── */
       .vcc-header {
-        display: flex; flex-wrap: wrap; container-type: inline-size;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        padding: 12px 16px 0;
+        display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px;
+        container: vcc-header / inline-size; padding: 12px 16px 0; color: var(--vcc-text);
       }
+      .vcc-header ha-icon { display: flex; flex: none; }
       .header-title {
-        display: flex; align-items: center; gap: 8px;
-        font-size: 1.0em; font-weight: 500; color: var(--vcc-text);
-        flex: 0 0 auto;
+        display: flex; align-items: center; gap: 6px; min-height: 36px;
+        padding: 0; border: 0; border-radius: 6px; background: none;
+        color: inherit; font: inherit; font-weight: 500; cursor: pointer;
       }
-      .header-title ha-icon { color: var(--vcc-accent); --mdc-icon-size: 22px; }
+      .header-title:hover { color: var(--vcc-accent); }
+      .header-title ha-icon:first-child { color: var(--vcc-accent); --mdc-icon-size: 22px; margin-right: 2px; }
+      .header-title ha-icon:last-child { color: var(--vcc-text2); --mdc-icon-size: 18px; }
+      .header-title[aria-expanded="true"] ha-icon:last-child { transform: rotate(180deg); }
 
-      .header-main {
-        flex: 1; min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px;
+      /* Fit one or two active labels in the height of the title button. */
+      .header-summary {
+        container: vcc-summary / inline-size; flex: 1; min-width: 0;
+        display: flex; align-items: center; justify-content: center; flex-wrap: wrap;
+        gap: 0 12px; font-size: 13px; line-height: 18px;
       }
-      .header-badges {
-        display: flex; align-items: center; gap: 4px; flex: 1 1 max-content; min-width: 0;
-        flex-wrap: wrap; justify-content: center;
+      .header-summary strong {
+        display: flex; align-items: center; justify-content: center; gap: 5px;
+        max-width: 100%; font-weight: 500; overflow-wrap: anywhere;
       }
-      /* Reserve the same row for short and long action labels. */
-      :where(.vcc-header[data-view="overview"]) .header-badges { flex-basis: 185px; min-height: 18px; }
-      .header-badges:not(:has(.header-badge)) { display: none; }
-      .header-badge {
-        display: flex; align-items: center; gap: 3px;
-        box-sizing: border-box; max-width: 100%; overflow-wrap: anywhere;
-        padding: 2px 5px; border-radius: 8px;
-        font-size: 11px; line-height: 1.2; font-weight: 500;
-        background: rgba(158,158,158,0.12); color: var(--vcc-text2);
+      .header-summary ha-icon { --mdc-icon-size: 16px; }
+      .vcc-header [data-action="charge"] { color: color-mix(in srgb, var(--vcc-success) 68%, var(--vcc-text)); }
+      .vcc-header [data-action="pv_charge"] { color: color-mix(in srgb, var(--vcc-pv-charge) 48%, var(--vcc-text)); }
+      .vcc-header :is([data-action="discharge"], [data-feed-in="reduced"]) {
+        color: color-mix(in srgb, var(--vcc-warning) 54%, var(--vcc-text));
       }
-      .header-badge[data-action="charge"]    { background: rgba(76,175,80,0.12);  color: var(--vcc-success); }
-      .header-badge[data-action="pv_charge"] { background: rgba(255,183,77,0.12); color: var(--vcc-pv-charge); }
-      .header-badge[data-action="discharge"] { background: rgba(255,152,0,0.12);  color: var(--vcc-warning); }
-      .header-badge[data-feed-in="default"]  { background: rgba(76,175,80,0.12);  color: var(--vcc-success); }
-      .header-badge[data-feed-in="reduced"]  { background: rgba(255,152,0,0.12);  color: var(--vcc-warning); }
-      .header-badge ha-icon { --mdc-icon-size: 11px; flex: none; }
-      .header-badge:is([data-action="idle"], [data-feed-in="default"], [data-control="off"]) {
-        padding: 1px 5px; font-size: 10px;
+      #status-details {
+        order: 2; flex: 1 0 100%; margin: 0; border-top: 1px solid var(--vcc-border);
+        padding-top: 6px; font-size: 14px; line-height: 1.4;
       }
-      .header-badge:is([data-action="idle"], [data-feed-in="default"]) ha-icon { display: none; }
+      #status-details div { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; }
+      #status-details dt { color: var(--vcc-text2); }
+      #status-details dd { margin: 0; font-weight: 500; text-align: right; }
+
       .gx-connection { --mdc-icon-size: 20px; color: var(--vcc-text2); }
       .gx-connection[data-connected="true"] { color: var(--vcc-success); }
       .gx-connection[data-connected="false"] { color: var(--vcc-error); }
 
       .header-help {
-        flex: 0 0 auto; gap: 4px;
+        flex: 0 0 auto; gap: 4px; margin-left: auto;
         display: flex; align-items: center;
       }
       .help-btn {
@@ -4186,16 +4205,34 @@ class VictronChargeControllerCard extends LitElement {
       .help-btn:hover { color: var(--vcc-accent); background: rgba(0,0,0,0.06); }
       .help-btn ha-icon { --mdc-icon-size: 20px; }
 
-      @container (max-width: 325px) {
-        .vcc-header[data-view="overview"] .header-main { display: contents; }
-        .vcc-header[data-view="overview"] .header-badges { order: 1; flex-basis: 100%; justify-content: flex-start; }
+      @container vcc-summary (max-width: 305px) {
+        .header-summary strong { font-size: 12px; gap: 3px; }
+        .header-summary ha-icon { --mdc-icon-size: 14px; }
       }
-      @container (max-width: 250px) {
-        .header-main { display: contents; }
-        .header-title { font-size: .9em; }
-        .header-title ha-icon { display: none; }
-        .header-badges { order: 1; flex-basis: 100%; justify-content: flex-start; }
-        .header-help { margin-left: auto; }
+      @container vcc-summary (max-width: 148px) {
+        .header-summary .feed-word { display: none; }
+      }
+      @container vcc-summary (max-width: 118px) {
+        .header-summary ha-icon { display: none; }
+      }
+      /* Leave room for both message icons and a long recovery target. */
+      @container (max-width: calc(274px + 6em)) {
+        .vcc-header:has(.message-button) .header-title[aria-expanded="false"] + .header-summary {
+          order: 1; flex-basis: 100%; min-height: 18px; margin-block: -4px;
+        }
+      }
+      @container (max-width: 335px) {
+        .header-title { font-size: .9375em; gap: 2px; }
+      }
+      @container (max-width: 310px) {
+        .vcc-header[data-view="diagnostics"] .header-title ha-icon:first-child { display: none; }
+      }
+      @container vcc-header (max-width: 280px) {
+        .header-title ha-icon:first-child,
+        .header-summary:has(strong + strong) :is(ha-icon, .feed-word) { display: none; }
+        .header-title[aria-expanded="false"] + .header-summary {
+          order: 1; flex-basis: 100%; min-height: 18px; margin-block: -4px;
+        }
       }
 
       /* ── Controller messages ──────────────────── */
@@ -4326,7 +4363,7 @@ class VictronChargeControllerCard extends LitElement {
       .setting-help-icon ha-icon { --mdc-icon-size: 20px; }
       .setting-help-icon:hover { background: rgba(3,155,229,0.12); }
       .setting-help-label:focus-visible, .setting-help-icon:focus-visible,
-      .vcc-help-close:focus-visible, .help-btn:focus-visible, .message-button:focus-visible {
+      .vcc-help-close:focus-visible, .help-btn:focus-visible, .message-button:focus-visible, .header-title:focus-visible {
         outline: 2px solid var(--vcc-help-color, #039be5); outline-offset: 3px;
       }
       @keyframes vcc-help-fade { from { opacity: 0; } to { opacity: 1; } }

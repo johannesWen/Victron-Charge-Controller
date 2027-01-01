@@ -165,18 +165,28 @@ test('A stalled GX status request cannot leave active control on screen indefini
   assert.match(card.render(), /mdi:lan-pending.*GX status unavailable/);
 });
 
-test('Healthy headers keep normal badges and only show the relevant message icons on changes', async t => {
-  const { card, states, prefix, calls } = await connectGx(t, { connected: true, mode: 'auto', latched: false });
+test('All five titles disclose Idle and Default without hiding controller messages or writing', async t => {
+  const { card, states, prefix, calls, templates } = await connectGx(t, { connected: true, mode: 'auto', latched: false });
   states[`sensor.${prefix}_grid_feed_in_status`] = { state: 'default' };
   states[`sensor.${prefix}_desired_action`] = { state: 'idle' };
   states[`sensor.${prefix}_fixed_plans`] = { state: 'ready' };
   const header = () => messageParts(card.render()).header;
+  const toggle = () => {
+    const title = templates.findLast(node => node.strings.join('').includes('aria-controls="status-details"'));
+    binding(title, '@click')();
+  };
   for (const view of ['overview', 'settings', 'plan', 'history', 'diagnostics']) {
     card.setConfig({ ...card.config, view });
     const online = { connected: true, mode: 'auto', latched: false };
     card._gxStatus = online;
-    assert.doesNotMatch(header(), /message-button/);
-    assert.match(header(), /<span>Default<\/span>[\s\S]*<span>Idle<\/span>/);
+    const collapsed = header();
+    assert.doesNotMatch(collapsed, /message-button/);
+    assert.match(collapsed, /aria-expanded=false[\s\S]*id="status-details" \?hidden=true/);
+    assert.doesNotMatch(collapsed.split('<dl')[0], /Idle|Default/);
+    toggle();
+    const expanded = header();
+    assert.match(expanded, /aria-expanded=true[\s\S]*id="status-details" \?hidden=false/);
+    assert.match(expanded, /Desired action<\/dt>[\s\S]*>Idle<\/dd>[\s\S]*Feed-in limit<\/dt>[\s\S]*>Default<\/dd>/);
 
     card._gxStatus = { ...online, warnings: { hold: 'GX setting unavailable' } };
     assert.match(header(), /Show messages, 1 warning[\s\S]*mdi:alert/);
@@ -188,8 +198,33 @@ test('Healthy headers keep normal badges and only show the relevant message icon
     card._gxStatus.cleanup = ['ram'];
     assert.match(header(), /Show messages, 1 error, 1 warning[\s\S]*mdi:exclamation-thick[\s\S]*mdi:alert/);
     assert.doesNotMatch(header(), /Pending cleanup/);
+    toggle();
+    assert.match(header(), /aria-expanded=false[\s\S]*mdi:exclamation-thick[\s\S]*mdi:alert/);
   }
   assert.deepEqual(calls, []);
+});
+
+test('The compact header shows active requests, reduced feed-in and Off independently', async t => {
+  const { card, states, prefix, renderAction } = await connectGx(t, { connected: true, mode: 'auto', latched: false });
+  const feed = { state: 'default' };
+  states[`sensor.${prefix}_grid_feed_in_status`] = feed;
+  const summary = (action, attributes) => messageParts(renderAction(action, attributes)).header.split('<dl')[0];
+  for (const [action, label] of [['charge', 'Charging'], ['discharge', 'Discharging'], ['pv_charge', 'PV Charging']]) {
+    const active = summary(action);
+    assert.ok(active.includes(label));
+    assert.doesNotMatch(active, /Default|Reduced/);
+  }
+  feed.state = 'reduced';
+  assert.match(summary('idle'), /Reduced feed-in limit/);
+  assert.doesNotMatch(summary('idle'), /Idle/);
+  assert.match(summary('charge', { soc_recovery_target: 20.5 }), /Recovery 20\.5%[\s\S]*Reduced feed-in limit/);
+  feed.state = 'Price unavailable';
+  assert.match(messageParts(renderAction('charge')).header, /Charging[\s\S]*mdi:alert/);
+  assert.doesNotMatch(summary('charge'), /Default|Reduced/);
+  feed.state = 'default';
+  card._gxStatus = { connected: true, mode: 'off', latched: false };
+  assert.match(summary('idle'), /Control off/);
+  assert.doesNotMatch(summary('charge'), /Charging/);
 });
 
 test('A service failure stays readable while the dialog is open and clears after expiry', async t => {
@@ -220,7 +255,7 @@ test('Unknown actions and unavailable feed-in prices appear only in the message 
     assert.doesNotMatch(messageParts(output).header, /Action unavailable|Price unavailable/);
     assert.match(output, /<span>Action unavailable<\/span>/);
     assert.match(output, /<span>Price unavailable<\/span>/);
-    assert.doesNotMatch(output, /private-action|<span>(Idle|Default)<\/span>/);
+    assert.doesNotMatch(output, /private-action|>(Idle|Default)</);
   }
   assert.match(renderAction('blocked'), /<span>Action blocked<\/span>/);
 });
@@ -389,7 +424,7 @@ test('Overview explains a missing GX minimum alongside a scheduled charge and cl
   const pausedAttributes = { soc_recovery_pause_reason: 'gx_minimum_unavailable' };
 
   const idle = renderAction('idle', { ...pausedAttributes, soc_recovery_target: null });
-  assert.match(idle, /<span>Idle<\/span>/);
+  assert.match(idle, />Idle<\/dd>/);
   assert.match(messageText(idle), pauseReason);
 
   const scheduledCharge = renderAction('charge', pausedAttributes);
@@ -417,7 +452,7 @@ test('Overview explains a missing battery SOC during startup until recovery resu
 
   states[`select.${prefix}_control_mode`] = { state: 'off', attributes: {} };
   const off = renderAction('idle', pausedAttributes);
-  assert.match(off, /<span>Idle<\/span>/);
+  assert.match(off, />Idle<\/dd>/);
   assert.doesNotMatch(off, /SOC recovery/);
 });
 

@@ -16,7 +16,12 @@ customElements.define('ha-card', class extends HTMLElement {
   connectedCallback() { this.style.display = 'block'; }
 });
 customElements.define('ha-icon', class extends HTMLElement {
-  connectedCallback() { this.style.cssText = 'display:inline-flex; width:var(--mdc-icon-size,24px); height:var(--mdc-icon-size,24px)'; }
+  constructor() {
+    super();
+    // HA renders an inline SVG icon inside the host's line box.
+    this.attachShadow({ mode: 'open' }).innerHTML = `<ha-svg-icon style="display:inline-flex; vertical-align:middle;
+      width:var(--mdc-icon-size,24px); height:var(--mdc-icon-size,24px)"></ha-svg-icon>`;
+  }
 });
 customElements.define('ha-switch', class extends HTMLElement {
   connectedCallback() { this.style.cssText = 'display:inline-block; width:48px; height:24px; flex:none'; }
@@ -122,8 +127,64 @@ window.controlResults = (async () => {
     const height = () => find('ha-card').getBoundingClientRect().height;
     await setTarget('idle', '0', { setting_w: 0 });
     const idleHeight = height();
+    const header = find('.vcc-header');
+    const statusButton = find('button.header-title');
+    const status = find('#' + statusButton.getAttribute('aria-controls'));
+    assert(statusButton.getAttribute('aria-expanded') === 'false' && !status.getClientRects().length
+      && !/Idle|Default/.test(header.innerText), 'Idle and Default start out of sight');
+    statusButton.focus();
+    statusButton.click();
+    await card.updateComplete;
+    const statusValues = () => [...status.querySelectorAll('dd')].map(value => value.innerText).join('/');
+    assert(statusButton.getAttribute('aria-expanded') === 'true' && status.getClientRects().length
+      && statusValues() === 'Idle/Default', 'the title reveals both values');
+    await setTarget('pv_charge', '0', { setting_w: 0 });
+    assert(statusValues() === 'PV Charging/Default' && !find('.header-summary').innerText.trim(),
+      'open details update in place without repeating the action in the title row');
+    statusButton.click();
+    await card.updateComplete;
+    assert(!status.getClientRects().length && find('.header-summary').innerText.includes('PV Charging')
+      && card.shadowRoot.activeElement === statusButton && calls.length === 2,
+      'closing restores the active request, keeps focus and sends no commands');
     await setTarget('charge', '500', { setting_w: 450, site_load_w: 100, limits_w: -50 });
     assert(height() === idleHeight && !find('.calculation-terms'), 'charging keeps Overview compact');
+    const centerY = element => {
+      const { top, height } = element.getBoundingClientRect();
+      return top + height / 2;
+    };
+    const headerIcons = card.shadowRoot.querySelectorAll('.header-title ha-icon, .header-help ha-icon');
+    assert(headerIcons.length === 6, 'Overview shows the view, disclosure, error, warning, GX and help icons');
+    const charging = card.hass;
+    card.hass = { ...charging, states: {
+      ...charging.states,
+      'select.garage_control_mode': { state: 'auto' },
+      'sensor.garage_desired_action': { state: 'charge', attributes: { soc_recovery_target: 20.5 } },
+      'sensor.garage_grid_feed_in_status': { state: 'reduced' },
+    } };
+    await card.updateComplete;
+    const labels = header.querySelectorAll('.header-summary strong');
+    assert(labels.length === 2 && labels[0].innerText.includes('Recovery 20.5%') && labels[1].innerText.includes('Reduced'),
+      'recovery and reduced feed-in remain visible alongside both message icons');
+    card.style.lineHeight = '1.5';
+    for (const width of [320, 375, 430, 540]) {
+      card.style.width = `${width}px`;
+      const titleY = centerY(find('.header-title span'));
+      for (const icon of headerIcons) {
+        assert(Math.abs(centerY(icon.shadowRoot.querySelector('ha-svg-icon')) - titleY) < 1,
+          `Overview icons align with the title at ${width}px`);
+      }
+      assert(header.scrollWidth <= header.clientWidth, `Overview header fits at ${width}px`);
+      for (const label of labels) {
+        assert(label.clientHeight === parseFloat(getComputedStyle(label).lineHeight),
+          `status labels stay whole at ${width}px`);
+      }
+      if (width === 540) assert(Math.abs(centerY(find('.header-summary')) - titleY) < 1,
+        'wide Overview keeps both statuses on the title row');
+    }
+    card.style.lineHeight = '';
+    card.style.width = '';
+    card.hass = charging;
+    await card.updateComplete;
     const titleButton = find('.section-header button[aria-label="Help for Grid Setpoint"]');
     const target = find('.section-header .setpoint-result strong');
     assert(target?.textContent === '500 W', 'only the capped target stays in the heading');
