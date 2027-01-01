@@ -1,4 +1,4 @@
-"""Read-only GX setup.
+"""GX connection, pairing and read-only capability checks.
 
 Adapted from tomer-w/ha-victron-mqtt, custom_components/victron_mqtt/config_flow.py
 at 763a71b3e6260b3c0da63de2c004ea3f50402271. Copyright Tomer (tomer-w) and contributors,
@@ -251,7 +251,7 @@ class GXConfigFlow(ConfigFlow):
             ),
         )
 
-    async def _validate(self, binding=None, *, final=False) -> ConfigFlowResult:
+    async def _validate(self, binding=None, *, next_step="prices") -> ConfigFlowResult:
         """Read the identity and release the validation session before review."""
         try:
             identity, reports = await inspect_gx(self._gx)
@@ -275,17 +275,24 @@ class GXConfigFlow(ConfigFlow):
         self._gx["installation_id"] = identity.installation_id
         self._firmware = identity.firmware
         self._model = identity.model
-        changed = binding is not None and self.source != "reauth" and any(
-            reports.instances(service) != self._reports.instances(service)
-            for service in SERVICES
-        )
+        changed = False
+        if binding is not None and self.source != "reauth":
+            binding = dict(binding)
+            for service, key in SERVICES.items():
+                previous = self._reports.instances(service)
+                current = reports.instances(service)
+                if previous == current:
+                    continue
+                changed = True
+                # A formerly unique instance was automatic. Keep explicit
+                # choices still offered, including opting out of a GX meter.
+                if binding.get(key) != "none" and (len(previous) < 2 or binding.get(key) not in current):
+                    binding.pop(key, None)
         reports.known_guards.update(self._transport.get("runtime_guards", ()))
         if binding is not None:
             reports.known_guards.update(self._reports.known_guards)
         self._reports = reports
-        if changed:
-            return await self._review(changed=True)
-        return await self._review(binding, final=final)
+        return await self._review(binding, changed=changed, next_step=next_step)
 
     def _review_fields(self, binding) -> tuple[vol.Schema, dict]:
         """Return the editable choices and the complete selection for this snapshot."""
@@ -299,7 +306,9 @@ class GXConfigFlow(ConfigFlow):
         def add(key, options, default, *, visible=None):
             if key in saved and saved[key] not in options:
                 options.append(saved[key])
-            default = attempted.get(key, saved.get(key, default))
+            default = saved.get(key, default)
+            if attempted.get(key) in options:
+                default = attempted[key]
             if default is not vol.UNDEFINED:
                 defaults[key] = default
             if len(options) < 2:
@@ -401,18 +410,18 @@ class GXConfigFlow(ConfigFlow):
         lines.append("Phase total unavailable" if total is None else f"Phase total {total:g} W")
         return "\n\n".join(lines)
 
-    async def _review(self, binding=None, *, changed=False, final=False) -> ConfigFlowResult:
+    async def _review(self, binding=None, *, changed=False, next_step="prices") -> ConfigFlowResult:
         schema, selected = self._review_fields(binding)
         status = self._reports.status(selected)
         errors = {"base": "gx_changed"} if changed else {}
-        if binding is not None:
+        if binding is not None and not changed:
             if self.source == "reauth":
                 return self.async_update_reload_and_abort(self._entry, data=self._connection_data(selected))
             # _validate has checked that the candidates still match the reviewed GX.
             # Include the single-instance services that had no editable form field.
             errors.update(status.binding_errors(selected))
             if not errors:
-                return await self._reviewed(selected, final=final)
+                return await self._reviewed(selected, next_step=next_step)
 
         blockers = [
             f"Choose a {'RAM override' if key == 'hub4' else key} instance"

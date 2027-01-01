@@ -12,8 +12,11 @@ from homeassistant.config_entries import (
     ConfigFlowResult,
     OptionsFlow,
 )
+from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import callback
 from homeassistant.helpers import selector
+from homeassistant.helpers.translation import async_translate_state
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_SOC_RECOVERY_OFFSET,
@@ -37,11 +40,13 @@ from .const import (
     DEFAULT_SOC_RECOVERY_TARGET_OFFSET,
     DEFAULT_SAFETY_STARTUP_GRACE_SECONDS,
     DOMAIN,
+    CONTROL_MODES,
     MODE_OFF,
     CONF_REPLAN_TARIFFS,
     TARIFF_FORMULAS,
 )
 from .epex import normalize_price_intervals
+from .migration import async_bind_entry, requires_manual_activation
 from .tariffs import validated_formula
 from .victron import is_gx_entry
 from .victron.config_flow import DETAILS_PLACEHOLDERS, GXConfigFlow
@@ -168,7 +173,9 @@ class _ControllerSettings:
                         user_input[key] = validated_formula(user_input[key])
                     except (TypeError, ValueError):
                         errors[key] = "invalid_price_formula"
-        if self._entry:
+        # A GX service change may send us back here with a draft. Keep
+        # comparing it against the rates originally shown to the operator.
+        if self._entry and (user_input is not None or retry or self._original_tariffs is None):
             unchanged = self._merge_tariffs(self._entry, user_input, errors)
             if user_input is not None:
                 user_input.update(unchanged)
@@ -184,7 +191,7 @@ class _ControllerSettings:
             step_id="prices", errors=errors,
             description_placeholders=DETAILS_PLACEHOLDERS.copy(),
             data_schema=self.add_suggested_values_to_schema(
-                schema, self._prices if retry else self._saved if user_input is None else user_input,
+                schema, user_input if user_input is not None else getattr(self, "_prices", self._saved),
             ),
         )
 
@@ -212,14 +219,12 @@ class _ControllerSettings:
             if not errors:
                 self._inputs = user_input
                 return await self.async_step_confirm()
-        current = user_input if user_input is not None else {**self._saved, **self._options}
-        if retry:
-            current = self._inputs
+        current = user_input if user_input is not None else getattr(self, "_inputs", {**self._saved, **self._options})
         fields = _sensor_fields(keys, CONF_GRID_POWER_ENTITY)
         if review_meters:
             fields[vol.Required("confirm_meters", default=False)] = bool
         for key, default, minimum in offsets:
-            fields[vol.Required(key, default=current.get(key, default))] = _NumberSelector(
+            fields[vol.Required(key, default=current.get(key, self._saved.get(key, default)))] = _NumberSelector(
                 selector.NumberSelectorConfig(min=minimum, max=MAX_RECOVERY_OFFSET, step=1)
             )
         for key, default, minimum in LIMITS:
@@ -268,16 +273,18 @@ class VictronChargeControlConfigFlow(_ControllerSettings, GXConfigFlow, domain=D
     VERSION = 1
     MINOR_VERSION = 3
 
-    async def _reviewed(self, binding: dict, *, final: bool) -> ConfigFlowResult:
-        if not final:
+    async def _reviewed(self, binding: dict, *, next_step: str) -> ConfigFlowResult:
+        if next_step == "prices":
             self._binding = binding
             return await self.async_step_prices()
         if retry := await self._check_inputs():
             return retry
+        if next_step == "confirm":
+            return self._show_confirmation()
+        if self._reports.status(binding).guards != self._shown_guards or self._review_modes() != self._shown_modes:
+            return self._show_confirmation(error="gx_checks_changed")
         data, options = self._settings(self._connection_data(binding))
         if self._entry and not is_gx_entry(self._entry):
-            from .migration import async_bind_entry
-
             data["legacy_meters"] = {
                 "import": self._saved.get(CONF_GRID_CONSUMPTION_ENTITY),
                 "export": self._saved.get(CONF_GRID_FEED_IN_ENERGY_ENTITY),
@@ -291,7 +298,7 @@ class VictronChargeControlConfigFlow(_ControllerSettings, GXConfigFlow, domain=D
             if self._new_target:
                 data["previous_mode"] = MODE_OFF
                 if not await prepare_replacement(self.hass, self._entry, data, resolved=self._resolved):
-                    return await self.async_step_confirm(error="replacement_blocked")
+                    return self._show_confirmation(error="replacement_blocked")
             return self.async_update_reload_and_abort(self._entry, data=data, options=options)
         self._abort_if_unique_id_configured()
         return self.async_create_entry(
@@ -305,11 +312,43 @@ class VictronChargeControlConfigFlow(_ControllerSettings, GXConfigFlow, domain=D
             return False
         return control_target(self._connection_data(self._binding)) != control_target(self._saved)
 
-    async def async_step_confirm(self, user_input=None, *, error=None):
-        if user_input is not None:
-            self._resolved = user_input.get("resolved", False)
-            return await self._validate(self._binding, final=True)
+    async def async_step_confirm(self, user_input=None):
+        """Inspect the GX again after editing inputs and once more before saving."""
+        if user_input is None or user_input["refresh"]:
+            return await self._validate(self._binding, next_step="confirm")
+        self._resolved = user_input.get("resolved", False)
+        return await self._validate(self._binding, next_step="save")
+
+    def _mode_label(self, mode: str) -> str:
+        """Use the same mode names as the controller select."""
+        label = async_translate_state(self.hass, mode, "select", DOMAIN, "control_mode", None)
+        return label if label != mode else mode.replace("_", " ").title()
+
+    def _review_modes(self) -> tuple[str, str | None]:
+        """Keep current operation separate from an optional v2 resume offer."""
+        if not self._entry or self._new_target:
+            return MODE_OFF, None
+        if not is_gx_entry(self._entry) or requires_manual_activation(self._entry):
+            return MODE_OFF, self._saved.get("previous_mode")
+        coordinator = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id)
+        return (coordinator.control_mode if coordinator else STATE_UNAVAILABLE), None
+
+    def _migration_offer(self, previous: str | None) -> str:
+        if previous in CONTROL_MODES and previous != MODE_OFF:
+            return (
+                f"\n\n**Saved v2 mode** · **{self._mode_label(previous)}**. "
+                "Check Repairs for any old discharge override and the option to resume. "
+                "A forced mode needs extra confirmation."
+            )
+        if self._saved.get("migration_pending"):
+            return "\n\nCheck Repairs for any old discharge override."
+        return ""
+
+    def _show_confirmation(self, *, error=None):
         status = self._reports.status(self._binding)
+        self._shown_guards = status.guards
+        self._shown_modes = self._review_modes()
+        mode, previous = self._shown_modes
         buy = self._prices[CONF_EPEX_SPOT_ENTITY]
         sell = self._prices.get(CONF_EPEX_EXPORT_ENTITY, buy)
         prices = (
@@ -327,17 +366,22 @@ class VictronChargeControlConfigFlow(_ControllerSettings, GXConfigFlow, domain=D
         ]
         if self._inputs[CONF_USE_SOLCAST_FORECAST]:
             external.append("Solcast forecast")
+        fields = {vol.Required("refresh", default=False): bool}
+        if self._new_target:
+            fields[vol.Required("resolved", default=False)] = bool
         return self.async_show_form(
             step_id="confirm",
             errors={"base": error} if error else {},
-            data_schema=vol.Schema({vol.Required("resolved", default=False): bool} if self._new_target else {}),
+            data_schema=vol.Schema(fields),
             description_placeholders={
+                "checked_at": dt_util.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
                 "installation_id": self._gx["installation_id"],
                 "old_target": f"Previous GX · {self._saved['installation_id']}" if self._new_target else "",
                 "security": self._gx["security"],
                 "power": str(self._inputs[CONF_POWER_LIMIT]),
                 "idle": str(self._inputs[CONF_IDLE_SETPOINT_LIMIT]),
-                "previous": self._saved.get("previous_mode") or MODE_OFF,
+                "mode": self._mode_label(mode),
+                "migration": self._migration_offer(previous),
                 "prices": prices,
                 "inputs": "\n\n".join(external) or "None",
                 "recovery": "Enabled" if self._binding["recovery"] else "Disabled",

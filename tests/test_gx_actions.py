@@ -405,6 +405,85 @@ async def test_release_form_cannot_clear_a_later_stop_with_the_same_reason(gx, c
         assert (await status(hass))["latched"]
 
 
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_confirm_refreshes_ess_and_grid_after_input_steps(gx, controller_hass):
+    """The capability check is a closed snapshot while prices and inputs are edited."""
+    hass = controller_hass
+    manager = hass.config_entries.flow
+    hass.states.async_set("sensor.epex_spot", "5", {"unit_of_measurement": "ct/kWh"})
+    await gx.control(dess=True)
+    review = await gx_review(hass, gx)
+    assert "Dynamic ESS enabled" in review["description_placeholders"]["guards"]
+    flow_id = review["flow_id"]
+    assert (await manager.async_configure(flow_id, {}))["step_id"] == "prices"
+    await gx.control(dess=False, grid=-765)
+    assert (await manager.async_configure(flow_id, {"epex_spot_entity": "sensor.epex_spot"}))["step_id"] == "inputs"
+    confirm = await manager.async_configure(flow_id, {})
+    assert confirm["step_id"] == "confirm"
+    preview = confirm["description_placeholders"]
+    assert preview["guards"] == "Optimized with BatteryLife"
+    assert "3 phases · -765 W" in preview["grid"]
+
+    await gx.control(dess=True, phase_loss=True)
+    refreshed = await manager.async_configure(flow_id, {"refresh": True})
+    assert refreshed["step_id"] == "confirm"
+    assert refreshed["data_schema"]({}) == {"refresh": False}
+    snapshot = refreshed["description_placeholders"]
+    assert "Dynamic ESS enabled" in snapshot["guards"]
+    assert "3 phases · missing" in snapshot["grid"]
+    translations = await async_get_translations(hass, "en", "config", [DOMAIN])
+    step = f"component.{DOMAIN}.config.step.confirm"
+    assert "without saving" in translations[f"{step}.data.refresh"]
+    assert "UTC" in translations[f"{step}.description"].format_map(snapshot)
+    assert not hass.config_entries.async_entries(DOMAIN)
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_new_ess_conflict_at_save_requires_review_before_monitoring(gx, controller_hass):
+    hass = controller_hass
+    manager = hass.config_entries.flow
+    hass.states.async_set("sensor.epex_spot", "5", {"unit_of_measurement": "ct/kWh"})
+    flow_id = (await gx_review(hass, gx))["flow_id"]
+    await manager.async_configure(flow_id, {"meter": "none"})
+    await manager.async_configure(flow_id, {"epex_spot_entity": "sensor.epex_spot"})
+    confirm = await manager.async_configure(flow_id, {"power_limit": 1234})
+    assert confirm["description_placeholders"]["guards"] == "Optimized with BatteryLife"
+
+    await gx.control(dess=True)
+    retry = await manager.async_configure(flow_id, {})
+    assert retry["type"] == "form" and retry["step_id"] == "confirm"
+    assert retry["errors"] == {"base": "gx_checks_changed"}
+    assert "Dynamic ESS enabled" in retry["description_placeholders"]["guards"]
+    assert not hass.config_entries.async_entries(DOMAIN)
+    entry = (await manager.async_configure(flow_id, {}))["result"]
+    assert entry.data["binding"]["meter"] == "none"
+    assert entry.options["power_limit"] == 1234
+    assert hass.states.is_state(MODE, "off")
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
+
+
+@pytest.mark.parametrize("gx", [{"reports": OPTIMIZED}], indirect=True)
+async def test_mode_change_during_confirmation_requires_review(gx, controller_hass):
+    hass = controller_hass
+    manager = hass.config_entries.flow
+    async with bound_entry(hass, gx) as entry:
+        form = await manager.async_init(DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id})
+        flow_id = form["flow_id"]
+        await manager.async_configure(flow_id, {})
+        await manager.async_configure(flow_id, {})
+        await manager.async_configure(flow_id, {"epex_spot_entity": "sensor.epex_spot"})
+        confirm = await manager.async_configure(flow_id, {"power_limit": 1234})
+        assert confirm["description_placeholders"]["mode"] == "Off"
+        await set_mode(hass, "force_charge")
+        retry = await manager.async_configure(flow_id, {})
+        assert retry["type"] == "form" and retry["step_id"] == "confirm"
+        assert retry["description_placeholders"]["mode"] == "Force Charge"
+        assert retry["description_placeholders"]["power"] == "1234"
+        assert "power_limit" not in entry.options
+        manager.async_abort(flow_id)
+
+
 async def test_review_adds_import_source_to_approved_binding(gx, controller_hass):
     hass = controller_hass
     manager = hass.config_entries.flow

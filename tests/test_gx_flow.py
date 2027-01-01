@@ -1,4 +1,4 @@
-"""Read-only GX connection coverage through Home Assistant."""
+"""GX connection, pairing and capability checks through Home Assistant."""
 
 import asyncio
 from contextlib import asynccontextmanager
@@ -16,6 +16,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import InvalidData
 from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
 from homeassistant.helpers.storage import Store
+from homeassistant.helpers.translation import async_get_translations
 from homeassistant.setup import async_setup_component
 
 from custom_components.victron_charge_control.const import DOMAIN
@@ -166,8 +167,11 @@ def discovery(gx, **properties):
     )
 
 
-async def test_ssdp_pairing_separately_confirms_https_and_mqtt(flow_hass, gx, caplog):
-    hass, _ = flow_hass
+async def test_ssdp_pairing_separately_confirms_https_and_mqtt(controller_hass, gx, caplog):
+    hass = controller_hass
+    hass.states.async_set("sensor.epex_spot", "5", {"unit_of_measurement": "ct/kWh"})
+    translations = await async_get_translations(hass, "en", "config", [DOMAIN])
+    step = f"component.{DOMAIN}.config.step"
     manager = hass.config_entries.flow
     form = await manager.async_init(DOMAIN, context={"source": "ssdp"}, data=discovery(gx))
     flow_id = form["flow_id"]
@@ -175,6 +179,8 @@ async def test_ssdp_pairing_separately_confirms_https_and_mqtt(flow_hass, gx, ca
     assert form["data_schema"]({}) == {"host": "127.0.0.1", "security": "pair"}
     form = await manager.async_configure(flow_id, {"port": gx.port})
     assert form["step_id"] == "pairing"
+    pairing = translations[f"{step}.pairing.description"].format_map(form["description_placeholders"])
+    assert "revocable" in pairing and "enable MQTT" in pairing and "paired devices" in pairing
     form = await manager.async_configure(flow_id, {"https_port": int(gx.host.split(":")[1])})
     assert form["description_placeholders"]["protocol"] == "HTTPS"
     assert form["description_placeholders"]["fingerprint"] == fingerprint(gx.https_tls)
@@ -185,6 +191,10 @@ async def test_ssdp_pairing_separately_confirms_https_and_mqtt(flow_hass, gx, ca
     assert gx.pairing_requests == 1
     form = await manager.async_configure(flow_id, {})
     assert form["step_id"] == "review"
+    review = translations[f"{step}.review.description"].format_map(form["description_placeholders"])
+    assert "capability check is read-only" in review
+    assert "Setup only reads" not in review
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
     entry = (await finish_review(hass, flow_id))["result"]
     assert entry.data["https_pin"] == fingerprint(gx.https_tls)
     assert entry.data["mqtt_pin"] == fingerprint(gx.mqtt_tls)
@@ -786,6 +796,46 @@ async def test_new_candidate_before_submit_requires_review(flow_hass, gx):
     assert retry["errors"] == {"base": "gx_changed"}
     assert "Choose a meter instance" in retry["description_placeholders"]["blockers"]
     assert not hass.config_entries.async_entries(DOMAIN)
+
+
+@pytest.mark.parametrize("gx", [{
+    "reports": {
+        "grid/7/Ac/Power": -125,
+        "settings/0/Settings/CGwacs/BatteryLife/MinimumSocLimit": 15,
+    },
+    "omit": ["grid/30/Ac/Power"],
+}], indirect=True)
+@pytest.mark.parametrize("at_save", [False, True])
+async def test_late_candidate_keeps_explicit_choices_and_draft_settings(controller_hass, gx, at_save):
+    hass = controller_hass
+    hass.states.async_set("sensor.epex_spot", "5", {"unit_of_measurement": "ct/kWh"})
+    manager = hass.config_entries.flow
+    flow_id = (await gx_review(hass, gx))["flow_id"]
+    choices = {"meter": "none", "grid_source": "none", "recovery": True}
+    prices = {"epex_spot_entity": "sensor.epex_spot", "import_price_formula": "17"}
+    inputs = {"power_limit": 1234, "soc_recovery_offset": 4, "soc_recovery_target_offset": 0}
+    await manager.async_configure(flow_id, choices)
+    await manager.async_configure(flow_id, prices)
+    if at_save:
+        assert (await manager.async_configure(flow_id, inputs))["step_id"] == "confirm"
+    await gx.control(grid=300)  # A second meter becomes available.
+    retry = await manager.async_configure(flow_id, {} if at_save else inputs)
+    assert retry["step_id"] == "review"
+    assert retry["errors"] == {"base": "gx_changed"}
+    assert retry["data_schema"]({}) == {**choices, "phase_count": "3"}
+    assert not hass.config_entries.async_entries(DOMAIN)
+
+    rates = await manager.async_configure(flow_id, {})
+    for field in rates["data_schema"].schema:
+        if field in prices:
+            assert field.description["suggested_value"] == prices[field]
+    ranges = await manager.async_configure(flow_id, prices)
+    assert inputs.items() <= ranges["data_schema"]({}).items()
+    assert (await manager.async_configure(flow_id, {}))["step_id"] == "confirm"
+    entry = (await manager.async_configure(flow_id, {}))["result"]
+    assert choices.items() <= entry.data["binding"].items()
+    assert entry.options["power_limit"] == 1234
+    assert not any(path.startswith("W/") for _, path in traffic(gx))
 
 
 @pytest.mark.parametrize("gx", [{"reports": {
