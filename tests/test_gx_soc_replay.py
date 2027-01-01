@@ -25,7 +25,7 @@ from dev.gx.tests.test_protocol import RAM, SOC, connection, drop, eventually, t
 from .test_gx_actions import OPTIMIZED, status
 from .test_gx_flow import controller_hass as controller_hass, gx_entry
 from .test_gx_history import patch_store as patch_store
-from .test_gx_replay import ACTION, BINDING, record_gx, select_mode, start
+from .test_gx_replay import ACTION, BINDING, record_gx, record_writes, select_mode, start
 from .test_gx_stop_rehearsal import PERMANENT, wait_for_status
 
 MINIMUM = "settings/0/Settings/CGwacs/BatteryLife/MinimumSocLimit"
@@ -153,7 +153,7 @@ async def test_reconnect_can_complete_recovery_at_an_intermediate_minimum(contro
     reports = []
     async with (
         simulator(reports={**OPTIMIZED, SOC: 18, MINIMUM: 20}, sync_reports=reports) as gx,
-        record_gx(gx, ["W/#"], lambda op, path, value: (path, value)) as writes,
+        record_writes(gx) as writes,
     ):
         entry = await start_recovery(hass, gx)
         await wait_for_status(hass, lambda s: s["observed"]["ram"] == 3000)
@@ -221,7 +221,7 @@ async def test_recovery_reconnect_during_plan_restore(
         assert await hass.config_entries.async_unload(entry.entry_id)
         gx.trace.clear()
 
-        async with record_gx(gx, ["W/#"], lambda op, path, value: (path, value)) as writes:
+        async with record_writes(gx) as writes:
             async with restoring_plan(hass, entry, monkeypatch):
                 await drop(gx, writer_id(gx))
                 await wait_for_status(hass, lambda s: not s["connected"])
@@ -248,7 +248,7 @@ async def test_restore_cannot_start_recovery_from_soc_expired_before_the_minimum
         await wait_for_status(hass, lambda s: s["observed"]["ram"] == 0)
         assert await hass.config_entries.async_unload(entry.entry_id)
         monkeypatch.setattr(Hub, "connect", delayed_full_publish(monkeypatch, gx, 18))
-        async with record_gx(gx, ["W/#"], lambda op, path, value: (path, value)) as writes:
+        async with record_writes(gx) as writes:
             assert await hass.config_entries.async_setup(entry.entry_id)
             await eventually(lambda: bool(writes))
             assert writes == [(RAM, 0)]
@@ -285,7 +285,7 @@ async def test_restored_force_charge_must_confirm_after_a_gap(controller_hass, m
                 partial(GXClient, clock=lambda: monotonic() - delay),
             )
 
-        async with record_gx(gx, ["W/#"], lambda op, path, value: (path, value)) as writes:
+        async with record_writes(gx) as writes:
             async with restoring_plan(hass, entry, monkeypatch):
                 for soc in (95, 92):
                     await gx.control(soc=soc)
@@ -344,7 +344,7 @@ async def test_restored_recovery_confirms_across_minimum_refresh(
             partial(GXClient, clock=lambda: stamp or monotonic()),
         )
         async with (
-            record_gx(gx, ["W/#"], lambda op, path, value: (path, value)) as writes,
+            record_writes(gx) as writes,
             connection(gx, "minimum-refresh") as source,
         ):
             async with restoring_plan(hass, entry, monkeypatch):
@@ -389,7 +389,7 @@ async def test_live_recovery_requires_continuous_minimum_or_regular_charge(contr
 
     async with (
         simulator(reports={**OPTIMIZED, SOC: 95}) as gx,
-        record_gx(gx, ["W/#"], lambda op, path, value: (path, value)) as writes,
+        record_writes(gx) as writes,
         connection(gx, "minimum-refresh") as source,
     ):
         # Age only the minimum. The ten-second jump leaves the watchdog inputs fresh.

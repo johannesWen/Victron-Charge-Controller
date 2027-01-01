@@ -238,9 +238,6 @@ async def test_restored_cleanup_waits_for_ownership_and_rechecks_price(gx, tmp_p
 
 
 async def test_migrated_auto_stop_and_separate_resume(gx, tmp_path, unused_tcp_port, slot_hour, trace):
-    def writes():
-        return [(path, value) for op, path, value, _ in trace if op == "W"]
-
     await gx.control(phase_loss=True)
     async with controller_instance(tmp_path, unused_tcp_port) as hass:
         entry = await upgrade(hass, gx)
@@ -267,14 +264,14 @@ async def test_migrated_auto_stop_and_separate_resume(gx, tmp_path, unused_tcp_p
         form = await manager.async_init(DOMAIN, context={"issue_id": f"gx_resume_{entry.entry_id}"})
         result = await manager.async_configure(form["flow_id"], {"resume": True})
         assert result["type"] == "create_entry"
-        await eventually(lambda: (RAM, 5000) in writes())
+        await eventually(lambda: (RAM, 5000) in settings_writes(trace))
         assert hass.states.is_state(ACTION, "charge")
         assert hass.states.is_state(MODE, "auto")
         assert (await status(hass))["settings"]["charge_power"] == 6500
         async with asyncio.timeout(8):
-            while writes().count((RAM, 5000)) < 2 or writes().count((HOLD, 0)) < 2:
+            while settings_writes(trace).count((RAM, 5000)) < 2 or settings_writes(trace).count((HOLD, 0)) < 2:
                 await asyncio.sleep(0.02)
-        assert sorted(writes()) == sorted([(PERMANENT, 0)] + [(RAM, 5000), (HOLD, 0)] * 2)
+        assert sorted(settings_writes(trace)) == sorted([(PERMANENT, 0)] + [(RAM, 5000), (HOLD, 0)] * 2)
         sent = next(t for op, path, _, t in trace if op == "W" and path == PERMANENT)
         match = next(t for op, path, value, t in trace if (op, path, value) == ("N", PERMANENT, 0))
         first, refresh = [t for op, path, _, t in trace if op == "W" and path == RAM]
@@ -329,11 +326,11 @@ async def test_migrated_auto_stop_and_separate_resume(gx, tmp_path, unused_tcp_p
         await automated_auto()
         assert hass.states.is_state(MODE, "off")
         await asyncio.sleep(5.2)
-        assert len(writes()) == 5
+        assert len(settings_writes(trace)) == 5
         await gx.control(dess=False)
-        await eventually(lambda: len(writes()) >= 7)
+        await eventually(lambda: len(settings_writes(trace)) >= 7)
         cleaned = await wait_for_status(hass, lambda state: not state["cleanup"], timeout=5)
-        assert sorted(writes()[5:]) == sorted([(RAM, 0), (HOLD, -1)])
+        assert sorted(settings_writes(trace)[5:]) == sorted([(RAM, 0), (HOLD, -1)])
         assert cleaned["observed"]["ram"] == 0 and cleaned["observed"]["hold"] == -1
         assert cleaned["latched"] and cleaned["mode"] == "off"
         with pytest.raises(ServiceValidationError):
@@ -346,14 +343,14 @@ async def test_migrated_auto_stop_and_separate_resume(gx, tmp_path, unused_tcp_p
         )
         released = await status(hass)
         assert not released["latched"] and released["mode"] == "off"
-        assert len(writes()) == 7
+        assert len(settings_writes(trace)) == 7
         await hass.services.async_call("select", "select_option", auto, context=operator, blocking=True)
         assert hass.states.is_state(MODE, "auto")
-        await eventually(lambda: len(writes()) >= 9)
+        await eventually(lambda: len(settings_writes(trace)) >= 9)
         await eventually(lambda: sum(path.startswith("W/") for _, path in traffic(gx)) >= 9)
-        assert sorted(writes()[7:]) == sorted([(RAM, 5000), (HOLD, 0)])
+        assert sorted(settings_writes(trace)[7:]) == sorted([(RAM, 5000), (HOLD, 0)])
         assert [path for _, path in traffic(gx) if path.startswith("W/")] == [
-            f"W/aabbccddeeff/{path}" for path, _ in writes()
+            f"W/aabbccddeeff/{path}" for path, _ in settings_writes(trace)
         ]
 
 

@@ -58,10 +58,14 @@ async def record_gx(gx, topics, frame):
         yield records
 
 
+def record_writes(gx):
+    """Observe every command including identical refreshes and unexpected targets."""
+    return record_gx(gx, ["W/#"], lambda op, path, value: (path, value))
+
+
 @pytest.fixture
 async def writes(gx):
-    """Observe every command including identical refreshes and unexpected targets."""
-    async with record_gx(gx, ["W/#"], lambda op, path, value: (path, value)) as records:
+    async with record_writes(gx) as records:
         yield records
 
 

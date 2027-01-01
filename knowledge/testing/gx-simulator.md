@@ -60,7 +60,9 @@ power reports so the mismatch survives that read. After restoring L2,
 wait for the count and all three readings, then check again after a
 refresh. Three −40 W readings and a separate −120 W meter still leave the
 bound sum unavailable. Restore `phase_count=3` with fresh power reports
-and verify the sum and receipt time.
+and verify the sum and receipt time. The [emulator test](../../dev/gx/tests/test_emulator.py)
+`test_controls_validate_a_batch_before_applying_it` checks that this fault
+leaves the dashboard state unchanged and an invalid count rejects the whole batch.
 
 ### Resume a held plan read
 
@@ -72,8 +74,9 @@ the other readings are still stale. The plan itself can still block dispatch.
 
 ## Verification
 
-Subscribe before HA setup using `record_gx` or `writes` from
-[replay tests](../../tests/test_gx_replay.py). Use `traffic` from
+Subscribe before HA setup using `record_gx` from
+[replay tests](../../tests/test_gx_replay.py). Use `record_writes` or its
+`writes` fixture for commands alone. Use `traffic` from
 [protocol tests](../../dev/gx/tests/test_protocol.py) to count broker ingress
 once. Inspect read requests (`R/`), writes (`W/`) and reports (`N/`)
 separately. Wait for bounded observable conditions and check for extra writes
