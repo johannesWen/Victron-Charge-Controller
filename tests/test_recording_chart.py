@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, timedelta
+from itertools import batched
 
 import pytest
 from homeassistant.util import dt as dt_util
@@ -366,14 +367,15 @@ async def test_command_limit_retains_older_selection_and_latest_transitions(cont
         await gx.control(write_mode="timeout")
         await set_mode(hass, "force_charge")
         await wait_for_status(hass, lambda s: s["commands"]["ram"]["state"] == "sent")
-        # A burst of distinct readbacks before the requested target arrives.
-        for value in [*range(1, 120), 3000]:
-            publisher.publish(f"N/aabbccddeeff/{RAM}", '{"value": %d}' % value)
-            if value % 10 == 0:
-                await asyncio.sleep(.01)
-        await wait_for_status(hass, lambda s: s["observed"]["ram"] == 3000)
+        # Let HA drain each burst so recorder backpressure cannot hide the chart limit.
+        for batch in batched([*range(1, 120), 3000], 20):
+            for value in batch:
+                publisher.publish(f"N/aabbccddeeff/{RAM}", '{"value": %d}' % value)
+            await wait_for_status(hass, lambda s: s["observed"]["ram"] == batch[-1])
+            await hass.async_block_till_done()
         await gx.control(write_mode="normal")
     saved = await action(hass, "stop_recording")
+    assert saved["dropped_events"] == 0
     rows = await recording_rows(hass, saved["session_id"])
     ref = next(r["data"]["decision_id"] for r in rows if r["kind"] == "command"
                and r["data"]["role"] == "ram" and r["data"]["transition"] == "sent")

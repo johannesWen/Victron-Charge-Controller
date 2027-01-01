@@ -30,4 +30,6 @@ Card configuration persists shared defaults. Starting through an HA action can o
 
 ## Verification
 
+[Chart point tests](../../tests/test_recording_chart.py) check the 100-command limit in `test_command_limit_retains_older_selection_and_latest_transitions`. Wait for the last observed RAM value and pending HA tasks after each batch, then check for zero dropped events. Otherwise an overloaded recorder can discard the evidence before the chart reads it.
+
 Use [test_backpressure_sheds_events_and_status_stays_responsive](../../tests/test_recording.py), [test_overlapping_capture_keeps_one_stream](../../tests/test_recent_history.py), [test_manual_overlap_merges_once_and_keeps_later_deadline and trigger boundaries](../../tests/test_incidents.py) and [retrospective window tests](../../tests/test_recording_analysis.py). For resource changes compare the [load harness](../../tests/diagnostics_load.py) with its [measurement notes](../../docs/reference/diagnostics-load.md).
